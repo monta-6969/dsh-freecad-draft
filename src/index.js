@@ -1,12 +1,23 @@
 /**
  * 草稿板的全局半边：只提供画板（HTTP 路由 + SSE + 文件监视），**不注册任何工具**。
  *
- * 工具在 tools.js，挂在预设作用域里。两边通过 `$DSH_HOME/draft/current.json` 交接：
- * 文件变了就推一条 SSE，浏览器半边据此重画。
+ * 工具在 tools.js，挂在预设作用域里。两边通过 `$DSH_HOME/draft/boards/<会话键>/current.json`
+ * 交接：一个对话一块板，文件变了就推一条 SSE，浏览器半边据此重画。
+ * 一块板一个文件夹，所以右栏可以列出所有对话的草稿、挑一块来看。
  */
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { boardPaths, boardState, listRevisions, readBoard, readRevision, resolveBoardDir } from './host.js'
+import {
+  adoptLegacyBoard,
+  boardKey,
+  boardPaths,
+  boardState,
+  listBoards,
+  listRevisions,
+  readBoard,
+  readRevision,
+  resolveBoardDir,
+} from './host.js'
 
 export const name = 'freecad-draft'
 
@@ -67,21 +78,71 @@ function optionsOf(raw) {
   }
 }
 
+/** 会话标题可能是字符串、也可能包在快照里；认不出来就当没有。 */
+function titleText(snapshot) {
+  if (!snapshot) return ''
+  if (typeof snapshot === 'string') return snapshot.trim()
+  for (const value of [snapshot.title, snapshot.text, snapshot.value, snapshot.label]) {
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  return ''
+}
+
 export function apply(ctx, rawConfig) {
   const options = optionsOf(rawConfig)
-  const dir = resolveBoardDir(options)
-  const paths = boardPaths(dir)
+  const root = resolveBoardDir(options)
 
-  /** 当前板（内存副本，只读）。 */
-  let board = null
   const clients = new Set()
-  let lastMtime = 0
+  let signature = ''
+  // 会话标题是慢慢长出来的：只缓存拿到了的，没拿到的下次再问。
+  const titles = new Map()
 
-  const broadcast = (rev) => {
-    const payload = `event: rev\ndata: ${JSON.stringify({ rev })}\n\n`
+  const dirOf = (key) => path.join(root, 'boards', boardKey(key))
+
+  const conversationTitle = async (sessionId) => {
+    if (!sessionId) return ''
+    if (titles.has(sessionId)) return titles.get(sessionId)
+    const service = typeof ctx.get === 'function' ? ctx.get('sessionQuery') : undefined
+    let title = ''
+    if (service && typeof service.readTitle === 'function') {
+      try {
+        title = titleText(await service.readTitle(sessionId))
+      } catch {
+        title = ''
+      }
+    }
+    if (title) titles.set(sessionId, title)
+    return title
+  }
+
+  const decorate = async (boards) => {
+    const out = []
+    for (const entry of boards) {
+      out.push({ ...entry, conversation: await conversationTitle(entry.sessionId) })
+    }
+    return out
+  }
+
+  const scan = async () => {
+    await adoptLegacyBoard(root)
+    const boards = await listBoards(root)
+    let next = ''
+    for (const entry of boards) {
+      try {
+        const stat = await fs.stat(path.join(dirOf(entry.key), 'current.json'))
+        next += `${entry.key}:${entry.rev}:${stat.mtimeMs};`
+      } catch {
+        next += `${entry.key}:${entry.rev};`
+      }
+    }
+    return { boards, signature: next }
+  }
+
+  const broadcast = (payload) => {
+    const frame = `event: rev\ndata: ${JSON.stringify(payload)}\n\n`
     for (const client of clients) {
       try {
-        client.write(payload)
+        client.write(frame)
       } catch {
         clients.delete(client)
       }
@@ -89,12 +150,12 @@ export function apply(ctx, rawConfig) {
   }
 
   const reload = async (announce) => {
-    const next = await readBoard(dir)
-    const previousRev = board && Number.isInteger(board.rev) ? board.rev : -1
-    board = next
-    const rev = next && Number.isInteger(next.rev) ? next.rev : 0
-    if (announce && rev !== previousRev) broadcast(rev)
-    return rev
+    const next = await scan()
+    const changed = next.signature !== signature
+    signature = next.signature
+    const newest = next.boards[0]
+    if (announce && changed && newest) broadcast({ rev: newest.rev, board: newest.key })
+    return next
   }
 
   // ---- 文件监视 + 心跳 -----------------------------------------------------
@@ -114,11 +175,12 @@ export function apply(ctx, rawConfig) {
     }
 
     void (async () => {
-      await fs.mkdir(paths.dir, { recursive: true }).catch(() => {})
+      await fs.mkdir(path.join(root, 'boards'), { recursive: true }).catch(() => {})
       if (disposed) return
       await reload(false)
       try {
-        watcher = fs.watch(paths.dir, { persistent: false }, () => scheduleReload())
+        // 一个对话一间房：递归盯着 boards/，谁的板变了都能收到。
+        watcher = fs.watch(path.join(root, 'boards'), { persistent: false, recursive: true }, () => scheduleReload())
         watcher.on('error', () => {
           if (watcher) watcher.close()
           watcher = null
@@ -126,18 +188,8 @@ export function apply(ctx, rawConfig) {
       } catch {
         watcher = null
       }
-      // fs.watch 在部分文件系统上会漏事件，再兜一层 mtime 轮询。
-      poll = setInterval(async () => {
-        try {
-          const stat = await fs.stat(paths.current)
-          if (stat.mtimeMs !== lastMtime) {
-            lastMtime = stat.mtimeMs
-            await reload(true)
-          }
-        } catch {
-          /* 还没有 current.json */
-        }
-      }, options.pollMs || SAFETY_POLL_MS)
+      // fs.watch 在部分文件系统上会漏事件，再兜一层签名轮询。
+      poll = setInterval(() => void reload(true), options.pollMs || SAFETY_POLL_MS)
       poll.unref?.()
     })()
 
@@ -184,11 +236,38 @@ export function apply(ctx, rawConfig) {
         handler: async (request, response) => {
           if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
-          if (!board) await reload(false)
-          if (!board) {
-            return writeJson(response, 200, { ok: true, empty: true, rev: 0, config: { autoOpen: options.autoOpen } })
+          const url = new URL(request.url || '/', 'http://localhost')
+          const wanted = String(url.searchParams.get('board') || '')
+          await adoptLegacyBoard(root)
+          const boards = await listBoards(root)
+          const newest = boards.length ? boards[0].key : ''
+          const key = wanted && boards.some((entry) => entry.key === wanted) ? wanted : newest
+          const menu = await decorate(boards)
+          if (!key) {
+            return writeJson(response, 200, {
+              ok: true,
+              empty: true,
+              rev: 0,
+              board: '',
+              boards: [],
+              config: { autoOpen: options.autoOpen },
+            })
           }
-          const state = boardState(board, paths, await listRevisions(dir, 12))
+          const dir = dirOf(key)
+          const board = await readBoard(dir)
+          if (!board) {
+            return writeJson(response, 200, {
+              ok: true,
+              empty: true,
+              rev: 0,
+              board: key,
+              boards: menu,
+              config: { autoOpen: options.autoOpen },
+            })
+          }
+          const state = boardState(board, boardPaths(dir), await listRevisions(dir, 12))
+          state.board = key
+          state.boards = menu
           state.config = { autoOpen: options.autoOpen }
           return writeJson(response, 200, state)
         },
@@ -236,7 +315,7 @@ export function apply(ctx, rawConfig) {
             'x-accel-buffering': 'no',
           })
           response.write('retry: 1500\n\n')
-          response.write(`event: rev\ndata: ${JSON.stringify({ rev: board && board.rev ? board.rev : 0 })}\n\n`)
+          response.write('event: rev\ndata: {}\n\n')
           clients.add(response)
           const drop = () => clients.delete(response)
           request.on('close', drop)
@@ -255,8 +334,10 @@ export function apply(ctx, rawConfig) {
           if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
           const url = new URL(request.url || '/', 'http://localhost')
+          const key = String(url.searchParams.get('board') || '')
           const requested = Number(url.searchParams.get('rev'))
-          const board = Number.isInteger(requested) && requested > 0 ? await readRevision(dir, requested) : null
+          if (!key) return writeJson(response, 400, { ok: false, message: '没有指定是哪一块板' })
+          const board = Number.isInteger(requested) && requested > 0 ? await readRevision(dirOf(key), requested) : null
           if (!board) return writeJson(response, 404, { ok: false, message: '没有这一版' })
           return writeJson(response, 200, board)
         },
@@ -273,11 +354,28 @@ export function apply(ctx, rawConfig) {
           if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
           const url = new URL(request.url || '/', 'http://localhost')
+          const key = String(url.searchParams.get('board') || '')
           const requested = Number(url.searchParams.get('rev'))
-          const rev = Number.isInteger(requested) && requested > 0 ? requested : board && board.rev
-          if (!rev) return writeJson(response, 404, { ok: false, message: '还没有草稿' })
+          let dir = ''
+          let rev = 0
+          if (key) {
+            dir = dirOf(key)
+            rev = Number.isInteger(requested) && requested > 0 ? requested : 0
+            if (!rev) {
+              const board = await readBoard(dir)
+              rev = board && Number.isInteger(board.rev) ? board.rev : 0
+            }
+          } else {
+            // 没指定板就用最新的那块（老链接/直接开图都还能用）。
+            const boards = await listBoards(root)
+            if (boards.length) {
+              dir = dirOf(boards[0].key)
+              rev = boards[0].rev
+            }
+          }
+          if (!dir || !rev) return writeJson(response, 404, { ok: false, message: '还没有草稿' })
           try {
-            const png = await fs.readFile(path.join(paths.render, `rev-${rev}.png`))
+            const png = await fs.readFile(path.join(boardPaths(dir).render, `rev-${rev}.png`))
             response.writeHead(200, {
               'content-type': 'image/png',
               'cache-control': 'public, max-age=31536000, immutable',

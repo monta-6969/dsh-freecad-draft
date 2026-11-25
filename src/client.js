@@ -3369,6 +3369,10 @@ window.__ModuleLoader__.load({
 .draftb-pill[data-lvl="2"] { border-color:var(--dsw-alias-brand-primary); background:color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, transparent); color:var(--dsw-alias-label-primary); }
 .draftb-spacer { flex:1 1 auto; }
 .draftb-tools { display:flex; align-items:center; gap:6px; padding:6px 10px 8px; border-bottom:1px solid var(--dsw-alias-border-l1); flex:0 0 auto; }
+.draftb-boards { flex:0 0 auto; display:flex; align-items:center; gap:6px; padding:6px 10px; border-bottom:1px solid var(--dsw-alias-border-l1); }
+.draftb-picker { flex:1 1 auto; min-width:0; appearance:none; -webkit-appearance:none; border:1px solid var(--dsw-alias-border-l1); border-radius:7px; background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-primary); font:inherit; font-size:11px; line-height:18px; padding:2px 6px; cursor:pointer; text-overflow:ellipsis; }
+.draftb-picker:hover { border-color:color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, var(--dsw-alias-border-l1)); }
+.draftb-picker:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:1px; }
 .draftb-seg { display:flex; border:1px solid var(--dsw-alias-border-l1); border-radius:7px; overflow:hidden; }
 .draftb-seg button { appearance:none; border:0; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:11px; padding:3px 8px; cursor:pointer; }
 .draftb-seg button + button { border-left:1px solid var(--dsw-alias-border-l1); }
@@ -3415,8 +3419,11 @@ window.__ModuleLoader__.load({
 
     // ------------------------------------------------------------------
     // 数据：一条 SSE + 一个共享快照
+    //
+    // 一个对话一块板（Host 按会话分文件夹）。右栏是全局面板，所以这里有一个「看谁」的
+    // 选择：默认跟着最新一版走，挑了某一块之后就钉住，直到点「跟随」。
     // ------------------------------------------------------------------
-    const store = { state: { loading: true }, listeners: new Set(), started: false }
+    const store = { state: { loading: true }, listeners: new Set(), started: false, pinned: null }
 
     function publish(next) {
       store.state = next
@@ -3431,13 +3438,21 @@ window.__ModuleLoader__.load({
 
     async function refresh() {
       try {
-        const response = await fetch(STATE_URL, { cache: 'no-store', credentials: 'same-origin' })
+        const key = store.pinned
+        const url = key ? `${STATE_URL}?board=${encodeURIComponent(key)}` : STATE_URL
+        const response = await fetch(url, { cache: 'no-store', credentials: 'same-origin' })
         if (!response.ok) throw new Error(`state ${response.status}`)
         const data = await response.json()
         publish({ loading: false, ...data })
       } catch (error) {
         publish({ ...store.state, loading: false, error: error instanceof Error ? error.message : String(error) })
       }
+    }
+
+    /** 换一块板看：传空字符串（或 null）= 回到跟着最新一版。 */
+    function selectBoard(key) {
+      store.pinned = typeof key === 'string' && key ? key : null
+      void refresh()
     }
 
     function ensureStream() {
@@ -3483,6 +3498,16 @@ window.__ModuleLoader__.load({
 
     function pct(value) {
       return `${Math.round((Number(value) || 0) * 100)}%`
+    }
+
+    /** 下拉框里的一行：优先用对话名，其次草稿名，后面补件数与时间。 */
+    function boardLabel(entry) {
+      const head = entry.conversation || entry.title || '未命名草稿'
+      const bits = []
+      if (entry.conversation && entry.title && entry.conversation !== entry.title) bits.push(entry.title)
+      if (entry.count) bits.push(`${entry.count} 件`)
+      if (entry.updatedAt) bits.push(ago(entry.updatedAt))
+      return bits.length ? `${head} · ${bits.join(' · ')}` : head
     }
 
     function cameraOf(view) {
@@ -4028,6 +4053,8 @@ window.__ModuleLoader__.load({
           : { parts: Array.isArray(state.parts) ? state.parts : [], links: state.links || [], level: state.level }
       const shownRev = scrub || Number(state.rev) || 0
       const revs = Array.isArray(state.revs) ? state.revs : []
+      // 所有对话的草稿（Host 每块板一行摘要），下拉框拿它换板看。
+      const boards = Array.isArray(state.boards) ? state.boards : []
       const stepIndex = scrub ? Math.max(0, revs.findIndex((entry) => entry.rev === scrub)) : 0
       const older = scrub ? revs[stepIndex + 1] : revs[1]
       const newer = scrub ? (stepIndex <= 1 ? null : revs[stepIndex - 1]) : null
@@ -4124,6 +4151,35 @@ window.__ModuleLoader__.load({
             '×',
           ),
         ),
+        boards.length
+          ? h(
+              'div',
+              { className: 'draftb-boards', key: 'boards' },
+              h('span', { className: 'draftb-sub' }, '对话草稿'),
+              h(
+                'select',
+                {
+                  className: 'draftb-picker',
+                  value: state.board || (boards[0] && boards[0].key) || '',
+                  title: '换一个对话的草稿来看',
+                  onChange: (event) => selectBoard(event.target.value),
+                },
+                boards.map((entry) => h('option', { key: entry.key, value: entry.key }, boardLabel(entry))),
+              ),
+              store.pinned
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'draftb-toggle',
+                      title: '回到跟着最新一版走',
+                      onClick: () => selectBoard(''),
+                    },
+                    '跟随',
+                  )
+                : null,
+            )
+          : null,
         h(
           'div',
           { className: 'draftb-tools', key: 'tools' },
@@ -4511,17 +4567,18 @@ window.__ModuleLoader__.load({
       const baselineRef = React.useRef(null)
       React.useEffect(() => {
         if (!state || state.loading) return
-        const rev = Number(state.rev) || 0
+        // 一个对话一块板，版本号会在不同板之间重复，所以用「哪块板 + 第几版」当基线。
+        const stamp = `${state.board || ''}:${Number(state.rev) || 0}`
         if (baselineRef.current === null) {
           // 页面打开时已经存在的板不主动弹出，只记录基线；之后每出现新的一版就打开画板。
-          baselineRef.current = rev
+          baselineRef.current = stamp
           return
         }
-        if (rev <= baselineRef.current) return
-        baselineRef.current = rev
+        if (stamp === baselineRef.current) return
+        baselineRef.current = stamp
         if (state.config && state.config.autoOpen === false) return
         openBoardView()
-      }, [state && state.rev, state && state.loading])
+      }, [state && state.board, state && state.rev, state && state.loading])
       return null
     }
 

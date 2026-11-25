@@ -291,6 +291,110 @@ export function boardPaths(dir) {
   }
 }
 
+/** 会话 → 文件夹名：一个对话一块板，各自一间房。 */
+export function boardKey(sessionId) {
+  const text = String(sessionId || '').trim()
+  const safe = text
+    .replace(/[^0-9A-Za-z._-]+/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '')
+    .slice(0, 96)
+  return safe || 'local'
+}
+
+export function boardDirFor(root, sessionId) {
+  return path.join(root, 'boards', boardKey(sessionId))
+}
+
+function boardsRow(root) {
+  return path.join(root, 'boards')
+}
+
+/**
+ * 旧布局（根下直接 current.json）搬进 boards/<会话键>/，只搬一次。
+ * 已经有同名板就不动旧文件——宁可留一份多余，也不覆盖别人的板。
+ */
+export async function adoptLegacyBoard(root) {
+  let legacy
+  try {
+    legacy = JSON.parse(await fs.readFile(path.join(root, 'current.json'), 'utf8'))
+  } catch {
+    return null
+  }
+  if (!legacy || legacy.schema !== 'draft-board/1') return null
+  const target = boardDirFor(root, legacy.sessionId)
+  try {
+    await fs.access(path.join(target, 'current.json'))
+    return target
+  } catch {
+    /* 这个会话还没有板，可以搬 */
+  }
+  await fs.mkdir(target, { recursive: true })
+  for (const name of ['current.json', 'digest.md']) {
+    try {
+      await fs.rename(path.join(root, name), path.join(target, name))
+    } catch {
+      /* 单个文件搬不动就跳过 */
+    }
+  }
+  for (const name of ['history', 'render']) {
+    const from = path.join(root, name)
+    let names = []
+    try {
+      names = await fs.readdir(from)
+    } catch {
+      continue
+    }
+    await fs.mkdir(path.join(target, name), { recursive: true })
+    for (const entry of names) {
+      try {
+        await fs.rename(path.join(from, entry), path.join(target, name, entry))
+      } catch {
+        /* 同上 */
+      }
+    }
+    try {
+      await fs.rmdir(from)
+    } catch {
+      /* 还有剩余就先留着 */
+    }
+  }
+  return target
+}
+
+/**
+ * 所有对话的板，按更新时间倒序。
+ * 返回的是挑板子用的摘要（不含零件几何）——右栏那个下拉框只吃这个。
+ */
+export async function listBoards(root) {
+  let entries = []
+  try {
+    entries = await fs.readdir(boardsRow(root), { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const out = []
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    let board
+    try {
+      board = JSON.parse(await fs.readFile(path.join(boardsRow(root), entry.name, 'current.json'), 'utf8'))
+    } catch {
+      continue
+    }
+    if (!board || board.schema !== 'draft-board/1' || !Array.isArray(board.parts)) continue
+    out.push({
+      key: entry.name,
+      sessionId: board.sessionId || entry.name,
+      title: board.title || '',
+      rev: Number.isInteger(board.rev) ? board.rev : 0,
+      count: board.parts.length,
+      updatedAt: board.updatedAt || '',
+    })
+  }
+  out.sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)))
+  return out
+}
+
 async function writeAtomic(file, text) {
   const temp = `${file}.tmp-${process.pid}-${Date.now()}`
   await fs.writeFile(temp, text, 'utf8')

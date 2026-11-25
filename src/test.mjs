@@ -7,8 +7,8 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
 import { applyEdits, compileBoard, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor } from './core.js'
-import { renderBoard, digestText, encodePng } from './host.js'
-import { readFileSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { renderBoard, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor } from './host.js'
+import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 
@@ -1105,6 +1105,8 @@ process.env.DSH_HOME = home
 const workspace = mkdtempSync(path.join(tmpdir(), 'draft-board-ws-'))
 
 const { apply } = await import('./tools.js')
+// 一个对话一块板：这段测试都假装自己在会话 sess-1 里。
+const boardDir = path.join(home, 'draft', 'boards', 'sess-1')
 
 const tools = new Map()
 const images = []
@@ -1143,6 +1145,7 @@ apply(ctx, { inlineImages: 'changed' })
 
 const draft = tools.get('draft')
 const peek = tools.get('draft_peek')
+const exec = { agent: { id: 'sess-1' } }
 
 const sample = {
   title: '两指夹爪',
@@ -1170,7 +1173,7 @@ test('first draft writes the board, digest and render', async () => {
   assert.equal(value.average, 0.6)
   assert.equal(value.low.length, 1)
 
-  const dir = path.join(home, 'draft')
+  const dir = boardDir
   assert.ok(existsSync(path.join(dir, 'current.json')))
   assert.ok(existsSync(path.join(dir, 'digest.md')))
   assert.ok(existsSync(path.join(dir, 'render', 'rev-1.png')))
@@ -1196,7 +1199,7 @@ test('render content is text plus an image', async () => {
 
 test('inlineImages=changed attaches a picture only when pixels change', async () => {
   images.length = 0
-  const same = await draft.execute(sample, {})
+  const same = await draft.execute(sample, exec)
   assert.equal(same.rev, 3)
   assert.equal(images.length, 0, 'identical board must not re-attach the same image')
   assert.equal(same.changed, false)
@@ -1207,7 +1210,7 @@ test('inlineImages=changed attaches a picture only when pixels change', async ()
 
   const changed = await draft.execute(
     { ...sample, parts: [...sample.parts, { label: '夹爪', shape: 'box', dims: [30, 20, 16], color: 'teal' }] },
-    {},
+    exec,
   )
   assert.equal(changed.rev, 4)
   assert.equal(images.length, 1)
@@ -1217,36 +1220,36 @@ test('inlineImages=changed attaches a picture only when pixels change', async ()
 })
 
 test('invalid shape returns a readable error and does not bump the revision', async () => {
-  const before = JSON.parse(readFileSync(path.join(home, 'draft', 'current.json'), 'utf8')).rev
-  const value = await draft.execute({ parts: [{ id: 'p1', shape: 'banana', dims: [1] }] }, {})
+  const before = JSON.parse(readFileSync(path.join(boardDir, 'current.json'), 'utf8')).rev
+  const value = await draft.execute({ parts: [{ id: 'p1', shape: 'banana', dims: [1] }] }, exec)
   assert.equal(value.ok, false)
   assert.equal(value.error.code, 'DRAFT_INVALID')
   assert.match(value.error.field, /parts\[0\]\.shape/)
   const blocks = draft.output.render({}, value)
   assert.match(blocks[0].text, /草稿没有更新/)
-  const after = JSON.parse(readFileSync(path.join(home, 'draft', 'current.json'), 'utf8')).rev
+  const after = JSON.parse(readFileSync(path.join(boardDir, 'current.json'), 'utf8')).rev
   assert.equal(after, before)
 })
 
 test('dimension mismatch degrades with warnings instead of failing', async () => {
-  const value = await draft.execute({ parts: [{ id: 'p1', shape: 'sphere', dims: [20, 40] }] }, {})
+  const value = await draft.execute({ parts: [{ id: 'p1', shape: 'sphere', dims: [20, 40] }] }, exec)
   assert.equal(value.ok, true)
   assert.ok(value.warnings.some((line) => line.includes('dims')))
 })
 
 test('peek reads without changing the revision', async () => {
-  const before = JSON.parse(readFileSync(path.join(home, 'draft', 'current.json'), 'utf8')).rev
-  const value = await peek.execute({}, {})
+  const before = JSON.parse(readFileSync(path.join(boardDir, 'current.json'), 'utf8')).rev
+  const value = await peek.execute({}, exec)
   assert.equal(value.ok, true)
   assert.equal(value.rev, before)
-  const after = JSON.parse(readFileSync(path.join(home, 'draft', 'current.json'), 'utf8')).rev
+  const after = JSON.parse(readFileSync(path.join(boardDir, 'current.json'), 'utf8')).rev
   assert.equal(after, before)
-  const withImage = await peek.execute({ show_image: true }, {})
+  const withImage = await peek.execute({ show_image: true }, exec)
   assert.ok(withImage.image && withImage.image.attachmentId)
 })
 
 test('history keeps more than one revision', async () => {
-  const history = readdirSync(path.join(home, 'draft', 'history')).filter((name) => name.endsWith('.json'))
+  const history = readdirSync(path.join(boardDir, 'history')).filter((name) => name.endsWith('.json'))
   assert.ok(history.length >= 3)
 })
 
@@ -1260,7 +1263,7 @@ test('a second pass only refines what it names, and the board climbs the ladder'
         { id: 'rail', label: '导轨', shape: 'box', dims: [90, 20, 12], color: 'blue', at: [0, 0, 16] },
       ],
     },
-    {},
+    exec,
   )
   assert.equal(first.ok, true)
   assert.equal(first.level, 0, 'L0：只有形状')
@@ -1287,7 +1290,7 @@ test('a second pass only refines what it names, and the board climbs the ladder'
         },
       ],
     },
-    {},
+    exec,
   )
   assert.equal(refined.ok, true)
   assert.equal(refined.count, 3, '第三件是新加的，前两件原样留着')
@@ -1299,16 +1302,16 @@ test('a second pass only refines what it names, and the board climbs the ladder'
   assert.match(refined.digest, /镶 base\/f0/)
   assert.match(refined.digest, /未接：/)
 
-  const stored = JSON.parse(readFileSync(path.join(home, 'draft', 'current.json'), 'utf8'))
+  const stored = JSON.parse(readFileSync(path.join(boardDir, 'current.json'), 'utf8'))
   assert.equal(stored.parts.find((part) => part.id === 'base').dims[0], 120, 'patch 没动没提到的尺寸')
   assert.equal(stored.parts.find((part) => part.id === 'rail').shape, 'box', '没提到的零件原样保留')
 
-  const past = await peek.execute({ rev: first.rev }, {})
+  const past = await peek.execute({ rev: first.rev }, exec)
   assert.match(past.digest, /L0 构想/, '历史版本仍然是当初那一版')
 })
 
 test('removing the last part is refused with a hint about reset', async () => {
-  const value = await draft.execute({ parts: [{ id: 'base', op: 'remove' }, { id: 'bush', op: 'remove' }, { id: 'rail', op: 'remove' }] }, {})
+  const value = await draft.execute({ parts: [{ id: 'base', op: 'remove' }, { id: 'bush', op: 'remove' }, { id: 'rail', op: 'remove' }] }, exec)
   assert.equal(value.ok, false)
   assert.match(value.error.message, /reset/)
 })
@@ -1317,7 +1320,7 @@ const mech = tools.get('draft_mech')
 
 test('draft_mech 列出常用机构、画法与传动比', async () => {
   assert.ok(mech, '目录工具要注册')
-  const all = await mech.execute({}, {})
+  const all = await mech.execute({}, exec)
   assert.equal(all.ok, true)
   assert.match(all.text, /带传动/)
   assert.match(all.text, /凸轮机构/)
@@ -1325,12 +1328,12 @@ test('draft_mech 列出常用机构、画法与传动比', async () => {
   assert.match(all.text, /齿轮→gear/)
   assert.match(all.text, /kind:"belt"/)
 
-  const one = await mech.execute({ name: '带传动' }, {})
+  const one = await mech.execute({ name: '带传动' }, exec)
   assert.match(one.text, /机构：带传动/)
   assert.match(one.text, /交叉带/)
   assert.doesNotMatch(one.text, /棘轮机构/)
 
-  const none = await mech.execute({ name: '不存在的东西' }, {})
+  const none = await mech.execute({ name: '不存在的东西' }, exec)
   assert.match(none.text, /没有叫/)
 })
 
@@ -1359,7 +1362,7 @@ test('一带两轮：draft 写出带子并给出传动比', async () => {
       ],
       links: [{ a: 'p1', b: 'p2', kind: 'belt' }],
     },
-    {},
+    exec,
   )
   assert.equal(value.ok, true)
   assert.equal(value.mechs, 1)
@@ -1368,7 +1371,7 @@ test('一带两轮：draft 写出带子并给出传动比', async () => {
   assert.match(value.digest, /直齿轮/)
   assert.match(value.digest, /描述里写了/)
 
-  const stored = JSON.parse(readFileSync(path.join(home, 'draft', 'current.json'), 'utf8'))
+  const stored = JSON.parse(readFileSync(path.join(boardDir, 'current.json'), 'utf8'))
   assert.equal(stored.parts.find((part) => part.id === 'g1').shape, 'gear', '描述把圆柱升格成齿轮')
 })
 
@@ -1401,6 +1404,65 @@ test('draft 把整块板写成 .draftboard，并给出可直接交付的绝对�
   assert.equal(next.file, value.file, '同一块板只该有一个交付文件')
   const reread = JSON.parse(readFileSync(next.file, 'utf8'))
   assert.equal(reread.rev, next.rev)
+})
+
+test('一个对话一块板：另一段对话写自己那份，互不覆盖', async () => {
+  const other = await draft.execute(
+    { title: '另一份', parts: [{ id: 'q1', label: '块', shape: 'box', dims: [10, 10, 10] }] },
+    { agent: { id: 'sess-2' } },
+  )
+  assert.equal(other.ok, true)
+  assert.equal(other.rev, 1, '新对话从 rev 1 开始，不接着别人的版本号')
+  assert.ok(existsSync(path.join(home, 'draft', 'boards', 'sess-2', 'current.json')), '另一间房里有文件')
+
+  const mine = JSON.parse(readFileSync(path.join(boardDir, 'current.json'), 'utf8'))
+  assert.equal(mine.sessionId, 'sess-1', '我这块板的身份没被覆盖')
+  assert.notEqual(mine.title, '另一份')
+
+  const peekOther = await peek.execute({ rev: 0 }, { agent: { id: 'sess-1' } })
+  assert.equal(peekOther.ok, true)
+  assert.doesNotMatch(peekOther.digest, /另一份/, 'peek 只看自己这个会话的板')
+})
+
+test('listBoards 按更新时间倒序列出所有对话的草稿', async () => {
+  const boards = await listBoards(path.join(home, 'draft'))
+  assert.deepEqual(
+    boards.map((entry) => entry.key).sort(),
+    ['sess-1', 'sess-2', 'sess-file'],
+    '每段对话一份',
+  )
+  assert.equal(boards[0].key, 'sess-2', '最后写的那块排在前面')
+  const mine = boards.find((entry) => entry.key === 'sess-1')
+  assert.ok(mine.count >= 2)
+  assert.ok(mine.rev >= 1)
+  assert.ok(mine.updatedAt, '摘要里带时间')
+})
+
+test('旧布局迁移：根下 current.json 搬进 boards/<会话键>/', async () => {
+  const legacy = mkdtempSync(path.join(tmpdir(), 'draft-legacy-'))
+  mkdirSync(path.join(legacy, 'history'), { recursive: true })
+  writeFileSync(
+    path.join(legacy, 'current.json'),
+    JSON.stringify(
+      {
+        schema: 'draft-board/1',
+        rev: 3,
+        title: '旧板',
+        parts: [{ id: 'a', label: '块', shape: 'box', dims: [10, 10, 10], at: [0, 0, 0], color: 'gray', confidence: 0.5 }],
+        links: [],
+        sessionId: 'sess-old',
+      },
+      null,
+      2,
+    ),
+  )
+  const dir = await adoptLegacyBoard(legacy)
+  assert.equal(dir, boardDirFor(legacy, 'sess-old'), '搬到它的会话那间房')
+  assert.ok(existsSync(path.join(dir, 'current.json')))
+  assert.ok(existsSync(path.join(dir, 'history')))
+  assert.ok(!existsSync(path.join(legacy, 'current.json')), '旧文件搬走')
+  assert.equal(await adoptLegacyBoard(legacy), null, '搬完再调就是空操作')
+  rmSync(legacy, { recursive: true, force: true })
 })
 
 test('cleanup', () => {

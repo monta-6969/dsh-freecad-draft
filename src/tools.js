@@ -11,6 +11,8 @@ import { createHash } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import {
+  adoptLegacyBoard,
+  boardDirFor,
   digestText,
   draftFileText,
   draftSlug,
@@ -267,7 +269,17 @@ const PORT_SCHEMA = {
 
 export function apply(ctx, rawConfig) {
   const options = optionsOf(rawConfig)
-  const dir = resolveBoardDir(options)
+  const root = resolveBoardDir(options)
+
+  /**
+   * 一个对话一块板：工具只写自己这个会话的文件夹。
+   * 没有会话身份（比如测试或脚本直接调）就落到 local 那间房。
+   */
+  const boardOf = async (exec) => {
+    await adoptLegacyBoard(root)
+    const id = exec && exec.agent && exec.agent.id ? String(exec.agent.id) : ''
+    return boardDirFor(root, id)
+  }
 
   const draftOutput = {
     schema: {
@@ -405,6 +417,7 @@ export function apply(ctx, rawConfig) {
     timeoutMs: 20000,
     async execute(args, exec) {
       try {
+        const dir = await boardOf(exec)
         const previous = await readBoard(dir)
         const edited = applyEdits(previous, args)
         if (!edited.ok) return errorValue(edited.error)
@@ -528,8 +541,9 @@ export function apply(ctx, rawConfig) {
     },
     isConcurrencySafe: () => true,
     timeoutMs: 15000,
-    async execute(args) {
+    async execute(args, exec) {
       try {
+        const dir = await boardOf(exec)
         const wanted = args && Number.isInteger(args.rev) && args.rev > 0 ? args.rev : 0
         const board = wanted ? await readRevision(dir, wanted) : await readBoard(dir)
         if (!board) {
