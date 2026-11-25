@@ -1,0 +1,600 @@
+/**
+ * 预设「freecad 草稿」里的两个工具：draft / draft_peek。
+ *
+ * 这一半只在预设作用域里挂载（见 cordis.patch.yml 的 draft-tools 行），所以其它预设的
+ * 工具表不会多出任何东西。它只做三件事：合并改动 → 归一化 → 落盘 + 摘要（必要时附图）。
+ *
+ * draft 是**增量**的：给已有 id 的零件默认走 patch，于是同一块板可以被同一个会话（或后续
+ * 会话）一版一版加细，而不用每次重述全部零件。
+ */
+import { createHash } from 'node:crypto'
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+import {
+  digestText,
+  draftFileText,
+  draftSlug,
+  ensureDirs,
+  boardPaths,
+  readBoard,
+  readRevision,
+  renderPng,
+  resolveBoardDir,
+  writeBoard,
+  writeDigest,
+  writeDraftFile,
+  writeRender,
+} from './host.js'
+import {
+  applyEdits,
+  LEVEL_LABEL,
+  MECH_KINDS,
+  normalize,
+  SHAPE_HINT,
+  SHAPE_NAMES,
+  summarize,
+} from './core.js'
+
+export const name = 'draft-tools'
+export const inject = ['tools']
+
+const DEFAULTS = {
+  // 0 = 不设件数上限：一块板能细到什么程度由用的人决定，不由工具决定。
+  maxParts: 0,
+  inlineImages: 'changed',
+  imageWidth: 720,
+  boardDir: '',
+}
+
+const SHAPE_ENUM = SHAPE_NAMES
+
+/**
+ * 常用机构目录：draft 里怎么写、画出来是什么、传动比怎么算。
+ * 这份内容同时是 draft_mech 的返回值——模型不必凭记忆猜机构参数。
+ */
+const MECH_CATALOG = [
+  {
+    name: '齿轮传动',
+    shape: 'gear',
+    desc: '两根平行轴靠轮齿啮合传力，传动比精确、效率高，是最常用的定比传动。',
+    how: '{shape:"gear", dims:[分度圆直径, 齿厚], teeth:齿数}',
+    note: '两轮中心距 = (d1+d2)/2；分度圆相切时画板自动认成啮合、自动画分度圆并错开半齿。',
+    ratio: 'i = z2/z1 = d2/d1',
+  },
+  {
+    name: '带传动',
+    shape: 'pulley',
+    desc: '靠带与带轮之间的摩擦（或同步带的齿）传力，能缓冲、能远距离、过载会打滑。',
+    how: '{shape:"pulley", dims:[外径, 厚]} + links:[{a:"p1", b:"p2", kind:"belt"}]',
+    note: '声明 kind:"belt" 后画板自动补出绕在两个轮缘上的带；crossed:true 画成交叉带（换向）。',
+    ratio: 'i = d2/d1（开口带同向，交叉带反向）',
+  },
+  {
+    name: '链传动',
+    shape: 'sprocket',
+    desc: '靠链条与链轮啮合传力，不滑动、中心距可以很大，适合低速重载。',
+    how: '{shape:"sprocket", dims:[分度圆直径, 厚], teeth:齿数} + links:[{…, kind:"chain"}]',
+    note: '和带一样自动补链条；链轮齿比带轮齿更「吃链」，画出来是矮而圆的齿。',
+    ratio: 'i = z2/z1',
+  },
+  {
+    name: '齿轮齿条',
+    shape: 'rack',
+    desc: '把旋转变成直线移动（或反过来），行程可以很长，常见于升降、转向、桁架推进。',
+    how: '{shape:"rack", dims:[长, 宽, 高], teeth:齿数} 与 gear 啮合',
+    note: '齿条齿朝 +Y 边；写完用 kind:"rack" 声明这层关系，摘要会记「齿条 …×…」。',
+    ratio: 'v = π·d·n（每转一圈走的距离 = 分度圆周长）',
+  },
+  {
+    name: '蜗轮蜗杆',
+    shape: 'worm',
+    desc: '两轴垂直交错，一级就能做到很大的减速比，还能自锁（蜗杆带动蜗轮，反向带不动）。',
+    how: '{shape:"worm", dims:[分度圆直径, 长], starts:头数} 与 gear（当蜗轮）垂直放置',
+    note: '蜗杆要 rot:[90,0,0] 或 [0,90,0] 让它横过来，与蜗轮轴成 90°；kind:"worm" 记录这层关系。',
+    ratio: 'i = z2/z1（z1 = 蜗杆头数，通常 1–4）',
+  },
+  {
+    name: '凸轮机构',
+    shape: 'cam',
+    desc: '把匀速转动变成从动件指定的往复运动规律，结构简单，适合行程不大的场合。',
+    how: '{shape:"cam", dims:[基圆直径, 升程, 厚]} + 从动件用 rod 或 link 贴住轮廓',
+    note: '画出来是偏心蛋形：转一圈顶起一次，升程就是图上那个「鼓包」的高度。',
+    ratio: '从动件行程 = 升程 rise',
+  },
+  {
+    name: '曲柄滑块',
+    shape: 'link',
+    desc: '把转动变成直线往复（内燃机、冲床、压缩机），或反过来。',
+    how: 'link(曲柄, 短) + link(连杆, 长) + box(滑块)，用 pin 接头串起来',
+    note: '曲柄中心到滑块导路的距离 = 偏置 e；e=0 就是对心曲柄滑块。',
+    ratio: '滑块行程 ≈ 2 × 曲柄长',
+  },
+  {
+    name: '四连杆（铰链四杆）',
+    shape: 'link',
+    desc: '四根杆用铰链连成闭环，能实现复杂的摆动与急回特性，是最基础的连杆机构。',
+    how: '4 个 link（机架/曲柄/连杆/摇杆），links:[{a:"p1/b", b:"p2/a", kind:"pin"}] 逐个接',
+    note: '最短杆 + 最长杆 ≤ 其余两杆之和时才存在整周回转（格拉肖夫条件）。',
+    ratio: '速比随位置变化（急回特性）',
+  },
+  {
+    name: '棘轮机构',
+    shape: 'ratchet',
+    desc: '单向间歇进给：棘爪推一下转一齿，反向被齿背挡住，常用于千斤顶、扳手、送料。',
+    how: '{shape:"ratchet", dims:[外径, 厚], teeth:齿数} + 棘爪用 link',
+    note: '齿是「缓坡 + 直落」的锯齿轮廓，画出来方向一眼可辨。',
+    ratio: '每次进给 = 360°/z',
+  },
+  {
+    name: '槽轮机构（马氏盘）',
+    shape: 'geneva',
+    desc: '把连续转动变成间歇分度转动，比棘轮平稳，常见于转塔、电影放映机、装配分度盘。',
+    how: '{shape:"geneva", dims:[外径, 厚], slots:槽数} + 拨盘（link 或 gear）',
+    note: '槽数是工位数：4 槽 = 每转 90° 停一次。',
+    ratio: '每次分度 = 360°/槽数',
+  },
+  {
+    name: '螺旋传动',
+    shape: 'screw',
+    desc: '把转动变成直线运动，能自锁、能微调，丝杠螺母、螺旋千斤顶都是它。',
+    how: '{shape:"screw", dims:[直径, 长]} + 螺母用 sleeve/cylinder 套上去',
+    note: '画出来是带螺旋升角的螺杆；导程决定「转一圈走多远」。',
+    ratio: 'v = 导程 × n',
+  },
+  {
+    name: '弹簧',
+    shape: 'spring',
+    desc: '储能与复位：压簧、拉簧、扭簧，用来预紧、缓冲、回位。',
+    how: '{shape:"spring", dims:[中径, 自由长度, 线径]}',
+    note: '画出来是真的螺旋线；刚度 ≈ G·d⁴/(8·D³·n)。',
+    ratio: '刚度 k = G·d⁴/(8·D³·n)',
+  },
+  {
+    name: '滚动轴承',
+    shape: 'bearing',
+    desc: '把滑动摩擦换成滚动摩擦，支撑转轴、承受径向（和部分轴向）载荷。',
+    how: '{shape:"bearing", dims:[外径, 内径, 宽]}',
+    note: '画出来是外圈 + 内圈 + 一圈滚珠；配轴时把内径对准轴的直径。',
+    ratio: '—',
+  },
+]
+
+const DESC_WORDS = [
+  ['齿轮', 'gear'], ['齿条', 'rack'], ['带轮', 'pulley'], ['链轮', 'sprocket'],
+  ['凸轮', 'cam'], ['棘轮', 'ratchet'], ['槽轮', 'geneva'], ['蜗杆', 'worm'],
+  ['丝杠', 'screw'], ['弹簧', 'spring'], ['轴承', 'bearing'], ['连杆', 'link'],
+]
+
+function catalogText(only) {
+  const wanted = typeof only === 'string' ? only.trim() : ''
+  const items = wanted
+    ? MECH_CATALOG.filter((item) => item.name.includes(wanted) || item.shape === wanted || item.desc.includes(wanted))
+    : MECH_CATALOG
+  if (!items.length) {
+    return `没有叫「${wanted}」的机构。现有：${MECH_CATALOG.map((item) => item.name).join(' / ')}`
+  }
+  const lines = [
+    wanted ? `机构：${items[0].name}` : `常用机构 ${MECH_CATALOG.length} 种（写 shape 就长出外形，写 desc/label 也会自动认）`,
+    '',
+  ]
+  items.forEach((item, index) => {
+    lines.push(`${wanted ? '' : `${index + 1}. `}${item.name} · shape:"${item.shape}"`)
+    lines.push(`   描述：${item.desc}`)
+    lines.push(`   画法：${item.how}`)
+    lines.push(`   要点：${item.note}`)
+    lines.push(`   关系：${item.ratio}`)
+    lines.push('')
+  })
+  if (!wanted) {
+    lines.push('传动副写在 links 里，a/b 直接给零件 id（不带 /端口）：')
+    lines.push('  {a:"p1", b:"p2", kind:"belt"}   带（crossed:true = 交叉带）')
+    lines.push('  {a:"p1", b:"p2", kind:"chain"}  链')
+    lines.push('  {a:"p1", b:"p2", kind:"mesh"}   齿轮啮合（分度圆相切时也会自动认）')
+    lines.push('  {a:"p1", b:"p2", kind:"rack"}   齿轮齿条；kind:"worm" 蜗轮蜗杆')
+    lines.push('')
+    lines.push('描述即形状：label/desc 里写下面这些词，通用形状会自己变成机构形状——')
+    lines.push(`  ${DESC_WORDS.map(([word, shape]) => `${word}→${shape}`).join('，')}`)
+  }
+  return lines.join('\n')
+}
+
+function optionsOf(raw) {
+  const config = raw && typeof raw === 'object' ? raw : {}
+  return {
+    maxParts: Number.isInteger(config.maxParts) && config.maxParts > 0 ? config.maxParts : 0,
+    inlineImages: ['changed', 'always', 'off'].includes(config.inlineImages) ? config.inlineImages : DEFAULTS.inlineImages,
+    imageWidth: Number.isFinite(config.imageWidth) && config.imageWidth >= 160 ? Math.floor(config.imageWidth) : DEFAULTS.imageWidth,
+    boardDir: typeof config.boardDir === 'string' ? config.boardDir : DEFAULTS.boardDir,
+  }
+}
+
+function hashOf(buffer) {
+  return createHash('sha256').update(buffer).digest('hex')
+}
+
+function errorValue(error) {
+  return { ok: false, error }
+}
+
+function textValue(value) {
+  if (!value || value.ok !== false) return []
+  const error = value.error || {}
+  const lines = [`草稿没有更新：${error.message || '未知错误'}`]
+  if (error.code) lines.push(`code=${error.code}${error.field ? ` field=${error.field}` : ''}`)
+  return [{ type: 'text', text: lines.join('\n') }]
+}
+
+const DRAFT_DESCRIPTION = [
+  '在草稿板上画或改你想象的装配：形状、大致尺寸、颜色、确信度（→不透明度 10–80%）。',
+  '**描述即形状**：写 shape:"gear"/"pulley"/"rack"/"cam"/"ratchet"/"geneva"/"worm"/"screw"/"spring"/"bearing"/"link" 就真的长成齿轮、带轮、齿条；只在 label 或 desc 里写「齿轮」「带轮」等词，通用形状也会自动换成对应外形（会回一条提示）。',
+  '**关系自动成几何**：links 里 a/b 直接写零件 id（不带 /端口）就是传动副——kind:"belt" 会在两个带轮之间自动绕出带子，kind:"chain" 绕出链条，kind:"mesh" 画分度圆并算传动比；齿轮分度圆正好相切时不写也会自动认成啮合。',
+  '画法是三级阶梯：L0 先摆形状；L1 给零件加特征（孔 features bore、凸台 boss、槽 slot）和连接点；L2 加接头 links、传动副与镶套（shape:"sleeve" + insert）。板上会自动标出当前等级。',
+  '件数不设上限：一块板想画 5 件就 5 件，想细到 200 件、每件再叠孔和凸台也可以——注意力集中在哪一处，就只写那一处。',
+  '每次改完都会把整块板写成一个私有格式文件（工作区 drafts/*.draftboard，路径见摘要的「文件：」行）；交付时把这个路径 present 出去，用户点开就是可转可缩的草稿。',
+  '每次调用都是**增量编辑**：不带 id 的零件是新增；带已有 id 的零件默认按 patch 只改你提到的字段（features/ports 追加、同 id 覆盖），没提到的保持原样。所以第二版只写要加细的那几件。',
+  '不确定某个机构该怎么写，先调 draft_mech（常用机构目录：画法、参数、传动比）。',
+  '要整块重画（换方案）必须 reset:true，否则新零件会追加到旧板后面。',
+  '改完的摘要里会列出「传动」「未接」：前者说明这版传得动不动，后者是下一版该补的连接点。画板在右下角实时更新；同样的图另存为 PNG 与 Markdown，没有这个工具的代理也能读到。',
+].join('')
+
+const PEEK_DESCRIPTION = '读回草稿板的摘要（默认最新一版；给 rev 看历史版本）。show_image=true 时附一张渲染图。不改变板。'
+
+const FEATURE_SCHEMA = {
+  type: 'object',
+  properties: {
+    id: { type: 'string', description: '特征标识（如 f0），patch 时按它对上号。不给自动编号。' },
+    kind: { type: 'string', enum: ['bore', 'boss', 'slot'], description: '孔 / 凸台 / 槽。' },
+    dia: { type: 'number', description: '孔或凸台直径（毫米）。bore 必填。' },
+    at: { type: 'array', items: { type: 'number' }, description: '特征在零件顶面上的位置 [x,y]（零件本地坐标，中心为 0）。' },
+    depth: { type: 'number', description: '深度；孔小于板厚就是盲孔，槽默认半个板厚。' },
+    bore: { type: 'number', description: '凸台中心的孔直径（可选）。' },
+    size: { type: 'array', items: { type: 'number' }, description: '槽的长宽 [长,宽]。' },
+    height: { type: 'number', description: '凸台高度，默认 6。' },
+  },
+}
+
+const PORT_SCHEMA = {
+  type: 'object',
+  properties: {
+    id: { type: 'string' },
+    kind: { type: 'string', description: 'bore / end / face / press …，只是标签。' },
+    dia: { type: 'number' },
+    at: { type: 'array', items: { type: 'number' }, description: '零件本地坐标 [x,y,z]。' },
+    axis: { type: 'array', items: { type: 'number' }, description: '轴向单位向量，默认 [0,0,1]。' },
+  },
+  required: ['at'],
+}
+
+export function apply(ctx, rawConfig) {
+  const options = optionsOf(rawConfig)
+  const dir = resolveBoardDir(options)
+
+  const draftOutput = {
+    schema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        rev: { type: 'number' },
+        title: { type: 'string' },
+        level: { type: 'number' },
+        count: { type: 'number' },
+        average: { type: 'number' },
+        ports: { type: 'number' },
+        connected: { type: 'number' },
+        open: { type: 'number' },
+        mechs: { type: 'number' },
+        digest: { type: 'string' },
+        files: { type: 'object' },
+        file: { type: 'string' },
+        error: { type: 'object' },
+      },
+    },
+    render(args, value) {
+      if (!value || value.ok === false) return textValue(value)
+      const blocks = [{ type: 'text', text: String(value.digest || '') }]
+      if (value.image && value.image.attachmentId) blocks.push({ type: 'image', attachment: value.image })
+      else if (value.changed === false && value.rev > 0) {
+        blocks[0].text += '\n（这一版画面上没有变化，所以没有附新图）'
+      }
+      return blocks
+    },
+    presentationMeta(args, value) {
+      return {
+        rev: value && value.rev,
+        level: value && value.level,
+        count: value && value.count,
+        average: value && value.average,
+        title: value && value.title,
+      }
+    },
+  }
+
+  ctx.tools.register({
+    name: 'draft',
+    description: DRAFT_DESCRIPTION,
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['parts'],
+      properties: {
+        title: { type: 'string', description: '板标题，一行。' },
+        note: { type: 'string', description: '一行备注：假设、待定项。' },
+        view: { type: 'string', enum: ['iso', 'front', 'side', 'top'], description: '初始视角，默认 iso。' },
+        reset: { type: 'boolean', description: 'true = 清空重画（换方案时用），默认在上一版上增量编辑。' },
+        parts: {
+          type: 'array',
+          description: `零件列表，件数不限——想细到哪一层就写到哪一层。新增时至少给 shape 和 dims。尺寸：${SHAPE_HINT}。`,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: { type: 'string', description: '稳定标识（如 p1）。已存在的 id 默认按 patch 处理；不给就自动编号。' },
+              op: {
+                type: 'string',
+                enum: ['add', 'patch', 'replace', 'remove'],
+                description: '默认：id 已存在→patch，否则→add。remove 只按 id 删；replace 整件换掉但保留 id。',
+              },
+              label: { type: 'string', description: '列表里显示的名字。' },
+              desc: { type: 'string', description: '一句话说它是什么（如「电机轴上的小齿轮」）。写「齿轮」「带轮」这类词时，通用形状会自动变成机构外形。' },
+              shape: { type: 'string', enum: SHAPE_ENUM, description: '形状。机构形态：gear 齿轮 / sprocket 链轮 / pulley 带轮 / worm 蜗杆 / screw 丝杠 / ratchet 棘轮 / geneva 槽轮 / cam 凸轮 / rack 齿条 / link 连杆 / spring 弹簧 / bearing 轴承。' },
+              teeth: { type: 'number', description: '齿数（gear/sprocket/rack/ratchet）；不给按直径估一个。' },
+              starts: { type: 'number', description: '头数（worm/screw），默认 1。' },
+              slots: { type: 'number', description: '槽数（geneva），默认 4。' },
+              dims: {
+                type: 'array',
+                items: { type: 'number' },
+                description: `毫米：${SHAPE_HINT}。`,
+              },
+              color: { type: 'string', description: '十六进制色，或 gray/blue/orange/teal/red/green/purple/yellow。' },
+              confidence: { type: 'number', description: '0–1；显示为不透明度 10–80%。不给按 0.5。' },
+              role: {
+                type: 'string',
+                enum: ['shell', 'fix', 'drive', 'act'],
+                description:
+                  '分层：shell 壳 / fix 固定机构 / drive 传动 / act 执行机构。也能写中文（"机壳""支架""齿轮""刀"）。不给时按形状猜（齿轮带轮算传动，其余算固定）。画板按层显示隐藏。',
+              },
+              at: { type: 'array', items: { type: 'number' }, description: '中心点 [x,y,z] 毫米；不给的件沿 X 自动排开。' },
+              rot: { type: 'array', items: { type: 'number' }, description: '旋转 [rx,ry,rz] 度。' },
+              features: {
+                type: 'array',
+                description: '详细形状：孔 / 凸台 / 槽，画在零件顶面。patch 时追加，同 id 覆盖。',
+                items: FEATURE_SCHEMA,
+              },
+              ports: {
+                type: 'array',
+                description: '额外连接点。孔和柱端会自动生成端口，通常不用手写。',
+                items: PORT_SCHEMA,
+              },
+              insert: {
+                type: 'object',
+                additionalProperties: false,
+                description: '镶套：把这一件（sleeve）压进宿主件的某个孔，同心同轴落位。',
+                properties: {
+                  host: { type: 'string', description: '宿主零件 id，如 "p1"。' },
+                  feature: { type: 'string', description: '宿主上那个孔的 id，默认 f0。' },
+                },
+                required: ['host'],
+              },
+            },
+          },
+        },
+        links: {
+          type: 'array',
+          description:
+            '接头或传动副。接头写端口 "p1/f0"；传动副直接写零件 id（"p1","p2"）+ kind:"belt"/"chain"/"mesh"/"rack"/"worm"，几何自动补出来。',
+          items: {
+            type: 'object',
+            properties: {
+              a: { type: 'string', description: '零件 id（传动副）或 端口引用 p1/f0（接头）。' },
+              b: { type: 'string', description: '另一个零件 id 或端口。' },
+              kind: {
+                type: 'string',
+                enum: ['bolt', 'press', 'slide', 'pin', 'belt', 'chain', 'mesh', 'rack', 'worm'],
+                description: '接头：栓接 / 压配 / 滑动 / 销。传动副：带 belt / 链 chain / 啮合 mesh / 齿条 rack / 蜗杆 worm。',
+              },
+              crossed: { type: 'boolean', description: 'true = 交叉带（换向），只对 belt 有意义。' },
+              remove: { type: 'boolean', description: 'true = 拆掉这处接头/传动副。' },
+            },
+            required: ['a', 'b'],
+          },
+        },
+      },
+    },
+    output: draftOutput,
+    isConcurrencySafe: () => false,
+    timeoutMs: 20000,
+    async execute(args, exec) {
+      try {
+        const previous = await readBoard(dir)
+        const edited = applyEdits(previous, args)
+        if (!edited.ok) return errorValue(edited.error)
+        if (edited.spec.parts.length === 0) {
+          return errorValue({
+            code: 'DRAFT_INVALID',
+            field: 'parts',
+            message: '删完就没有零件了；想换方案请用 reset:true 并直接给新的 parts',
+          })
+        }
+
+        const normalized = normalize(edited.spec, { maxParts: options.maxParts })
+        if (!normalized.ok) return errorValue(normalized.error)
+
+        const paths = await ensureDirs(dir)
+        const board = normalized.board
+        board.rev = (previous && Number.isInteger(previous.rev) ? previous.rev : 0) + 1
+        board.updatedAt = new Date().toISOString()
+        board.sessionId = exec && exec.agent ? String(exec.agent.id) : undefined
+        board.warnings = edited.warnings.concat(normalized.warnings)
+
+        // 私有格式文件（.draftboard）：写进用户工作区的 drafts/，之后每一版原地覆盖。
+        // 文件名记在板里，标题改了也不改名，免得同一块板散成一堆文件。
+        let draftFile = previous && typeof previous.workspaceFile === 'string' ? previous.workspaceFile : ''
+        const workdir = ctx.get('workingDirectory')
+        if (workdir && typeof workdir.ensure === 'function' && exec && exec.agent) {
+          try {
+            const cwd = await workdir.ensure(exec.agent)
+            if (cwd) {
+              if (!draftFile) draftFile = path.join(cwd, 'drafts', `${draftSlug(board.title)}.draftboard`)
+              await writeDraftFile(draftFile, draftFileText(board))
+              board.workspaceFile = draftFile
+            }
+          } catch {
+            draftFile = ''
+          }
+        }
+
+        const png = renderPng(board, { width: options.imageWidth, height: Math.round(options.imageWidth * 0.75) })
+        const hash = hashOf(png)
+        board.pngHash = hash
+
+        await writeBoard(dir, board)
+        const pngPath = await writeRender(dir, board.rev, png)
+        const digest = digestText(board, paths)
+        await writeDigest(dir, digest)
+
+        const attachments = ctx.get('attachments')
+        const wantImage =
+          options.inlineImages === 'always' ||
+          (options.inlineImages === 'changed' && (!previous || previous.pngHash !== hash))
+        let image
+        if (wantImage && attachments) {
+          try {
+            image = await attachments.saveImage({ data: png, mediaType: 'image/png', name: `draft-rev-${board.rev}.png` })
+          } catch {
+            image = undefined
+          }
+        }
+
+        const summary = summarize(board)
+        const value = {
+          ok: true,
+          rev: board.rev,
+          title: board.title,
+          level: summary.level,
+          levelLabel: LEVEL_LABEL[summary.level] || LEVEL_LABEL[0],
+          count: summary.count,
+          average: summary.average,
+          ports: summary.ports,
+          connected: summary.connected,
+          open: summary.open,
+          low: summary.low,
+          mechs: summary.mechs,
+          warnings: board.warnings,
+          changed: !previous || previous.pngHash !== hash,
+          digest,
+          files: { json: paths.current, md: paths.digest, png: pngPath },
+        }
+        // 只在整个值里出现「有东西」的时候才放可选字段：undefined 不是 lossless JSON，
+        // 会让工具调用被判成无效输出（图没变的那几次就踩过这个坑）。
+        if (image) value.image = image
+        if (draftFile) value.file = draftFile
+        return value
+      } catch (error) {
+        return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'draft_peek',
+    description: PEEK_DESCRIPTION,
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        rev: { type: 'number', description: '要回看的版本号；不给就是最新一版。' },
+        show_image: { type: 'boolean', description: '同时给一张渲染图。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          rev: { type: 'number' },
+          level: { type: 'number' },
+          digest: { type: 'string' },
+          empty: { type: 'boolean' },
+          error: { type: 'object' },
+        },
+      },
+      render(args, value) {
+        if (!value || value.ok === false) return textValue(value)
+        const text = value.empty ? '草稿板还是空的。' : String(value.digest || '')
+        const blocks = [{ type: 'text', text }]
+        if (value.image && value.image.attachmentId) blocks.push({ type: 'image', attachment: value.image })
+        return blocks
+      },
+    },
+    isConcurrencySafe: () => true,
+    timeoutMs: 15000,
+    async execute(args) {
+      try {
+        const wanted = args && Number.isInteger(args.rev) && args.rev > 0 ? args.rev : 0
+        const board = wanted ? await readRevision(dir, wanted) : await readBoard(dir)
+        if (!board) {
+          return {
+            ok: true,
+            empty: true,
+            digest: wanted ? `还没有 rev ${wanted} 这一版。` : '草稿板还是空的。',
+          }
+        }
+        const paths = boardPaths(dir)
+        const digest = digestText(board, paths)
+        const summary = summarize(board)
+        let image
+        if (args && args.show_image) {
+          const attachments = ctx.get('attachments')
+          if (attachments) {
+            let png
+            try {
+              png = await fs.readFile(`${paths.render}/rev-${board.rev}.png`)
+            } catch {
+              png = renderPng(board, { width: options.imageWidth, height: Math.round(options.imageWidth * 0.75) })
+            }
+            try {
+              image = await attachments.saveImage({ data: png, mediaType: 'image/png', name: `draft-peek-${board.rev}.png` })
+            } catch {
+              image = undefined
+            }
+          }
+        }
+        const value = { ok: true, rev: board.rev, level: summary.level, count: board.parts.length, digest }
+        if (image) value.image = image
+        return value
+      } catch (error) {
+        return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'draft_mech',
+    description:
+      '常用机构目录：每种机构的一句话描述、在 draft 里的画法、关键参数与传动比。不确定某个机构怎么画就先调它；给 name 只返回那一种。不改变草稿板。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        name: { type: 'string', description: '机构名或 shape，如「带传动」「齿轮传动」「gear」；不给就列全部。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          text: { type: 'string' },
+        },
+      },
+      render(args, value) {
+        return [{ type: 'text', text: String((value && value.text) || '') }]
+      },
+    },
+    isConcurrencySafe: () => true,
+    timeoutMs: 8000,
+    async execute(args) {
+      return { ok: true, text: catalogText(args && args.name) }
+    },
+  })
+}

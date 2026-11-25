@@ -1,0 +1,294 @@
+/**
+ * 草稿板的全局半边：只提供画板（HTTP 路由 + SSE + 文件监视），**不注册任何工具**。
+ *
+ * 工具在 tools.js，挂在预设作用域里。两边通过 `$DSH_HOME/draft/current.json` 交接：
+ * 文件变了就推一条 SSE，浏览器半边据此重画。
+ */
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+import { boardPaths, boardState, listRevisions, readBoard, readRevision, resolveBoardDir } from './host.js'
+
+export const name = 'freecad-draft'
+
+export const inject = ['webServer']
+
+const ROUTES = '/api/freecad-draft'
+const WORKER_FILE = new URL('./worker.js', import.meta.url)
+const HEARTBEAT_MS = 15000
+const WATCH_DEBOUNCE_MS = 80
+const SAFETY_POLL_MS = 5000
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost'])
+
+function hostnameOf(hostHeader) {
+  const text = String(hostHeader || '')
+  if (text.startsWith('[')) {
+    const end = text.indexOf(']')
+    return end === -1 ? text : text.slice(1, end)
+  }
+  const colon = text.indexOf(':')
+  return colon === -1 ? text : text.slice(0, colon)
+}
+
+/** 同源环回校验：只接受本机页面发起的请求。 */
+function isTrusted(request) {
+  const remote = String(request.socket && request.socket.remoteAddress)
+  if (!LOOPBACK_HOSTS.has(remote)) return false
+  const host = request.headers.host
+  if (typeof host !== 'string' || !LOOPBACK_HOSTS.has(hostnameOf(host))) return false
+  const origin = request.headers.origin
+  if (typeof origin === 'string' && origin.length > 0) {
+    try {
+      if (new URL(origin).host !== host) return false
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
+function writeJson(response, status, body) {
+  const text = JSON.stringify(body)
+  response.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+    'content-length': Buffer.byteLength(text),
+  })
+  response.end(text)
+}
+
+function optionsOf(raw) {
+  const config = raw && typeof raw === 'object' ? raw : {}
+  return {
+    autoOpen: config.autoOpen !== false,
+    boardDir: typeof config.boardDir === 'string' ? config.boardDir : '',
+    pollMs: Number.isFinite(config.pollMs) && config.pollMs >= 500 ? Math.floor(config.pollMs) : 0,
+  }
+}
+
+export function apply(ctx, rawConfig) {
+  const options = optionsOf(rawConfig)
+  const dir = resolveBoardDir(options)
+  const paths = boardPaths(dir)
+
+  /** 当前板（内存副本，只读）。 */
+  let board = null
+  const clients = new Set()
+  let lastMtime = 0
+
+  const broadcast = (rev) => {
+    const payload = `event: rev\ndata: ${JSON.stringify({ rev })}\n\n`
+    for (const client of clients) {
+      try {
+        client.write(payload)
+      } catch {
+        clients.delete(client)
+      }
+    }
+  }
+
+  const reload = async (announce) => {
+    const next = await readBoard(dir)
+    const previousRev = board && Number.isInteger(board.rev) ? board.rev : -1
+    board = next
+    const rev = next && Number.isInteger(next.rev) ? next.rev : 0
+    if (announce && rev !== previousRev) broadcast(rev)
+    return rev
+  }
+
+  // ---- 文件监视 + 心跳 -----------------------------------------------------
+  ctx.effect(() => {
+    let disposed = false
+    let watcher = null
+    let debounce = null
+    let poll = null
+    let heartbeat = null
+
+    const scheduleReload = () => {
+      if (debounce) clearTimeout(debounce)
+      debounce = setTimeout(() => {
+        debounce = null
+        void reload(true)
+      }, WATCH_DEBOUNCE_MS)
+    }
+
+    void (async () => {
+      await fs.mkdir(paths.dir, { recursive: true }).catch(() => {})
+      if (disposed) return
+      await reload(false)
+      try {
+        watcher = fs.watch(paths.dir, { persistent: false }, () => scheduleReload())
+        watcher.on('error', () => {
+          if (watcher) watcher.close()
+          watcher = null
+        })
+      } catch {
+        watcher = null
+      }
+      // fs.watch 在部分文件系统上会漏事件，再兜一层 mtime 轮询。
+      poll = setInterval(async () => {
+        try {
+          const stat = await fs.stat(paths.current)
+          if (stat.mtimeMs !== lastMtime) {
+            lastMtime = stat.mtimeMs
+            await reload(true)
+          }
+        } catch {
+          /* 还没有 current.json */
+        }
+      }, options.pollMs || SAFETY_POLL_MS)
+      poll.unref?.()
+    })()
+
+    heartbeat = setInterval(() => {
+      for (const client of clients) {
+        try {
+          client.write(': ping\n\n')
+        } catch {
+          clients.delete(client)
+        }
+      }
+    }, HEARTBEAT_MS)
+    heartbeat.unref?.()
+
+    return () => {
+      disposed = true
+      if (debounce) clearTimeout(debounce)
+      if (poll) clearInterval(poll)
+      if (heartbeat) clearInterval(heartbeat)
+      if (watcher) {
+        try {
+          watcher.close()
+        } catch {
+          /* ignore */
+        }
+      }
+      for (const client of clients) {
+        try {
+          client.end()
+        } catch {
+          /* ignore */
+        }
+      }
+      clients.clear()
+    }
+  }, 'freecad-draft: watch')
+
+  // ---- 路由 ---------------------------------------------------------------
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: `${ROUTES}/state`,
+        handler: async (request, response) => {
+          if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
+          if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
+          if (!board) await reload(false)
+          if (!board) {
+            return writeJson(response, 200, { ok: true, empty: true, rev: 0, config: { autoOpen: options.autoOpen } })
+          }
+          const state = boardState(board, paths, await listRevisions(dir, 12))
+          state.config = { autoOpen: options.autoOpen }
+          return writeJson(response, 200, state)
+        },
+      }),
+    'freecad-draft: state route',
+  )
+
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: `${ROUTES}/worker.js`,
+        handler: async (request, response) => {
+          if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
+          if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
+          // 渲染 Worker 的源码：由 build.mjs 从 core.js 生成，改了内核跑一次 node build.mjs 就生效。
+          let text
+          try {
+            text = await fs.readFile(WORKER_FILE, 'utf8')
+          } catch {
+            return writeJson(response, 404, { ok: false, message: 'missing worker.js' })
+          }
+          response.writeHead(200, {
+            'content-type': 'text/javascript; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          return response.end(text)
+        },
+      }),
+    'freecad-draft: worker route',
+  )
+
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: `${ROUTES}/events`,
+        handler: (request, response) => {
+          if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
+          if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
+          response.writeHead(200, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-store',
+            connection: 'keep-alive',
+            'x-accel-buffering': 'no',
+          })
+          response.write('retry: 1500\n\n')
+          response.write(`event: rev\ndata: ${JSON.stringify({ rev: board && board.rev ? board.rev : 0 })}\n\n`)
+          clients.add(response)
+          const drop = () => clients.delete(response)
+          request.on('close', drop)
+          request.on('aborted', drop)
+        },
+      }),
+    'freecad-draft: events route',
+  )
+
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: `${ROUTES}/board`,
+        handler: async (request, response) => {
+          if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
+          if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
+          const url = new URL(request.url || '/', 'http://localhost')
+          const requested = Number(url.searchParams.get('rev'))
+          const board = Number.isInteger(requested) && requested > 0 ? await readRevision(dir, requested) : null
+          if (!board) return writeJson(response, 404, { ok: false, message: '没有这一版' })
+          return writeJson(response, 200, board)
+        },
+      }),
+    'freecad-draft: board route',
+  )
+
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: `${ROUTES}/image`,
+        handler: async (request, response) => {
+          if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
+          if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
+          const url = new URL(request.url || '/', 'http://localhost')
+          const requested = Number(url.searchParams.get('rev'))
+          const rev = Number.isInteger(requested) && requested > 0 ? requested : board && board.rev
+          if (!rev) return writeJson(response, 404, { ok: false, message: '还没有草稿' })
+          try {
+            const png = await fs.readFile(path.join(paths.render, `rev-${rev}.png`))
+            response.writeHead(200, {
+              'content-type': 'image/png',
+              'cache-control': 'public, max-age=31536000, immutable',
+              'content-length': png.length,
+            })
+            response.end(png)
+          } catch {
+            writeJson(response, 404, { ok: false, message: `没有 rev ${rev} 的渲染图` })
+          }
+        },
+      }),
+    'freecad-draft: image route',
+  )
+}

@@ -1,0 +1,611 @@
+/**
+ * Host 侧：PNG 光栅化 + 落盘（current.json / history / digest）。
+ * 只在 Node 里跑，可以用 node: 内置模块。
+ */
+/**
+ * 无依赖光栅器 + PNG 编码器。
+ *
+ * 只做一件事：把 `buildScene()` 的多边形列表画进一张 RGBA 缓冲，再编码成 PNG。
+ * 用扫描线填充 + 2× 超采样，纯 JS，不依赖 canvas / OpenGL / 第三方包；
+ * 同样的输入得到同样的字节，方便测试与缓存。
+ */
+import { deflateSync } from 'node:zlib'
+
+const SUPERSAMPLE = 2
+
+function blendPixel(buffer, offset, rgb, alpha) {
+  if (alpha <= 0) return
+  const srcR = rgb[0]
+  const srcG = rgb[1]
+  const srcB = rgb[2]
+  if (alpha >= 1) {
+    buffer[offset] = srcR
+    buffer[offset + 1] = srcG
+    buffer[offset + 2] = srcB
+    buffer[offset + 3] = 255
+    return
+  }
+  const inv = 1 - alpha
+  buffer[offset] = srcR * alpha + buffer[offset] * inv
+  buffer[offset + 1] = srcG * alpha + buffer[offset + 1] * inv
+  buffer[offset + 2] = srcB * alpha + buffer[offset + 2] * inv
+  buffer[offset + 3] = 255
+}
+
+/**
+ * 奇偶规则填充：loops = [外环, 孔环, 孔环…]。
+ * 每行的交点全部收集后按奇偶配对填充，所以面中间被挖掉的孔会真的透出背景 —— 不需要三角化。
+ */
+function fillPolygon(buffer, width, height, loops, rgb, alpha) {
+  if (alpha <= 0) return
+  let minY = Infinity
+  let maxY = -Infinity
+  let total = 0
+  for (const loop of loops) {
+    total += loop.length
+    for (const point of loop) {
+      if (point[1] < minY) minY = point[1]
+      if (point[1] > maxY) maxY = point[1]
+    }
+  }
+  if (total < 3 || !isFinite(minY)) return
+  const firstRow = Math.max(0, Math.floor(minY))
+  const lastRow = Math.min(height - 1, Math.ceil(maxY))
+  const crossings = []
+  for (let row = firstRow; row <= lastRow; row += 1) {
+    const scan = row + 0.5
+    crossings.length = 0
+    for (const loop of loops) {
+      for (let index = 0; index < loop.length; index += 1) {
+        const a = loop[index]
+        const b = loop[(index + 1) % loop.length]
+        if ((a[1] <= scan && b[1] > scan) || (b[1] <= scan && a[1] > scan)) {
+          const t = (scan - a[1]) / (b[1] - a[1])
+          crossings.push(a[0] + t * (b[0] - a[0]))
+        }
+      }
+    }
+    if (crossings.length < 2) continue
+    crossings.sort((left, right) => left - right)
+    for (let index = 0; index + 1 < crossings.length; index += 2) {
+      const from = Math.max(0, Math.ceil(crossings[index] - 0.5))
+      const to = Math.min(width - 1, Math.floor(crossings[index + 1] - 0.5))
+      for (let x = from; x <= to; x += 1) blendPixel(buffer, (row * width + x) * 4, rgb, alpha)
+    }
+  }
+}
+
+function strokeEdge(buffer, width, height, a, b, rgb, alpha, halfWidth) {
+  const minX = Math.max(0, Math.floor(Math.min(a[0], b[0]) - halfWidth - 1))
+  const maxX = Math.min(width - 1, Math.ceil(Math.max(a[0], b[0]) + halfWidth + 1))
+  const minY = Math.max(0, Math.floor(Math.min(a[1], b[1]) - halfWidth - 1))
+  const maxY = Math.min(height - 1, Math.ceil(Math.max(a[1], b[1]) + halfWidth + 1))
+  const dx = b[0] - a[0]
+  const dy = b[1] - a[1]
+  const lengthSquared = dx * dx + dy * dy
+  if (lengthSquared <= 1e-9) return
+  for (let y = minY; y <= maxY; y += 1) {
+    for (let x = minX; x <= maxX; x += 1) {
+      const px = x + 0.5 - a[0]
+      const py = y + 0.5 - a[1]
+      let t = (px * dx + py * dy) / lengthSquared
+      t = t < 0 ? 0 : t > 1 ? 1 : t
+      const ex = px - t * dx
+      const ey = py - t * dy
+      const distance = Math.sqrt(ex * ex + ey * ey)
+      if (distance <= halfWidth) blendPixel(buffer, (y * width + x) * 4, rgb, alpha)
+    }
+  }
+}
+
+function downsample(source, width, height, factor) {
+  const outWidth = Math.floor(width / factor)
+  const outHeight = Math.floor(height / factor)
+  const target = new Uint8Array(outWidth * outHeight * 4)
+  for (let y = 0; y < outHeight; y += 1) {
+    for (let x = 0; x < outWidth; x += 1) {
+      let r = 0
+      let g = 0
+      let b = 0
+      for (let sy = 0; sy < factor; sy += 1) {
+        for (let sx = 0; sx < factor; sx += 1) {
+          const offset = ((y * factor + sy) * width + (x * factor + sx)) * 4
+          r += source[offset]
+          g += source[offset + 1]
+          b += source[offset + 2]
+        }
+      }
+      const count = factor * factor
+      const offset = (y * outWidth + x) * 4
+      target[offset] = Math.round(r / count)
+      target[offset + 1] = Math.round(g / count)
+      target[offset + 2] = Math.round(b / count)
+      target[offset + 3] = 255
+    }
+  }
+  return target
+}
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256)
+  for (let index = 0; index < 256; index += 1) {
+    let value = index
+    for (let bit = 0; bit < 8; bit += 1) {
+      value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1
+    }
+    table[index] = value >>> 0
+  }
+  return table
+})()
+
+function crc32(bytes) {
+  let crc = 0xffffffff
+  for (let index = 0; index < bytes.length; index += 1) {
+    crc = CRC_TABLE[(crc ^ bytes[index]) & 0xff] ^ (crc >>> 8)
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+function pngChunk(type, data) {
+  const typeBytes = Buffer.from(type, 'ascii')
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(data.length, 0)
+  const crcInput = Buffer.concat([typeBytes, data])
+  const crc = Buffer.alloc(4)
+  crc.writeUInt32BE(crc32(crcInput), 0)
+  return Buffer.concat([length, typeBytes, data, crc])
+}
+
+/** RGBA 缓冲 → PNG Buffer。 */
+export function encodePng(width, height, rgba) {
+  const stride = width * 4
+  const raw = Buffer.alloc((stride + 1) * height)
+  for (let y = 0; y < height; y += 1) {
+    raw[y * (stride + 1)] = 0
+    Buffer.from(rgba.buffer, rgba.byteOffset + y * stride, stride).copy(raw, y * (stride + 1) + 1)
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  ihdr[10] = 0
+  ihdr[11] = 0
+  ihdr[12] = 0
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', deflateSync(raw, { level: 9 })),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ])
+}
+
+/**
+ * 渲染一块板。
+ * @param {object} board 归一化后的板
+ * @param {object} [options] { width, height, background, camera, padding }
+ * @returns {{ png: Buffer, width: number, height: number, scene: object }}
+ */
+export function renderBoard(board, options) {
+  const opts = options || {}
+  const width = Math.max(64, Math.floor(opts.width || 720))
+  const height = Math.max(48, Math.floor(opts.height || 540))
+  const padding = typeof opts.padding === 'number' ? opts.padding : 0.1
+  const background = hexToRgb(opts.background || '#f7f8fa')
+  const camera = opts.camera || VIEWS[board.view] || VIEWS.iso
+  const scene = buildScene(board, camera)
+
+  const workWidth = width * SUPERSAMPLE
+  const workHeight = height * SUPERSAMPLE
+  const buffer = new Uint8Array(workWidth * workHeight * 4)
+  for (let offset = 0; offset < buffer.length; offset += 4) {
+    buffer[offset] = background[0]
+    buffer[offset + 1] = background[1]
+    buffer[offset + 2] = background[2]
+    buffer[offset + 3] = 255
+  }
+
+  const fit = fitTransform(scene.bbox, workWidth, workHeight, padding)
+  const project = (point) => [point[0] * fit.scale + fit.offsetX, point[1] * fit.scale + fit.offsetY]
+
+  for (const item of scene.draw) {
+    if (item.kind === 'fill') {
+      const loops = [item.p]
+      if (Array.isArray(item.holes)) for (const hole of item.holes) loops.push(hole)
+      fillPolygon(
+        buffer,
+        workWidth,
+        workHeight,
+        loops.map((loop) => loop.map(project)),
+        hexToRgb(item.fill),
+        item.alpha,
+      )
+    } else {
+      strokeEdge(
+        buffer,
+        workWidth,
+        workHeight,
+        project(item.a),
+        project(item.b),
+        hexToRgb(item.color),
+        item.alpha,
+        (item.width * SUPERSAMPLE) / 2,
+      )
+    }
+  }
+
+  const final = downsample(buffer, workWidth, workHeight, SUPERSAMPLE)
+  return { png: encodePng(width, height, final), width, height, rgba: final, scene }
+}
+
+// ---------------------------------------------------------------------------
+// 持久层
+// ---------------------------------------------------------------------------
+
+/**
+ * 草稿板的持久层：**文件即真相**。
+ *
+ * 工具那一半（tools.js）只负责写 current.json 与 PNG；画板那一半（index.js）只负责读、
+ * 监视变化、推给浏览器。两边不共享内存，任何一边被禁用，另一边仍然工作。
+ */
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import {
+  buildScene,
+  dimsText,
+  fitTransform,
+  hexToRgb,
+  featuresText,
+  LEVEL_LABEL,
+  linkReport,
+  mechText,
+  mechsOf,
+  roleCounts,
+  ROLES,
+  shapeText,
+  SHAPES,
+  summarize,
+  VIEWS,
+} from './core.js'
+
+const HISTORY_KEEP = 30
+const RENDER_KEEP = 12
+
+const LINK_LABEL = { press: '压', bolt: '栓', slide: '滑', pin: '销', auto: '贴合' }
+
+export function resolveBoardDir(config) {
+  const explicit = config && typeof config.boardDir === 'string' && config.boardDir.trim()
+  if (explicit) return path.resolve(explicit.trim())
+  const home = process.env.DSH_HOME && process.env.DSH_HOME.trim()
+  return path.join(home || path.join(os.homedir(), '.dsh'), 'draft')
+}
+
+export function boardPaths(dir) {
+  return {
+    dir,
+    current: path.join(dir, 'current.json'),
+    history: path.join(dir, 'history'),
+    render: path.join(dir, 'render'),
+    digest: path.join(dir, 'digest.md'),
+  }
+}
+
+async function writeAtomic(file, text) {
+  const temp = `${file}.tmp-${process.pid}-${Date.now()}`
+  await fs.writeFile(temp, text, 'utf8')
+  await fs.rename(temp, file)
+}
+
+export async function ensureDirs(dir) {
+  const paths = boardPaths(dir)
+  await fs.mkdir(paths.history, { recursive: true })
+  await fs.mkdir(paths.render, { recursive: true })
+  return paths
+}
+
+export async function readBoard(dir) {
+  try {
+    const text = await fs.readFile(boardPaths(dir).current, 'utf8')
+    const parsed = JSON.parse(text)
+    if (!parsed || parsed.schema !== 'draft-board/1' || !Array.isArray(parsed.parts)) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+/** 读某一版历史（只读回看用），不存在就是 null。 */
+export async function readRevision(dir, rev) {
+  if (!Number.isInteger(rev) || rev <= 0) return null
+  try {
+    const text = await fs.readFile(path.join(boardPaths(dir).history, `rev-${rev}.json`), 'utf8')
+    const parsed = JSON.parse(text)
+    if (!parsed || parsed.schema !== 'draft-board/1' || !Array.isArray(parsed.parts)) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+/** 写入 current.json（原子）、history/rev-N.json，并清理过旧版本。 */
+export async function writeBoard(dir, board) {
+  const paths = await ensureDirs(dir)
+  const text = JSON.stringify(board, null, 2)
+  await writeAtomic(paths.current, text)
+  await writeAtomic(path.join(paths.history, `rev-${board.rev}.json`), text)
+  await prune(paths.history, HISTORY_KEEP, /^rev-(\d+)\.json$/)
+  return paths
+}
+
+async function prune(directory, keep, pattern) {
+  let names = []
+  try {
+    names = await fs.readdir(directory)
+  } catch {
+    return
+  }
+  const ranked = []
+  for (const name of names) {
+    const match = pattern.exec(name)
+    if (!match) continue
+    ranked.push({ name, order: Number(match[1]) })
+  }
+  if (ranked.length <= keep) return
+  ranked.sort((left, right) => left.order - right.order)
+  for (const item of ranked.slice(0, ranked.length - keep)) {
+    try {
+      await fs.unlink(path.join(directory, item.name))
+    } catch {
+      /* 清理失败不影响这次写入 */
+    }
+  }
+}
+
+export async function writeRender(dir, rev, png) {
+  const paths = await ensureDirs(dir)
+  const file = path.join(paths.render, `rev-${rev}.png`)
+  await fs.writeFile(file, png)
+  await prune(paths.render, RENDER_KEEP, /^rev-(\d+)\.png$/)
+  return file
+}
+
+export function renderPng(board, options) {
+  return renderBoard(board, options).png
+}
+
+/** 历史版本索引：版本号只增不改，所以每块的摘要可以永久缓存。 */
+const revisionCache = new Map()
+
+export async function listRevisions(dir, limit) {
+  const keep = Number.isInteger(limit) && limit > 0 ? limit : 12
+  let names = []
+  try {
+    names = await fs.readdir(boardPaths(dir).history)
+  } catch {
+    return []
+  }
+  const revs = []
+  for (const name of names) {
+    const match = /^rev-(\d+)\.json$/.exec(name)
+    if (match) revs.push(Number(match[1]))
+  }
+  revs.sort((left, right) => right - left)
+  const slice = revs.slice(0, keep)
+  const out = []
+  for (const rev of slice) {
+    const key = `${dir}|${rev}`
+    const cached = revisionCache.get(key)
+    if (cached) {
+      out.push(cached)
+      continue
+    }
+    const board = await readRevision(dir, rev)
+    if (!board) continue
+    const summary = summarize(board)
+    const entry = {
+      rev,
+      title: board.title || '',
+      level: summary.level,
+      count: summary.count,
+      at: board.updatedAt || '',
+      note: board.note || '',
+    }
+    revisionCache.set(key, entry)
+    out.push(entry)
+  }
+  return out
+}
+
+const VIEW_LABEL = { iso: '等轴', front: '正视', side: '侧视', top: '俯视' }
+
+function pointText(at) {
+  if (!Array.isArray(at)) return ''
+  return `(${at.map((value) => Math.round(value * 10) / 10).join(',')})`
+}
+
+/** 给人的摘要；模型读到的就是这段文字。 */
+export function digestText(board, paths) {
+  const summary = summarize(board)
+  const report = linkReport(board)
+  const title = board.title ? `「${board.title}」` : ''
+  const view = VIEW_LABEL[board.view] || VIEW_LABEL.iso
+  const level = Number.isInteger(summary.level) ? LEVEL_LABEL[summary.level] : LEVEL_LABEL[0]
+  const joint = report.links.length ? ` · 接头 ${report.links.length}` : ''
+  const mechs = mechsOf(board)
+  const power = mechs.length ? ` · 传动 ${mechs.length}` : ''
+  const lines = [
+    `DRAFT${title} rev ${board.rev} · ${level} · ${view} · ${summary.count} 件 · 平均 ${Math.round(
+      summary.average * 100,
+    )}%${joint}${power}`,
+  ]
+
+  // 分层一览：壳 / 固定 / 传动 / 执行。画板按这四种分组，可以单独隐藏某一层。
+  const counts = roleCounts(board.parts)
+  const layered = Object.keys(ROLES)
+    .filter((key) => counts[key] > 0)
+    .map((key) => `${ROLES[key].label} ${counts[key]}`)
+  if (layered.length > 1) lines.push(`分层：${layered.join(' · ')}`)
+
+  board.parts.forEach((part, index) => {
+    let line = ` ${index + 1} ${part.id || `p${index + 1}`}`
+    if (part.label) line += ` ${part.label}`
+    const spec = SHAPES[part.shape]
+    line += spec && spec.mech ? ` · ${shapeText(part)}` : ` · ${part.shape} · ${dimsText(part)}`
+    line += ` · ${part.color} · ${Math.round(part.confidence * 100)}%`
+    if (part.role && ROLES[part.role]) line += ` · ${ROLES[part.role].label}`
+    if (part.desc) line += ` ·「${part.desc}」`
+    const features = featuresText(part)
+    if (features) line += ` · ${features}`
+    if (part.insert && part.insert.host) line += ` · 镶 ${part.insert.host}/${part.insert.feature}`
+    if (part.confidence < 0.4) line += ' · 未定'
+    lines.push(line)
+  })
+
+  if (report.links.length) {
+    const text = report.links
+      .map((link) => {
+        const joined = `${link.a}${link.auto ? '≈' : '–'}${link.b} ${LINK_LABEL[link.kind] || link.kind}`
+        return link.gap > 0.5 ? `${joined} 间${link.gap}` : joined
+      })
+      .slice(0, 6)
+      .join('、')
+    lines.push(`接：${text}${report.links.length > 6 ? ' …' : ''}`)
+  }
+
+  if (mechs.length) {
+    const text = mechs
+      .slice(0, 6)
+      .map((mech) => mechText(mech, board.parts))
+      .filter(Boolean)
+      .join('、')
+    lines.push(`传动：${text}${mechs.length > 6 ? ' …' : ''}`)
+  }
+
+  if (report.open.length) {
+    const text = report.open
+      .slice(0, 4)
+      .map((port) => {
+        const near = port.nearest
+          ? `（最近 ${port.nearest.ref} 距 ${port.nearest.gap}${port.nearest.aligned ? '，同轴' : '，不同轴'}）`
+          : ''
+        return `${port.ref}${port.dia ? ` ⌀${Math.round(port.dia)}` : ''} @${pointText(port.at)}${near}`
+      })
+      .join('；')
+    lines.push(`未接：${text}${report.open.length > 4 ? ` …共 ${report.open.length} 处` : ''}`)
+  }
+
+  if (summary.low.length) {
+    lines.push(`未定：${summary.low.map((item) => `${item.label} ${Math.round(item.confidence * 100)}%`).join('、')}`)
+  }
+  if (board.note) lines.push(`备注：${board.note}`)
+  if (board.workspaceFile) lines.push(`文件：${board.workspaceFile}`)
+  if (Array.isArray(board.warnings) && board.warnings.length) {
+    lines.push(`注意：${board.warnings.slice(0, 3).join('；')}${board.warnings.length > 3 ? ' …' : ''}`)
+  }
+  if (paths) {
+    lines.push(`看：${paths.digest} · ${path.join(paths.render, `rev-${board.rev}.png`)}`)
+  }
+  return lines.join('\n')
+}
+
+export async function writeDigest(dir, text) {
+  const paths = await ensureDirs(dir)
+  await writeAtomic(paths.digest, `${text}\n`)
+  return paths.digest
+}
+
+/**
+ * 交付文件：`.draftboard` 是这个插件的私有格式（JSON 外壳 + 自描述头），
+ * 落在用户工作区的 `drafts/` 下，一路随会话走。它有两个读者：
+ *   人 —— 在对话末尾点一下，由 DSH 的文档预览分派到本插件注册的渲染器；
+ *   下一轮的模型 —— 纯文本，读得懂，改得动。
+ */
+export const DRAFT_FILE_FORMAT = 'dsh-draft/1'
+
+export function draftSlug(title) {
+  const raw = String(title || '').trim() || 'draft'
+  const cleaned = raw
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[.\-\s]+|[.\-\s]+$/g, '')
+  return (cleaned || 'draft').slice(0, 48)
+}
+
+/** 私有格式的正文：自描述 + 完整可重算的零件表。 */
+export function draftFileText(board) {
+  const summary = summarize(board)
+  return `${JSON.stringify(
+    {
+      format: DRAFT_FILE_FORMAT,
+      kind: 'draft-board',
+      title: board.title || '',
+      rev: board.rev,
+      level: summary.level,
+      levelLabel: LEVEL_LABEL[summary.level] || LEVEL_LABEL[0],
+      view: board.view || 'iso',
+      updatedAt: board.updatedAt || '',
+      note: board.note || '',
+      parts: board.parts,
+      links: Array.isArray(board.links) ? board.links : [],
+    },
+    null,
+    1,
+  )}\n`
+}
+
+export async function writeDraftFile(file, text) {
+  await fs.mkdir(path.dirname(file), { recursive: true })
+  await writeAtomic(file, text)
+  return file
+}
+
+
+/** 画板半边用的状态投影（不含 PNG 字节）。 */
+export function boardState(board, paths, revisions) {
+  const summary = summarize(board)
+  return {
+    ok: true,
+    rev: board.rev,
+    title: board.title || '',
+    note: board.note || '',
+    view: board.view || 'iso',
+    level: summary.level,
+    levelLabel: LEVEL_LABEL[summary.level] || LEVEL_LABEL[0],
+    updatedAt: board.updatedAt || '',
+    count: summary.count,
+    average: summary.average,
+    low: summary.low,
+    features: summary.features,
+    ports: summary.ports,
+    connected: summary.connected,
+    mechs: summary.mechs,
+    links: Array.isArray(board.links) ? board.links : [],
+    warnings: Array.isArray(board.warnings) ? board.warnings : [],
+    parts: board.parts.map((part) => ({
+      id: part.id,
+      label: part.label,
+      desc: part.desc || '',
+      shape: part.shape,
+      teeth: part.teeth,
+      starts: part.starts,
+      slots: part.slots,
+      dims: part.dims,
+      extent: part.extent,
+      hole: part.hole,
+      at: part.at,
+      rot: part.rot,
+      color: part.color,
+      confidence: part.confidence,
+      alpha: part.alpha,
+      auto: part.auto === true,
+      features: Array.isArray(part.features) ? part.features : [],
+      ports: Array.isArray(part.ports) ? part.ports : [],
+      insert: part.insert || null,
+    })),
+    revs: revisions || [],
+    digest: digestText(board, paths),
+    views: Object.keys(VIEWS),
+  }
+}

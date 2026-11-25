@@ -1,0 +1,4648 @@
+/**
+ * freecad 草稿 —— 浏览器半边。
+ *
+ * 两个座位：
+ *   1. 右栏标签页 `sidebar.right.pane.tab`（key = 本插件 id），实时画板；
+ *   2. `shell.overlay` 里一个不渲染东西的 Watcher，只负责第一次收到草稿时把标签页打开。
+ *
+ * 对话里不接管工具行：默认工具行已经会渲染摘要文本与图片，接管反而可能把它们藏起来。
+ *
+ * 数据来自 Host 半边的 `/api/freecad-draft/state` 与 SSE `/api/freecad-draft/events`。
+ * 几何与渲染内核由 build.mjs 从 core.js 原样注入，两边保证一致。
+ */
+window.__ModuleLoader__.load({
+  id: '@local/dsh-freecad-draft',
+  factory(require) {
+    'use strict'
+
+    const React = require('react')
+    const h = React.createElement
+
+    // __CORE_START__ 以下整段由 node build.mjs 从 core.js 生成，不要手改
+    /**
+     * 内核：几何（形状 / 投影 / 装配）+ 渲染（投影到画布）。
+     *
+     * 这一份文件是唯一真源，三处共用：
+     *   1. Host（tools.js / index.js）：算出形状、写摘要
+     *   2. 浏览器主线程：build.mjs 注入 client.js，Worker 起不来时兜底
+     *   3. 渲染 Worker：build.mjs 拼进 worker.js
+     * 所以这里不能出现 node: 内置模块，也不能碰 window / document。
+     */
+
+    /**
+     * 草稿板的几何内核：归一化 → 网格 → 特征边 → 正交投影 → 可绘制列表。
+     *
+     * 这一份源码同时被两个运行时使用：
+     *   - Host 半边（index.js / tools.js / host.js）直接 import；
+     *   - 浏览器半边（client.js）与渲染 Worker（worker.js）由 build.mjs 注入。
+     * 所以这里**不能有任何 import、不能碰 Node 或 DOM**，只用纯函数 + 常量。
+     *
+     * 三级详细度（板上自动判定，不由模型声明）：
+     *   L0 构想  只有原语：形状 + 尺寸 + 颜色 + 确信度
+     *   L1 构造  零件有了特征（孔 / 凸台 / 槽）或端口
+     *   L2 装配  出现了接头（显式或自动）或镶套
+     *
+     * 画法：每个零件先编译成「世界空间顶点 + 面（可带孔环）+ 特征边」，之后每换一个相机只重新投影。
+     * 特征边 = 只画折痕边（两面夹角 > 32°）、边界边和轮廓边，光滑面因此不会出现「分面线」。
+     *
+     * 单位：毫米；坐标：Z 轴朝上；角度：度（对外）/ 弧度（内部）。
+     */
+
+    const SHAPES = {
+      box: { dims: 3, defaults: [40, 40, 40], flat: true },
+      plate: { dims: 3, defaults: [80, 40, 6], flat: true },
+      cylinder: { dims: 2, defaults: [40, 40], axial: true },
+      rod: { dims: 2, defaults: [12, 80], axial: true },
+      sphere: { dims: 1, defaults: [40] },
+      cone: { dims: 3, defaults: [40, 0, 40] },
+      torus: { dims: 2, defaults: [60, 10] },
+      capsule: { dims: 2, defaults: [30, 60] },
+      sleeve: { dims: 2, defaults: [16, 20], axial: true, tube: true },
+      // ---- 机构形态：写 shape 就长成那个零件，不是圆柱加说明文字 -------------
+      gear: { dims: 2, defaults: [120, 14], axial: true, mech: '直齿轮' },
+      sprocket: { dims: 2, defaults: [100, 12], axial: true, mech: '链轮' },
+      pulley: { dims: 2, defaults: [80, 30], axial: true, mech: '带轮' },
+      worm: { dims: 2, defaults: [40, 120], axial: true, mech: '蜗杆' },
+      screw: { dims: 2, defaults: [24, 200], axial: true, mech: '丝杠' },
+      ratchet: { dims: 2, defaults: [90, 10], axial: true, mech: '棘轮' },
+      geneva: { dims: 2, defaults: [80, 10], axial: true, mech: '槽轮' },
+      cam: { dims: 3, defaults: [80, 20, 12], mech: '凸轮' },
+      rack: { dims: 3, defaults: [200, 24, 20], flat: true, mech: '齿条' },
+      link: { dims: 3, defaults: [120, 18, 8], flat: true, mech: '连杆' },
+      spring: { dims: 3, defaults: [20, 60, 6], axial: true, mech: '弹簧' },
+      bearing: { dims: 3, defaults: [52, 25, 12], axial: true, mech: '轴承' },
+    }
+
+    const SHAPE_NAMES = Object.keys(SHAPES)
+
+    /** 机构形态（会真的改外形的那一组），供工具 schema / 摘要共用。 */
+    const MECH_SHAPES = SHAPE_NAMES.filter((name) => SHAPES[name].mech)
+
+    const SHAPE_HINT =
+      'box/plate [宽,深,高]；cylinder/sleeve [外径,长]；rod [直径,长]；sphere [直径]；cone [底径,顶径,高]；torus [外径,管径]；capsule [直径,长]；gear [分度圆直径,厚]；sprocket [分度圆直径,厚]；pulley [外径,厚]；worm/screw [直径,长]；ratchet/geneva [外径,厚]；cam [基圆直径,升程,厚]；rack [长,宽,高]；link [中心距,宽,厚]；spring [中径,自由长度,线径]；bearing [外径,内径,宽]'
+
+    const PALETTE = {
+      gray: '#8a8f98',
+      blue: '#4aa3df',
+      orange: '#e08a2e',
+      teal: '#2fa79b',
+      red: '#e0564f',
+      green: '#5aa469',
+      purple: '#8a6fd1',
+      yellow: '#d8b52a',
+    }
+
+    const VIEWS = {
+      iso: { yaw: -35, pitch: 32 },
+      front: { yaw: 0, pitch: 0 },
+      side: { yaw: 90, pitch: 0 },
+      top: { yaw: 0, pitch: 89 },
+    }
+
+    const LOW_CONFIDENCE = 0.4
+
+    /** 等级标签：板上自动算，模型不需要声明。 */
+    const LEVEL_LABEL = ['L0 构想', 'L1 构造', 'L2 装配']
+
+    /**
+     * 零件分层：一台机器就拆成这四层，画板按层显示/隐藏，便于「只看传动」「只看机壳」。
+     * 写 role 时认英文键，也认中文/口语（"机壳"、"支架"、"齿轮"、"刀"），认不出就当固定件。
+     */
+    const ROLES = {
+      shell: { label: '壳', hint: '机壳、机罩、底座外壳——把东西包起来的那层' },
+      fix: { label: '固定机构', hint: '机架、立柱、支架、轴承座——不动的那层' },
+      drive: { label: '传动', hint: '轴、齿轮、带、链、凸轮——把力送出去的那层' },
+      act: { label: '执行机构', hint: '刀、锯、夹爪、推杆、喷嘴——真正干活的末端' },
+    }
+    const ROLE_KEYS = ['shell', 'fix', 'drive', 'act']
+    const DEFAULT_ROLE = 'fix'
+
+    const ROLE_ALIASES = {
+      shell: ['壳', '机壳', '外壳', '壳体', '机罩', '护罩', '罩', '机架外壳', 'case', 'housing', 'cover', 'shell'],
+      fix: ['固定', '固定机构', '机架', '框架', '立柱', '支架', '支座', '底座', '轴承座', '床身', 'frame', 'mount', 'bracket', 'fixture'],
+      drive: ['传动', '传动机构', '驱动', '动力', '齿轮', '带', '链', '轴', '凸轮', '曲柄', '连杆', '电机', '马达', 'gear', 'belt', 'chain', 'shaft', 'cam', 'motor', 'drive'],
+      act: ['执行', '执行机构', '末端', '末端执行器', '刀', '刀具', '锯', '钻头', '夹爪', '爪', '推杆', '喷嘴', '吸盘', '抓手', 'blade', 'cutter', 'gripper', 'tool', 'actuator', 'nozzle'],
+    }
+
+    /** 把用户写的 role 归一到四个键之一；认不出返回空串（由调用方决定怎么兜底）。 */
+    function roleKey(value) {
+      if (typeof value !== 'string') return ''
+      const text = value.trim().toLowerCase()
+      if (!text) return ''
+      if (ROLE_KEYS.includes(text)) return text
+      for (const key of ROLE_KEYS) if (ROLE_ALIASES[key].includes(text)) return key
+      // 口语描述（「固定支架」「四刀」）按包含关系兜底；执行 > 传动 > 壳 > 固定，末端优先。
+      // 单个汉字也算（「切刀」里的「刀」）——英文单词太短容易误伤，只认长度 ≥2 的。
+      for (const key of ['act', 'drive', 'shell', 'fix']) {
+        if (ROLE_ALIASES[key].some((word) => (word.length > 1 || /[\u4e00-\u9fff]/.test(word)) && text.includes(word))) return key
+      }
+      return ''
+    }
+
+    /** 按形状猜一个默认层：转的、传力的当传动件，其余算固定件。 */
+    function guessRole(shape) {
+      return ['gear', 'sprocket', 'pulley', 'worm', 'ratchet', 'screw', 'rack', 'geneva'].includes(shape) ? 'drive' : DEFAULT_ROLE
+    }
+
+    /** 取一件的分层：老板子没写 role 的，按形状猜一个，不至于全挤进「固定」里。 */
+    function partRole(part) {
+      return roleKey(part && part.role) || guessRole(part && part.shape)
+    }
+
+    /** 数一数每层有几件——摘要和 UI 都用它。 */
+    function roleCounts(parts) {
+      const counts = { shell: 0, fix: 0, drive: 0, act: 0 }
+      for (const part of parts || []) counts[partRole(part)] += 1
+      return counts
+    }
+
+    /** 几何注释色（接头 / 端口），刻意不用材料色，免得和零件混淆。 */
+    const ANNOTATION = { color: '#475569', light: '#a3b1c2' }
+    const OPEN_PORT = { color: '#b45309', light: '#f0a94a' }
+
+    const DEG = Math.PI / 180
+    const DEFAULT_COLOR = PALETTE.gray
+    /**
+     * 件数不设上限：想画多少件就画多少件，细化没有尽头。
+     * 只有这一层「硬闸」用来挡住明显的失控输入（例如把整个点云当零件传进来），
+     * 它不是设计约束——真到这一条，说明调用方传错了东西，而不是「画得太细」。
+     */
+    const HARD_PART_LIMIT = 5000
+    const MAX_FEATURES = 256
+    const MAX_PORTS = 256
+    const SEGMENTS = 28
+    const HOLE_SEGMENTS = 24
+    const SPHERE_LAT = 10
+    const SPHERE_LON = 16
+    const TORUS_MAJOR = 18
+    const TORUS_MINOR = 14
+    const CREASE_DOT = Math.cos((32 * Math.PI) / 180)
+    const EDGE_WIDTH = 1.15
+    const ALIGN_DOT = 0.9
+    const FEATURE_KINDS = ['bore', 'boss', 'slot']
+    const LINK_KINDS = ['bolt', 'press', 'slide', 'pin', 'auto']
+
+    /** 传动副：a/b 直接写零件 id（不带 /端口）。画板会自动补出带、链、分度圆。 */
+    const MECH_KINDS = ['belt', 'chain', 'mesh', 'rack', 'worm']
+
+    /**
+     * 描述 → 形态：只从「通用形状」升格（cylinder→gear 这种），已经写明机构形状的不动。
+     * 所以「这是齿轮」既可以直接写 shape:"gear"，也可以只写 label:"齿轮" 让它自己长出来。
+     */
+    const MORPH_ROUND = ['gear', 'sprocket', 'pulley', 'ratchet', 'geneva', 'worm', 'screw']
+    const MORPH_FLAT = ['rack', 'link']
+    const MORPH_MAP = [
+      ['齿轮箱|齿轮座|齿轮盖|减速箱|轴承座|轴承盖|轴承架|弹簧座|凸轮轴|蜗杆轴|丝杠螺母|连杆销|齿条座', ''],
+      ['齿轮', 'gear'],
+      ['齿条', 'rack'],
+      ['链轮', 'sprocket'],
+      ['带轮|皮带轮|同步带轮', 'pulley'],
+      ['凸轮', 'cam'],
+      ['棘轮', 'ratchet'],
+      ['槽轮', 'geneva'],
+      ['蜗杆', 'worm'],
+      ['丝杠|螺杆', 'screw'],
+      ['弹簧', 'spring'],
+      ['轴承', 'bearing'],
+      ['连杆|摆杆|摇杆', 'link'],
+    ]
+
+    /** 从 label / desc 里读出「这是什么东西」。读不出返回 ''。 */
+    function guessShape(raw) {
+      if (!raw || typeof raw !== 'object') return ''
+      const text = [raw.label, raw.desc, raw.name]
+        .filter((value) => typeof value === 'string')
+        .join(' ')
+      if (!text.trim()) return ''
+      for (const [pattern, shape] of MORPH_MAP) {
+        if (new RegExp(pattern).test(text)) return shape
+      }
+      return ''
+    }
+
+    /** 形状能不能承接这次「描述升格」：只换外形兼容的，别把 block 硬当齿轮。 */
+    function canMorph(from, to) {
+      if (to === '') return false
+      if (MORPH_ROUND.includes(to)) return ['cylinder', 'rod', 'capsule', 'sleeve', ''].includes(from)
+      if (MORPH_FLAT.includes(to)) return ['box', 'plate', ''].includes(from)
+      return false
+    }
+
+    function clamp(value, low, high) {
+      return value < low ? low : value > high ? high : value
+    }
+
+    function alphaOf(confidence) {
+      const c = clamp(typeof confidence === 'number' && isFinite(confidence) ? confidence : 0.5, 0, 1)
+      return Math.round((0.1 + 0.7 * c) * 100) / 100
+    }
+
+    function sanitizeColor(value) {
+      if (typeof value !== 'string') return undefined
+      const text = value.trim().toLowerCase()
+      if (Object.prototype.hasOwnProperty.call(PALETTE, text)) return PALETTE[text]
+      const short = /^#([0-9a-f])([0-9a-f])([0-9a-f])$/.exec(text)
+      if (short) return '#' + short[1] + short[1] + short[2] + short[2] + short[3] + short[3]
+      const long = /^#([0-9a-f]{6})$/.exec(text)
+      if (long) return '#' + long[1]
+      return undefined
+    }
+
+    /** 零件 / 特征的稳定标识：字母数字和 - _，最多 16 字；大小写照原样保留，引用时按原样匹配。 */
+    function sanitizeId(value) {
+      if (typeof value !== 'string') return ''
+      const text = value.trim()
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$/.test(text)) return ''
+      return text
+    }
+
+    function hexToRgb(hex) {
+      const text = typeof hex === 'string' ? hex : DEFAULT_COLOR
+      return [parseInt(text.slice(1, 3), 16), parseInt(text.slice(3, 5), 16), parseInt(text.slice(5, 7), 16)]
+    }
+
+    function rgbToHex(rgb) {
+      const part = (value) => {
+        const clamped = Math.round(clamp(value, 0, 255))
+        return (clamped < 16 ? '0' : '') + clamped.toString(16)
+      }
+      return '#' + part(rgb[0]) + part(rgb[1]) + part(rgb[2])
+    }
+
+    function scaleColor(hex, factor) {
+      const rgb = hexToRgb(hex)
+      return rgbToHex([rgb[0] * factor, rgb[1] * factor, rgb[2] * factor])
+    }
+
+    /** 没给齿数时按尺寸猜一个好看的：齿太密在草稿里会糊成一条边。 */
+    function defaultTeeth(shape, dims) {
+      const span = dims[0]
+      const raw = shape === 'ratchet' ? span / 14 : shape === 'sprocket' || shape === 'rack' ? span / 12 : span / 6
+      return clamp(Math.round(raw), 6, shape === 'gear' ? 72 : 48)
+    }
+
+    /** 外轮廓尺寸 [X, Y, Z]：机构形态按各自的真实外径算（齿顶圆、凸轮最大半径…）。 */
+    function extentOf(shape, dims, extra) {
+      const e = extra || {}
+      switch (shape) {
+        case 'box':
+        case 'plate':
+          return [dims[0], dims[1], dims[2]]
+        case 'cylinder':
+        case 'rod':
+        case 'sleeve':
+          return [dims[0], dims[0], dims[1]]
+        case 'sphere':
+          return [dims[0], dims[0], dims[0]]
+        case 'cone': {
+          const wide = Math.max(dims[0], dims[1])
+          return [wide, wide, dims[2]]
+        }
+        case 'torus':
+          return [dims[0], dims[0], dims[1]]
+        case 'capsule':
+          return [dims[0], dims[0], dims[1] + dims[0]]
+        case 'gear': {
+          const pitch = dims[0]
+          const teeth = Math.max(6, Math.round(e.teeth || defaultTeeth('gear', dims)))
+          const tip = pitch + 2 * (pitch / teeth)
+          return [tip, tip, dims[1]]
+        }
+        case 'sprocket': {
+          const pitch = dims[0]
+          const teeth = Math.max(6, Math.round(e.teeth || defaultTeeth('sprocket', dims)))
+          const tip = pitch * (1 + 1.1 / teeth)
+          return [tip, tip, dims[1]]
+        }
+        case 'pulley':
+        case 'ratchet':
+        case 'geneva':
+        case 'worm':
+        case 'screw':
+          return [dims[0], dims[0], dims[1]]
+        case 'cam':
+          return [dims[0] + dims[1], dims[0] + dims[1], dims[2]]
+        case 'rack':
+          return [dims[0], dims[1], dims[2]]
+        case 'link':
+          return [dims[0] + dims[1], dims[1], dims[2]]
+        case 'spring':
+          return [dims[0] + dims[2], dims[0] + dims[2], dims[1]]
+        case 'bearing':
+          return [dims[0], dims[0], dims[2]]
+        default:
+          return [40, 40, 40]
+      }
+    }
+
+    /** 零件沿自身 Z 轴的厚度：镶套要按这个长度穿过宿主。extent[2] 对所有形状都成立。 */
+    function axisSizeOf(part) {
+      return part.extent[2]
+    }
+
+    function finiteNumber(value) {
+      return typeof value === 'number' && isFinite(value)
+    }
+
+    function readTriple(value) {
+      if (!Array.isArray(value) || value.length < 3) return null
+      if (!finiteNumber(value[0]) || !finiteNumber(value[1]) || !finiteNumber(value[2])) return null
+      return [value[0], value[1], value[2]]
+    }
+
+    function readPair(value) {
+      if (!Array.isArray(value) || value.length < 2) return null
+      if (!finiteNumber(value[0]) || !finiteNumber(value[1])) return null
+      return [value[0], value[1]]
+    }
+
+    // ---------------------------------------------------------------------------
+    // 归一化
+    // ---------------------------------------------------------------------------
+
+    function invalid(field, message) {
+      return { ok: false, error: { code: 'DRAFT_INVALID', field, message } }
+    }
+
+    function round2(value) {
+      return Math.round(value * 100) / 100
+    }
+
+    /** 连杆两端销孔直径：给了 bore 特征就用它，否则按杆宽估。 */
+    function linkPin(dims, features) {
+      const bore = (features || []).find((feature) => feature.kind === 'bore')
+      return bore ? bore.dia : round2(dims[1] * 0.34)
+    }
+
+    function readFeature(raw, field, shape, extent, warnings) {
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+        return invalid(field, '特征必须是对象，如 { kind:"bore", dia:8 }')
+      }
+      const kind = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : ''
+      if (!FEATURE_KINDS.includes(kind)) {
+        return invalid(`${field}.kind`, `特征 kind 只能是 ${FEATURE_KINDS.join(' / ')}，收到 ${JSON.stringify(raw.kind)}`)
+      }
+      const halfW = extent[0] / 2
+      const halfD = extent[1] / 2
+      const halfH = extent[2] / 2
+      const at = readPair(raw.at) || [0, 0]
+
+      if (kind === 'bore') {
+        if (!finiteNumber(raw.dia) || raw.dia <= 0) {
+          return invalid(`${field}.dia`, '孔需要一个正数直径 dia（毫米）')
+        }
+        const dia = raw.dia
+        const radius = dia / 2
+        if (radius * 2 >= Math.min(extent[0], extent[1]) - 1) {
+          warnings.push(`${field} ⌀${round2(dia)} 太大，宿主放不下，已忽略这个孔`)
+          return null
+        }
+        const limitX = Math.max(0, halfW - radius - 0.5)
+        const limitY = Math.max(0, halfD - radius - 0.5)
+        const cx = clamp(at[0], -limitX, limitX)
+        const cy = clamp(at[1], -limitY, limitY)
+        if (Math.abs(cx - at[0]) > 0.01 || Math.abs(cy - at[1]) > 0.01) {
+          warnings.push(`${field} 位置超出零件，已挪到 (${round2(cx)}, ${round2(cy)})`)
+        }
+        let depth = extent[2]
+        let through = true
+        if (finiteNumber(raw.depth) && raw.depth > 0 && raw.depth < extent[2] - 0.5) {
+          depth = raw.depth
+          through = false
+        } else if (raw.depth !== undefined && finiteNumber(raw.depth) && raw.depth < extent[2] - 0.5) {
+          warnings.push(`${field}.depth 无效，按通孔画`)
+        }
+        return { kind: 'bore', dia, at: [cx, cy], depth, through, z: halfH }
+      }
+
+      if (kind === 'boss') {
+        const dia = finiteNumber(raw.dia) && raw.dia > 0 ? raw.dia : Math.max(4, Math.min(extent[0], extent[1]) * 0.3)
+        const height = finiteNumber(raw.height) && raw.height > 0 ? raw.height : 6
+        if (dia / 2 >= Math.min(extent[0], extent[1]) / 2 - 1) {
+          warnings.push(`${field} 凸台 ⌀${round2(dia)} 太大，已忽略`)
+          return null
+        }
+        const cx = clamp(at[0], -(halfW - dia / 2), halfW - dia / 2)
+        const cy = clamp(at[1], -(halfD - dia / 2), halfD - dia / 2)
+        const bore = finiteNumber(raw.bore) && raw.bore > 0 && raw.bore < dia ? raw.bore : undefined
+        if (raw.bore !== undefined && !bore) warnings.push(`${field}.bore 必须小于凸台直径，已忽略`)
+        return { kind: 'boss', dia, height, at: [cx, cy], bore, z: halfH }
+      }
+
+      const size = readPair(raw.size) || [Math.max(4, extent[0] * 0.3), Math.max(3, extent[1] * 0.2)]
+      const length = Math.min(size[0], extent[0] - 2)
+      const width = Math.min(size[1], extent[1] - 2)
+      if (length < 1 || width < 1) {
+        warnings.push(`${field} 槽尺寸太小，已忽略`)
+        return null
+      }
+      const depth = finiteNumber(raw.depth) && raw.depth > 0 ? Math.min(raw.depth, extent[2] * 0.95) : extent[2] * 0.5
+      const cx = clamp(at[0], -(halfW - length / 2), halfW - length / 2)
+      const cy = clamp(at[1], -(halfD - width / 2), halfD - width / 2)
+      return { kind: 'slot', at: [cx, cy], size: [length, width], depth, z: halfH }
+    }
+
+    /**
+     * 原始输入 → 板。只有「无法理解」才返回 ok:false；其余降级并写 warnings。
+     */
+    function normalize(input, options) {
+      const opts = options || {}
+      // 0 / 负数 / 不给 = 不限件数；只有显式给了上限才用。
+      const maxParts = finiteNumber(opts.maxParts) && opts.maxParts > 0 ? Math.floor(opts.maxParts) : HARD_PART_LIMIT
+      const warnings = []
+
+      if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+        return invalid('$', '需要一个对象：{ title?, note?, view?, parts:[…], links?:[…] }')
+      }
+
+      const rawParts = input.parts
+      if (!Array.isArray(rawParts) || rawParts.length === 0) {
+        return invalid('parts', 'parts 必须是非空数组，每件至少给 shape 和 dims')
+      }
+      if (rawParts.length > maxParts) {
+        return invalid(
+          'parts',
+          `一次收到 ${rawParts.length} 件，超过 ${maxParts} 件的安全闸——件数本身不限，这多半是传错了内容（比如把整份表格当成零件列表）`,
+        )
+      }
+
+      const parts = []
+      const usedIds = new Set()
+
+      for (let index = 0; index < rawParts.length; index += 1) {
+        const raw = rawParts[index]
+        const field = `parts[${index}]`
+        if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+          return invalid(field, '每个零件必须是对象')
+        }
+        let shape = typeof raw.shape === 'string' ? raw.shape.trim().toLowerCase() : ''
+        if (shape && !Object.prototype.hasOwnProperty.call(SHAPES, shape)) {
+          return invalid(
+            `${field}.shape`,
+            `shape 必须是 ${SHAPE_NAMES.join(' / ')} 之一，收到 ${JSON.stringify(raw.shape)}`,
+          )
+        }
+        // 描述即形状：label/desc 里写了「齿轮」，圆柱就长成齿轮。已经写明机构形状的不动。
+        const guessed = guessShape(raw)
+        if (!shape || !Object.prototype.hasOwnProperty.call(SHAPES, shape)) {
+          if (!shape && canMorph('', guessed)) {
+            shape = guessed
+            warnings.push(`${field} 没给 shape，按描述画成 ${guessed}（${SHAPES[guessed].mech}）`)
+          } else if (!shape) {
+            return invalid(
+              `${field}.shape`,
+              `shape 必须是 ${SHAPE_NAMES.join(' / ')} 之一；也可以只在 label/desc 里写「齿轮」「带轮」等描述，让它自己挑形状`,
+            )
+          }
+        } else if (guessed && guessed !== shape && canMorph(shape, guessed)) {
+          warnings.push(`${field}：描述里写了「${SHAPES[guessed].mech}」，shape 由 ${shape} 改成 ${guessed}`)
+          shape = guessed
+        }
+        const spec = SHAPES[shape]
+        const inputDims = Array.isArray(raw.dims) ? raw.dims.filter(finiteNumber) : []
+        if (!Array.isArray(raw.dims)) {
+          warnings.push(`${field}.dims 缺失，已按 ${shape} 默认尺寸补齐`)
+        } else if (raw.dims.length !== spec.dims) {
+          warnings.push(
+            `${field}.dims 应为 ${spec.dims} 个数，收到 ${raw.dims.length} 个，已${raw.dims.length > spec.dims ? '截断' : '补齐'}`,
+          )
+        }
+        const dims = []
+        for (let position = 0; position < spec.dims; position += 1) {
+          const value = inputDims[position]
+          if (finiteNumber(value) && value > 0) {
+            dims.push(value)
+          } else {
+            if (inputDims.length > position) warnings.push(`${field}.dims[${position}] 非正数，改用默认 ${spec.defaults[position]} mm`)
+            dims.push(spec.defaults[position])
+          }
+        }
+
+        let color = sanitizeColor(raw.color)
+        if (!color) {
+          if (raw.color !== undefined) warnings.push(`${field}.color 无法识别，已用灰色`)
+          color = DEFAULT_COLOR
+        }
+
+        let confidence = 0.5
+        if (finiteNumber(raw.confidence)) {
+          confidence = clamp(raw.confidence, 0, 1)
+          if (raw.confidence < 0 || raw.confidence > 1) warnings.push(`${field}.confidence 超出 0–1，已夹住`)
+        }
+
+        let id = sanitizeId(raw.id)
+        if (raw.id !== undefined && !id) warnings.push(`${field}.id 只接受小写字母数字和 - _，已自动编号`)
+        if (id && usedIds.has(id)) {
+          warnings.push(`${field}.id「${id}」重复，已重新编号`)
+          id = ''
+        }
+        if (!id) id = `p${parts.length + 1}`
+        while (usedIds.has(id)) id = `p${parts.length + 1}${usedIds.size}`
+        usedIds.add(id)
+
+        // 机构参数：齿数 / 头数 / 槽数。都是可选，缺了按尺寸猜。
+        let teeth = 0
+        if (raw.teeth !== undefined) {
+          if (!finiteNumber(raw.teeth) || raw.teeth < 3) {
+            warnings.push(`${field}.teeth 需要 ≥3 的整数，已按尺寸猜`)
+          } else {
+            teeth = Math.round(raw.teeth)
+            if (teeth > 200) {
+              warnings.push(`${field}.teeth 超过 200，已夹到 200`)
+              teeth = 200
+            }
+          }
+        }
+        if (!teeth && SHAPES[shape].mech) teeth = defaultTeeth(shape, dims)
+        let starts = 1
+        if (finiteNumber(raw.starts) && raw.starts >= 1) starts = clamp(Math.round(raw.starts), 1, 8)
+        let slots = 4
+        if (finiteNumber(raw.slots) && raw.slots >= 3) slots = clamp(Math.round(raw.slots), 3, 12)
+
+        const extent = extentOf(shape, dims, { teeth })
+        const label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim().slice(0, 24) : ''
+        const desc = typeof raw.desc === 'string' && raw.desc.trim() ? raw.desc.trim().slice(0, 60) : ''
+
+        // ---- 特征 -------------------------------------------------------------
+        const features = []
+        const featureIds = new Set()
+        if (raw.features !== undefined) {
+          if (!Array.isArray(raw.features)) {
+            warnings.push(`${field}.features 应为数组，已忽略`)
+          } else {
+            if (raw.features.length > MAX_FEATURES) {
+              warnings.push(`${field}.features 超过 ${MAX_FEATURES} 条，只取前 ${MAX_FEATURES} 条`)
+            }
+            for (let fi = 0; fi < Math.min(raw.features.length, MAX_FEATURES); fi += 1) {
+              const parsed = readFeature(raw.features[fi], `${field}.features[${fi}]`, shape, extent, warnings)
+              if (parsed && parsed.ok === false) return parsed
+              if (!parsed) continue
+              if (spec.axial) {
+                if (parsed.kind !== 'bore') {
+                  warnings.push(`${field}.features[${fi}]：${shape} 只支持过轴线的孔，其它特征已忽略`)
+                  continue
+                }
+                if (Math.hypot(parsed.at[0], parsed.at[1]) > 0.5) {
+                  warnings.push(`${field}.features[${fi}]：${shape} 的孔必须过轴线，已挪到中心`)
+                }
+                parsed.at = [0, 0]
+                parsed.through = true
+                parsed.depth = dims[1]
+              } else if (!spec.flat) {
+                warnings.push(`${field}.features[${fi}]：${shape} 不支持特征，已忽略（换 box/plate/cylinder 才画得出细节）`)
+                continue
+              } else if ((shape === 'rack' || shape === 'link') && parsed.kind !== 'bore') {
+                warnings.push(`${field}.features[${fi}]：${shape} 只画得出通孔，${parsed.kind} 已忽略`)
+                continue
+              }
+              let fid = sanitizeId(raw.features[fi] && raw.features[fi].id) || `f${features.length}`
+              while (featureIds.has(fid)) fid = `${fid}x`
+              featureIds.add(fid)
+              parsed.id = fid
+              features.push(parsed)
+              // 带孔的凸台 = 凸台 + 一个同心的通孔，渲染时不需要特例。
+              if (parsed.kind === 'boss' && parsed.bore) {
+                features.push({
+                  kind: 'bore',
+                  id: `${fid}b`,
+                  dia: parsed.bore,
+                  at: [parsed.at[0], parsed.at[1]],
+                  depth: extent[2],
+                  through: true,
+                  z: extent[2] / 2,
+                  derived: true,
+                })
+              }
+            }
+          }
+        }
+
+        // 镶套/衬套必须有内孔；没有就按「没给」补一个，免得渲染出实心柱。
+        let hole
+        if (shape === 'sleeve') {
+          const inner = features.find((feature) => feature.kind === 'bore')
+          if (inner) {
+            hole = inner.dia
+          } else {
+            hole = round2(dims[0] * 0.55)
+            warnings.push(`${field}：sleeve 需要一个内孔，已按外径的 55% 补 ⌀${hole}`)
+            features.push({ kind: 'bore', id: 'f0', dia: hole, at: [0, 0], depth: dims[1], through: true, z: dims[1] / 2 })
+          }
+          if (hole >= dims[0] - 0.5) {
+            const fixed = round2(hole + 3)
+            warnings.push(`${field}：衬套外径 ⌀${dims[0]} 不大于内孔 ⌀${hole}，已改 ⌀${fixed}`)
+            dims[0] = fixed
+          }
+        } else if (spec.axial) {
+          const inner = features.find((feature) => feature.kind === 'bore')
+          if (inner) hole = inner.dia
+        }
+
+        // ---- 端口 -------------------------------------------------------------
+        const ports = []
+        if (spec.flat) {
+          for (const feature of features) {
+            if (feature.derived) continue
+            if (feature.kind === 'bore') {
+              ports.push({
+                id: feature.id,
+                kind: 'bore',
+                dia: feature.dia,
+                p: [feature.at[0], feature.at[1], extent[2] / 2],
+                n: [0, 0, 1],
+              })
+            } else if (feature.kind === 'boss' && feature.bore) {
+              ports.push({
+                id: feature.id,
+                kind: 'boss',
+                dia: feature.bore,
+                p: [feature.at[0], feature.at[1], extent[2] / 2 + feature.height],
+                n: [0, 0, 1],
+              })
+            } else if (feature.kind === 'slot') {
+              // 槽也是连接点：销在槽里滑动、滑块沿槽走，都靠它对接。
+              ports.push({
+                id: feature.id,
+                kind: 'slot',
+                dia: 0,
+                p: [feature.at[0], feature.at[1], extent[2] / 2],
+                n: [0, 0, 1],
+              })
+            }
+          }
+        } else if (shape === 'sleeve') {
+          ports.push({ id: 's', kind: 'press', dia: hole || dims[0] * 0.55, p: [0, 0, 0], n: [0, 0, 1] })
+        } else if (spec.axial) {
+          const half = extent[2] / 2
+          const dia = hole || dims[0]
+          ports.push({ id: 'e0', kind: hole ? 'bore' : 'end', dia, p: [0, 0, -half], n: [0, 0, -1] })
+          ports.push({ id: 'e1', kind: hole ? 'bore' : 'end', dia, p: [0, 0, half], n: [0, 0, 1] })
+        }
+
+        // 连杆两端是销孔，齿条两端是安装面：这两类要各有一个能对上的端口。
+        if (shape === 'link') {
+          const pin = linkPin(dims, features)
+          ports.push({ id: 'a', kind: 'bore', dia: pin, p: [-dims[0] / 2, 0, 0], n: [0, 0, 1] })
+          ports.push({ id: 'b', kind: 'bore', dia: pin, p: [dims[0] / 2, 0, 0], n: [0, 0, 1] })
+        } else if (shape === 'rack') {
+          ports.push({ id: 'x0', kind: 'face', dia: 0, p: [-dims[0] / 2, 0, 0], n: [-1, 0, 0] })
+          ports.push({ id: 'x1', kind: 'face', dia: 0, p: [dims[0] / 2, 0, 0], n: [1, 0, 0] })
+        }
+
+        let declaredPorts = false
+        if (raw.ports !== undefined) {
+          if (!Array.isArray(raw.ports)) {
+            warnings.push(`${field}.ports 应为数组，已忽略`)
+          } else if (raw.ports.length > MAX_PORTS) {
+            warnings.push(`${field}.ports 超过 ${MAX_PORTS} 个，只取前 ${MAX_PORTS} 个`)
+          }
+          const list = Array.isArray(raw.ports) ? raw.ports.slice(0, MAX_PORTS) : []
+          for (let pi = 0; pi < list.length; pi += 1) {
+            const rawPort = list[pi]
+            const at = rawPort && readTriple(rawPort.at)
+            if (!at) {
+              warnings.push(`${field}.ports[${pi}].at 需要 [x,y,z]，已忽略`)
+              continue
+            }
+            let pid = sanitizeId(rawPort.id) || `x${ports.length}`
+            while (ports.some((port) => port.id === pid)) pid = `${pid}x`
+            const axis = readTriple(rawPort.axis) || [0, 0, 1]
+            const length = Math.hypot(axis[0], axis[1], axis[2]) || 1
+            ports.push({
+              id: pid,
+              kind: typeof rawPort.kind === 'string' ? rawPort.kind.trim().slice(0, 10) : 'face',
+              dia: finiteNumber(rawPort.dia) && rawPort.dia > 0 ? rawPort.dia : 0,
+              p: at,
+              n: [axis[0] / length, axis[1] / length, axis[2] / length],
+            })
+            declaredPorts = true
+          }
+        }
+
+        // ---- 镶套引用 ---------------------------------------------------------
+        let insert = null
+        if (raw.insert !== undefined && raw.insert !== null) {
+          if (typeof raw.insert !== 'object' || Array.isArray(raw.insert)) {
+            return invalid(`${field}.insert`, 'insert 需要 { host:"p1", feature:"f0" }')
+          }
+          const host = sanitizeId(raw.insert.host)
+          if (!host) return invalid(`${field}.insert.host`, 'insert.host 需要宿主零件的 id，如 "p1"')
+          const feature = sanitizeId(raw.insert.feature) || 'f0'
+          insert = { host, feature, note: typeof raw.insert.note === 'string' ? raw.insert.note.slice(0, 40) : '' }
+        }
+
+        const at = readTriple(raw.at)
+        // 分层：写什么认什么，没写就按形状猜（转的算传动，其余算固定）。
+        const rawRole = raw.role === undefined || raw.role === null ? '' : raw.role
+        let role = roleKey(rawRole)
+        if (!role) {
+          role = guessRole(shape)
+          if (typeof rawRole === 'string' && rawRole.trim()) {
+            warnings.push(`${field}.role 认不出 ${JSON.stringify(rawRole)}，按「${ROLES[role].label}」处理`)
+          }
+        }
+        parts.push({
+          id,
+          label,
+          desc,
+          role,
+          roleLabel: ROLES[role].label,
+          shape,
+          dims,
+          extent,
+          hole,
+          teeth,
+          starts,
+          slots,
+          at,
+          rot: readTriple(raw.rot) || [0, 0, 0],
+          color,
+          confidence,
+          alpha: alphaOf(confidence),
+          features,
+          ports,
+          declaredPorts,
+          insert,
+        })
+      }
+
+      // ---- 自动排布：没给 at 的件沿 +X 依次摆开并落地（z = 高度/2）------------
+      let cursor = 0
+      for (const part of parts) {
+        if (part.at || part.insert) continue
+        const halfX = part.extent[0] / 2
+        const gap = Math.max(8, part.extent[0] * 0.3)
+        part.at = [cursor + halfX, 0, part.extent[2] / 2]
+        part.auto = true
+        cursor = part.at[0] + halfX + gap
+      }
+
+      // ---- 镶套落位：与宿主同心同轴，长度至少盖过宿主厚度 ---------------------
+      const byId = new Map(parts.map((part) => [part.id, part]))
+      if (parts.some((part) => part.insert)) {
+        const pending = parts.filter((part) => part.insert)
+        for (let pass = 0; pass < 4 && pending.length; pass += 1) {
+          for (let index = pending.length - 1; index >= 0; index -= 1) {
+            const part = pending[index]
+            const host = byId.get(part.insert.host)
+            if (!host) {
+              return invalid(`parts[${index}].insert.host`, `板上没有宿主零件 id=${part.insert.host}，先用 id 声明它`)
+            }
+            if (!host.at) continue
+            if (host.insert) {
+              // 宿主自己也是镶件：它的位置先要定下来，下一轮再来。
+              if (!host.at) continue
+            }
+            const bore = host.features.find((feature) => feature.id === part.insert.feature)
+            if (!bore || bore.kind !== 'bore') {
+              const known = host.features.filter((f) => f.kind === 'bore').map((f) => f.id)
+              return invalid(
+                `parts[${index}].insert.feature`,
+                known.length
+                  ? `${host.id} 上没有 id=${part.insert.feature} 的孔；现有：${known.join(' / ')}`
+                  : `${host.id} 上还没有孔，先给宿主加 features:[{kind:"bore", dia:…}]`,
+              )
+            }
+            part.insert.feature = bore.id
+            part.insert.hostPart = host.id
+            part.at = host.at.slice()
+            part.rot = host.rot.slice()
+            part.dims[1] = Math.max(part.dims[1], axisSizeOf(host) + 1.5)
+            part.extent = extentOf(part.shape, part.dims, { teeth: part.teeth })
+            part.buriedIn = host.id
+            pending.splice(index, 1)
+          }
+        }
+        if (pending.length) {
+          return invalid('insert', '镶套关系出现环，或者宿主没有坐标；给宿主显式 at 或拆掉一环')
+        }
+      }
+
+      // ---- 接头 ---------------------------------------------------------------
+      const links = []
+      if (input.links !== undefined) {
+        if (!Array.isArray(input.links)) {
+          warnings.push('links 应为数组，已忽略')
+        } else {
+          for (let index = 0; index < input.links.length; index += 1) {
+            const raw = input.links[index]
+            const field = `links[${index}]`
+            if (!raw || typeof raw !== 'object') {
+              warnings.push(`${field} 不是对象，已忽略`)
+              continue
+            }
+            const a = typeof raw.a === 'string' ? raw.a.trim() : ''
+            const b = typeof raw.b === 'string' ? raw.b.trim() : ''
+            if (!a || !b || a === b) {
+              warnings.push(`${field} 需要两个不同的引用，如 {a:"p1/f0", b:"p2/e0"} 或 {a:"p1", b:"p2", kind:"belt"}`)
+              continue
+            }
+            const kindRaw = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : ''
+            // 传动副：a/b 直接写零件 id（不带 /端口），几何由画板自己补出来。
+            const isMech = MECH_KINDS.includes(kindRaw) || (!a.includes('/') && !b.includes('/'))
+            if (isMech) {
+              const pa = parts.find((part) => part.id === a)
+              const pb = parts.find((part) => part.id === b)
+              if (!pa || !pb) {
+                warnings.push(`${field}：传动副要写零件 id（不带 /端口），「${!pa ? a : b}」不在板上，已忽略`)
+                continue
+              }
+              const kind = MECH_KINDS.includes(kindRaw) ? kindRaw : 'mesh'
+              if (links.some((link) => link.mech && link.kind === kind && ((link.a === a && link.b === b) || (link.a === b && link.b === a)))) continue
+              links.push({ a, b, kind, mech: true, crossed: raw.crossed === true })
+              continue
+            }
+            const ownerA = portOwner(parts, a)
+            const ownerB = portOwner(parts, b)
+            // 零件不存在 = 写错 id；零件在但端口没了 = 上一版改掉了这个特征。前者报错，后者降级。
+            if (!ownerA && !parts.some((part) => part.id === a.split('/')[0])) {
+              return invalid(`${field}.a`, `零件「${a.split('/')[0]}」不存在；引用形状是 零件id/端口id`)
+            }
+            if (!ownerB && !parts.some((part) => part.id === b.split('/')[0])) {
+              return invalid(`${field}.b`, `零件「${b.split('/')[0]}」不存在；引用形状是 零件id/端口id`)
+            }
+            if (!ownerA || !ownerB) {
+              warnings.push(`${field} 端口「${!ownerA ? a : b}」已经不存在（零件被改过？），这处接头已忽略`)
+              continue
+            }
+            const kind = LINK_KINDS.includes(raw.kind) ? raw.kind : 'auto'
+            if (links.some((link) => (link.a === a && link.b === b) || (link.a === b && link.b === a))) continue
+            links.push({ a, b, kind: kind === 'auto' ? 'bolt' : kind })
+          }
+        }
+      }
+
+      const level = levelOf(parts, links)
+      const board = {
+        schema: 'draft-board/1',
+        rev: 0,
+        title: typeof input.title === 'string' ? input.title.trim().slice(0, 40) : '',
+        note: typeof input.note === 'string' ? input.note.trim().slice(0, 160) : '',
+        view: 'iso',
+        level,
+        parts,
+        links,
+        warnings,
+      }
+
+      const view = typeof input.view === 'string' && Object.prototype.hasOwnProperty.call(VIEWS, input.view) ? input.view : 'iso'
+      if (input.view !== undefined && view !== input.view) warnings.push(`view 只能是 ${Object.keys(VIEWS).join('/')}，已用 iso`)
+      board.view = view
+      // 等级只认「人/模型明确声明过的东西」：写了 links 或用了 insert 才算 L2。
+      // 自动认出来的贴合接头照样画、照样报，但不会自己把板抬到 L2。
+      board.level = levelOf(parts, board.links)
+
+      return { ok: true, warnings, board }
+    }
+
+    function levelOf(parts, links) {
+      let base = 0
+      for (const part of parts) {
+        // 柱端、孔口这些自动端口不算「加细」；只有真的画了特征或手写端口才升到 L1。
+        if ((part.features || []).length > 0 || part.declaredPorts === true) base = Math.max(base, 1)
+        if (part.insert) base = Math.max(base, 2)
+      }
+      if (links.length > 0) base = Math.max(base, 2)
+      return base
+    }
+
+    function portOwner(parts, ref) {
+      const slash = ref.indexOf('/')
+      if (slash <= 0) return null
+      const partId = ref.slice(0, slash)
+      const portId = ref.slice(slash + 1)
+      const part = parts.find((item) => item.id === partId)
+      if (!part) return null
+      const port = part.ports.find((item) => item.id === portId)
+      return port ? { part, port } : null
+    }
+
+    // ---------------------------------------------------------------------------
+    // 增量编辑：上一版 + 这一版的改动 → 完整 spec
+    // ---------------------------------------------------------------------------
+
+    function cloneJson(value) {
+      return JSON.parse(JSON.stringify(value))
+    }
+
+    /**
+     * 把「上一版板子」和「这一次要改的东西」合并成一份完整 spec，交给 normalize 再校验一遍。
+     *
+     * op 语义：
+     *   add      新加一件（给了已存在的 id 就报错）
+     *   patch    只改提到的字段（features / ports 追加，同 id 覆盖）—— 逐步加细节就用它
+     *   replace  整件替换（id 保留）
+     *   remove   删掉这一件
+     * 不带 op 时：id 已存在 → patch，否则 → add。
+     */
+    function applyEdits(previous, request) {
+      const input = request && typeof request === 'object' ? request : {}
+      const reset = input.reset === true
+      const warnings = []
+      const base = {
+        title: '',
+        note: '',
+        view: 'iso',
+        parts: [],
+        links: [],
+      }
+      if (!reset && previous && Array.isArray(previous.parts)) {
+        base.title = typeof previous.title === 'string' ? previous.title : ''
+        base.note = typeof previous.note === 'string' ? previous.note : ''
+        base.view = typeof previous.view === 'string' ? previous.view : 'iso'
+        base.parts = cloneJson(previous.parts).map((part, index) => {
+          if (!sanitizeId(part.id)) part.id = `p${index + 1}`
+          return part
+        })
+        base.links = Array.isArray(previous.links) ? cloneJson(previous.links) : []
+      }
+
+      if (typeof input.title === 'string') base.title = input.title
+      if (typeof input.note === 'string') base.note = input.note
+      if (typeof input.view === 'string') base.view = input.view
+
+      const rawParts = input.parts
+      if (rawParts !== undefined && !Array.isArray(rawParts)) {
+        return invalid('parts', 'parts 必须是数组')
+      }
+      const list = Array.isArray(rawParts) ? rawParts : []
+      if (!reset && base.parts.length === 0 && list.length === 0 && input.links === undefined) {
+        return invalid('parts', '板上还没有东西，第一版要给 parts')
+      }
+
+      const indexOf = (id) => base.parts.findIndex((part) => part.id === id)
+      let nextNumber = base.parts.reduce((max, part) => {
+        const match = /^p(\d+)$/.exec(part.id)
+        return match ? Math.max(max, Number(match[1])) : max
+      }, 0)
+
+      for (let index = 0; index < list.length; index += 1) {
+        const field = `parts[${index}]`
+        const raw = list[index]
+        if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+          return invalid(field, '每个零件必须是对象')
+        }
+        const id = sanitizeId(raw.id)
+        const op =
+          typeof raw.op === 'string' && ['add', 'patch', 'replace', 'remove'].includes(raw.op)
+            ? raw.op
+            : id && indexOf(id) >= 0
+              ? 'patch'
+              : 'add'
+        const body = cloneJson(raw)
+        delete body.op
+
+        if (op === 'remove') {
+          const at = id ? indexOf(id) : -1
+          if (at < 0) {
+            warnings.push(`${field}.id=${id || '(空)'} 不在板上，删除已跳过`)
+            continue
+          }
+          const [removed] = base.parts.splice(at, 1)
+          base.links = base.links.filter((link) => !String(link.a).startsWith(`${removed.id}/`) && !String(link.b).startsWith(`${removed.id}/`))
+          continue
+        }
+
+        if (op === 'add' || op === 'replace') {
+          if (id && indexOf(id) >= 0) {
+            if (op === 'add') {
+              return invalid(`${field}.id`, `id=${id} 已存在；想改它用 op:"patch"，想整件换掉用 op:"replace"`)
+            }
+            body.id = id
+            base.parts[indexOf(id)] = body
+            continue
+          }
+          if (!id) {
+            nextNumber += 1
+            body.id = `p${nextNumber}`
+          } else {
+            body.id = id
+          }
+          base.parts.push(body)
+          continue
+        }
+
+        // patch
+        const at = id ? indexOf(id) : -1
+        if (at < 0) {
+          return invalid(`${field}.id`, `板上没有 id=${id || '(空)'}；新加一件不要带 op:"patch"`)
+        }
+        const target = base.parts[at]
+        for (const key of Object.keys(body)) {
+          const value = body[key]
+          if (value === undefined) continue
+          if (key === 'features' || key === 'ports') {
+            if (!Array.isArray(value)) continue
+            const kept = Array.isArray(target[key]) ? target[key] : []
+            for (const item of value) {
+              const itemId = item && sanitizeId(item.id)
+              const position = itemId ? kept.findIndex((entry) => entry && entry.id === itemId) : -1
+              if (position >= 0) kept[position] = item
+              else kept.push(item)
+            }
+            target[key] = kept
+            continue
+          }
+          if (key === 'insert') {
+            target.insert = value
+            continue
+          }
+          target[key] = value
+        }
+        target.id = id
+      }
+
+      if (Array.isArray(input.links)) {
+        for (const raw of input.links) {
+          if (!raw || typeof raw !== 'object') continue
+          if (raw.remove === true) {
+            base.links = base.links.filter((link) => !(link.a === raw.a && link.b === raw.b))
+            continue
+          }
+          const a = typeof raw.a === 'string' ? raw.a.trim() : ''
+          const b = typeof raw.b === 'string' ? raw.b.trim() : ''
+          if (!a || !b) continue
+          if (base.links.some((link) => (link.a === a && link.b === b) || (link.a === b && link.b === a))) continue
+          const entry = { a, b, kind: typeof raw.kind === 'string' ? raw.kind : 'bolt' }
+          if (raw.crossed === true) entry.crossed = true
+          base.links.push(entry)
+        }
+      }
+
+      if (reset) base.links = Array.isArray(input.links) ? base.links : []
+
+      return { ok: true, spec: base, warnings }
+    }
+
+    // ---------------------------------------------------------------------------
+    // 端口坐标
+    // ---------------------------------------------------------------------------
+
+    function rotationMatrix(rot) {
+      const rx = (rot[0] || 0) * DEG
+      const ry = (rot[1] || 0) * DEG
+      const rz = (rot[2] || 0) * DEG
+      const cx = Math.cos(rx)
+      const sx = Math.sin(rx)
+      const cy = Math.cos(ry)
+      const sy = Math.sin(ry)
+      const cz = Math.cos(rz)
+      const sz = Math.sin(rz)
+      return [
+        [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+        [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+        [-sy, cy * sx, cy * cx],
+      ]
+    }
+
+    function applyMatrix(m, v) {
+      return [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+      ]
+    }
+
+    /** 端口的世界坐标与轴向。镶套 / 接头 / 未接提示都用它。 */
+    function portWorld(part, port) {
+      const rotation = rotationMatrix(part.rot || [0, 0, 0])
+      const local = applyMatrix(rotation, port.p)
+      const at = part.at || [0, 0, 0]
+      return {
+        p: [local[0] + at[0], local[1] + at[1], local[2] + at[2]],
+        n: applyMatrix(rotation, port.n),
+      }
+    }
+
+    function distance(a, b) {
+      return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])
+    }
+
+    /**
+     * 接头报告：显式接头 + 自动认出来的（同轴且贴得很近）。
+     * 未接的端口会带上「最近的那个」，这就是下一版要补的东西。
+     */
+    function linkReport(board) {
+      const parts = Array.isArray(board && board.parts) ? board.parts : []
+      const entries = []
+      for (let index = 0; index < parts.length; index += 1) {
+        const part = parts[index]
+        for (const port of part.ports || []) {
+          const world = portWorld(part, port)
+          entries.push({
+            ref: `${part.id}/${port.id}`,
+            partIndex: index,
+            partId: part.id,
+            label: part.label,
+            kind: port.kind,
+            dia: port.dia || 0,
+            p: world.p,
+            n: world.n,
+          })
+        }
+      }
+      const taken = new Set()
+      const links = []
+
+      const push = (a, b, kind, auto) => {
+        const gap = distance(a.p, b.p)
+        const dot = a.n[0] * b.n[0] + a.n[1] * b.n[1] + a.n[2] * b.n[2]
+        links.push({ a: a.ref, b: b.ref, kind, auto, gap: round2(gap), aligned: Math.abs(dot) >= ALIGN_DOT, dot: round2(dot) })
+        taken.add(a.ref)
+        taken.add(b.ref)
+      }
+
+      // 镶套 → 宿主孔：几何上必然同心，直接算一处压配接头，不靠距离阈值。
+      for (const part of parts) {
+        if (!part.insert) continue
+        const host = parts.find((item) => item.id === part.insert.host)
+        if (!host) continue
+        const a = entries.find((entry) => entry.ref === `${host.id}/${part.insert.feature}`)
+        const b = entries.find((entry) => entry.partId === part.id)
+        if (a && b && !taken.has(a.ref) && !taken.has(b.ref)) push(a, b, 'press', true)
+      }
+
+      for (const link of Array.isArray(board.links) ? board.links : []) {
+        const a = entries.find((entry) => entry.ref === link.a)
+        const b = entries.find((entry) => entry.ref === link.b)
+        if (!a || !b || a.ref === b.ref) continue
+        if (taken.has(a.ref) || taken.has(b.ref)) continue
+        push(a, b, link.kind || 'bolt', false)
+      }
+
+      // 自动配对：只认「同轴且几乎贴住」，按间隙从小到大贪心。
+      const pairs = []
+      for (let i = 0; i < entries.length; i += 1) {
+        for (let j = i + 1; j < entries.length; j += 1) {
+          const a = entries[i]
+          const b = entries[j]
+          if (a.partIndex === b.partIndex) continue
+          if (taken.has(a.ref) || taken.has(b.ref)) continue
+          const dot = a.n[0] * b.n[0] + a.n[1] * b.n[1] + a.n[2] * b.n[2]
+          if (Math.abs(dot) < ALIGN_DOT) continue
+          const snap = Math.max(2.5, Math.min(6, Math.min(a.dia || 6, b.dia || 6) * 0.6))
+          const gap = distance(a.p, b.p)
+          if (gap > snap) continue
+          pairs.push({ a, b, gap })
+        }
+      }
+      pairs.sort((left, right) => left.gap - right.gap)
+      for (const pair of pairs) {
+        if (taken.has(pair.a.ref) || taken.has(pair.b.ref)) continue
+        push(pair.a, pair.b, 'auto', true)
+      }
+
+      const open = []
+      for (const entry of entries) {
+        if (taken.has(entry.ref)) continue
+        let nearest = null
+        for (const other of entries) {
+          if (other.partIndex === entry.partIndex || taken.has(other.ref)) continue
+          const gap = distance(entry.p, other.p)
+          if (!nearest || gap < nearest.gap) {
+            const dot = entry.n[0] * other.n[0] + entry.n[1] * other.n[1] + entry.n[2] * other.n[2]
+            nearest = { ref: other.ref, gap: round2(gap), aligned: Math.abs(dot) >= ALIGN_DOT }
+          }
+        }
+        open.push({
+          ref: entry.ref,
+          partId: entry.partId,
+          label: entry.label,
+          kind: entry.kind,
+          dia: entry.dia,
+          at: entry.p.map(round2),
+          nearest,
+        })
+      }
+
+      return { links, open, total: entries.length, connected: taken.size }
+    }
+
+    // ---------------------------------------------------------------------------
+    // 网格
+    // ---------------------------------------------------------------------------
+
+    function createMesh() {
+      const verts = []
+      const faces = []
+      const addPoint = (point) => {
+        verts.push(point)
+        return verts.length - 1
+      }
+      const addLoop = (points) => points.map(addPoint)
+      const addFace = (v, holes, inner) => {
+        const face = holes && holes.length ? { v, holes } : { v }
+        if (inner) face.inner = true
+        faces.push(face)
+        return face
+      }
+      return { verts, faces, addPoint, addLoop, addFace }
+    }
+
+    function circleLoop(cx, cy, cz, radius, segments) {
+      const points = []
+      for (let index = 0; index < segments; index += 1) {
+        const angle = (index / segments) * Math.PI * 2
+        points.push([cx + Math.cos(angle) * radius, cy + Math.sin(angle) * radius, cz])
+      }
+      return points
+    }
+
+    /** 绕 Z 轴的回转体：profile = [[半径, z], …]，支持首尾半径为 0 的尖点。 */
+    function lathe(profile, segments, capBottom, capTop) {
+      const verts = []
+      const rings = []
+      for (const [radius, z] of profile) {
+        if (radius <= 1e-9) {
+          rings.push({ pole: verts.length })
+          verts.push([0, 0, z])
+          continue
+        }
+        const ring = []
+        for (let index = 0; index < segments; index += 1) {
+          const angle = (index / segments) * Math.PI * 2
+          ring.push(verts.length)
+          verts.push([Math.cos(angle) * radius, Math.sin(angle) * radius, z])
+        }
+        rings.push({ ring })
+      }
+
+      const faces = []
+      for (let index = 0; index + 1 < rings.length; index += 1) {
+        const lower = rings[index]
+        const upper = rings[index + 1]
+        for (let segment = 0; segment < segments; segment += 1) {
+          const next = (segment + 1) % segments
+          let indices
+          if (lower.pole !== undefined && upper.pole !== undefined) continue
+          if (lower.pole !== undefined) {
+            indices = [lower.pole, upper.ring[segment], upper.ring[next]]
+          } else if (upper.pole !== undefined) {
+            indices = [lower.ring[segment], lower.ring[next], upper.pole]
+          } else {
+            indices = [lower.ring[segment], lower.ring[next], upper.ring[next], upper.ring[segment]]
+          }
+          faces.push({ v: indices })
+        }
+      }
+
+      if (capBottom && rings[0] && rings[0].ring) {
+        faces.push({ v: rings[0].ring.slice().reverse() })
+      }
+      if (capTop && rings[rings.length - 1] && rings[rings.length - 1].ring) {
+        faces.push({ v: rings[rings.length - 1].ring.slice() })
+      }
+      return { verts, faces }
+    }
+
+    function torusMesh(outer, tube) {
+      const major = Math.max((outer - tube) / 2, 0.5)
+      const minor = tube / 2
+      const verts = []
+      for (let i = 0; i < TORUS_MAJOR; i += 1) {
+        const u = (i / TORUS_MAJOR) * Math.PI * 2
+        for (let j = 0; j < TORUS_MINOR; j += 1) {
+          const v = (j / TORUS_MINOR) * Math.PI * 2
+          verts.push([
+            (major + minor * Math.cos(v)) * Math.cos(u),
+            (major + minor * Math.cos(v)) * Math.sin(u),
+            minor * Math.sin(v),
+          ])
+        }
+      }
+      const faces = []
+      for (let i = 0; i < TORUS_MAJOR; i += 1) {
+        for (let j = 0; j < TORUS_MINOR; j += 1) {
+          const i1 = (i + 1) % TORUS_MAJOR
+          const j1 = (j + 1) % TORUS_MINOR
+          faces.push({ v: [i * TORUS_MINOR + j, i1 * TORUS_MINOR + j, i1 * TORUS_MINOR + j1, i * TORUS_MINOR + j1] })
+        }
+      }
+      return { verts, faces }
+    }
+
+    function sphereProfile(diameter) {
+      const r = diameter / 2
+      const profile = []
+      for (let index = 0; index <= SPHERE_LAT; index += 1) {
+        const phi = -Math.PI / 2 + (index / SPHERE_LAT) * Math.PI
+        profile.push([Math.cos(phi) * r, Math.sin(phi) * r])
+      }
+      return profile
+    }
+
+    function capsuleProfile(diameter, length) {
+      const r = diameter / 2
+      const half = length / 2
+      const profile = []
+      const bands = 6
+      for (let index = 0; index <= bands; index += 1) {
+        const phi = -Math.PI / 2 + (index / bands) * (Math.PI / 2)
+        profile.push([Math.cos(phi) * r, -half + Math.sin(phi) * r])
+      }
+      for (let index = 0; index <= bands; index += 1) {
+        const phi = (index / bands) * (Math.PI / 2)
+        profile.push([Math.cos(phi) * r, half + Math.sin(phi) * r])
+      }
+      return profile
+    }
+
+    /** 方块/板：顶面（+Z）和底面（-Z）可以被孔、槽打穿；凸台从顶面长出来。 */
+    function boxMesh(w, d, h, features) {
+      const x = w / 2
+      const y = d / 2
+      const z = h / 2
+      const mesh = createMesh()
+      const corners = [
+        [-x, -y, -z],
+        [x, -y, -z],
+        [x, y, -z],
+        [-x, y, -z],
+        [-x, -y, z],
+        [x, -y, z],
+        [x, y, z],
+        [-x, y, z],
+      ].map(mesh.addPoint)
+
+      mesh.addFace([corners[1], corners[2], corners[6], corners[5]])
+      mesh.addFace([corners[0], corners[4], corners[7], corners[3]])
+      mesh.addFace([corners[3], corners[7], corners[6], corners[2]])
+      mesh.addFace([corners[0], corners[1], corners[5], corners[4]])
+      const topFace = mesh.addFace([corners[4], corners[5], corners[6], corners[7]])
+      const bottomFace = mesh.addFace([corners[0], corners[3], corners[2], corners[1]])
+
+      const holesOnTop = []
+      const holesOnBottom = []
+
+      for (const feature of features || []) {
+        if (feature.kind === 'bore') {
+          const radius = feature.dia / 2
+          const cx = feature.at[0]
+          const cy = feature.at[1]
+          const topLoop = mesh.addLoop(circleLoop(cx, cy, z, radius, HOLE_SEGMENTS))
+          holesOnTop.push(topLoop)
+          const bottomZ = feature.through ? -z : z - feature.depth
+          const bottomLoop = mesh.addLoop(circleLoop(cx, cy, bottomZ, radius, HOLE_SEGMENTS))
+          if (feature.through) holesOnBottom.push(bottomLoop)
+          for (let index = 0; index < HOLE_SEGMENTS; index += 1) {
+            const next = (index + 1) % HOLE_SEGMENTS
+            mesh.addFace([topLoop[index], topLoop[next], bottomLoop[next], bottomLoop[index]], null, true)
+          }
+          if (!feature.through) mesh.addFace(bottomLoop.slice())
+          continue
+        }
+
+        if (feature.kind === 'slot') {
+          const [length, width] = feature.size
+          const hx = length / 2
+          const hy = width / 2
+          const cx = feature.at[0]
+          const cy = feature.at[1]
+          const rect = [
+            [cx - hx, cy - hy],
+            [cx + hx, cy - hy],
+            [cx + hx, cy + hy],
+            [cx - hx, cy + hy],
+          ]
+          const topLoop = mesh.addLoop(rect.map(([px, py]) => [px, py, z]))
+          const bottomLoop = mesh.addLoop(rect.map(([px, py]) => [px, py, z - feature.depth]))
+          holesOnTop.push(topLoop)
+          for (let index = 0; index < 4; index += 1) {
+            const next = (index + 1) % 4
+            mesh.addFace([topLoop[index], topLoop[next], bottomLoop[next], bottomLoop[index]], null, true)
+          }
+          mesh.addFace(bottomLoop.slice())
+          continue
+        }
+
+        if (feature.kind === 'boss') {
+          const radius = feature.dia / 2
+          const cx = feature.at[0]
+          const cy = feature.at[1]
+          const baseLoop = mesh.addLoop(circleLoop(cx, cy, z, radius, HOLE_SEGMENTS))
+          const topLoop = mesh.addLoop(circleLoop(cx, cy, z + feature.height, radius, HOLE_SEGMENTS))
+          const capHoles = []
+          if (feature.bore) {
+            const inner = mesh.addLoop(circleLoop(cx, cy, z + feature.height, feature.bore / 2, HOLE_SEGMENTS))
+            capHoles.push(inner)
+            const baseInner = mesh.addLoop(circleLoop(cx, cy, z, feature.bore / 2, HOLE_SEGMENTS))
+            for (let index = 0; index < HOLE_SEGMENTS; index += 1) {
+              const next = (index + 1) % HOLE_SEGMENTS
+              // 孔壁的法线朝轴心，所以绕序和凸台外壁相反。
+              mesh.addFace([inner[index], inner[next], baseInner[next], baseInner[index]], null, true)
+            }
+          }
+          mesh.addFace(topLoop.slice(), capHoles)
+          for (let index = 0; index < HOLE_SEGMENTS; index += 1) {
+            const next = (index + 1) % HOLE_SEGMENTS
+            mesh.addFace([baseLoop[index], baseLoop[next], topLoop[next], topLoop[index]])
+          }
+        }
+      }
+
+      if (holesOnTop.length) topFace.holes = holesOnTop
+      if (holesOnBottom.length) bottomFace.holes = holesOnBottom
+      return { verts: mesh.verts, faces: mesh.faces }
+    }
+
+    /** 圆柱类：给了内孔就是管（衬套、带孔的柱）。 */
+    function cylinderMesh(outer, length, inner) {
+      const ro = outer / 2
+      const h = length / 2
+      if (!inner) {
+        return lathe(
+          [
+            [ro, -h],
+            [ro, h],
+          ],
+          SEGMENTS,
+          true,
+          true,
+        )
+      }
+      const ri = Math.max(0.2, inner / 2)
+      return lathe(
+        [
+          [ri, -h],
+          [ro, -h],
+          [ro, h],
+          [ri, h],
+          [ri, -h],
+        ],
+        SEGMENTS,
+        false,
+        false,
+      )
+    }
+
+    /** 管的孔壁：把法线朝轴心的那圈面标成内壁（投影时只画背对相机的那半边）。 */
+    function markInnerWall(mesh, radius) {
+      for (const face of mesh.faces) {
+        let cx = 0
+        let cy = 0
+        for (const index of face.v) {
+          cx += mesh.verts[index][0]
+          cy += mesh.verts[index][1]
+        }
+        cx /= face.v.length
+        cy /= face.v.length
+        const r = Math.hypot(cx, cy)
+        if (r < radius * 0.7 || r > radius * 1.12) continue
+        const normal = faceNormal(mesh.verts, face.v)
+        if ((normal[0] * cx + normal[1] * cy) / (r || 1) < -0.3) face.inner = true
+      }
+    }
+
+    // ---------------------------------------------------------------------------
+    // 机构形态：轮廓挤出 / 回转 / 螺旋扫掠
+    // ---------------------------------------------------------------------------
+
+    /** 平板类（齿条）上的通孔。 */
+    function featureHoles(features) {
+      const holes = []
+      for (const feature of features || []) {
+        if (feature.kind !== 'bore') continue
+        holes.push(circle2D(feature.at[0], feature.at[1], feature.dia / 2, HOLE_SEGMENTS))
+      }
+      return holes
+    }
+
+    function circle2D(cx, cy, radius, segments) {
+      const points = []
+      for (let index = 0; index < segments; index += 1) {
+        const angle = (index / segments) * Math.PI * 2
+        points.push([cx + Math.cos(angle) * radius, cy + Math.sin(angle) * radius])
+      }
+      return points
+    }
+
+    function mergeMesh() {
+      const verts = []
+      const faces = []
+      for (let index = 0; index < arguments.length; index += 1) {
+        const mesh = arguments[index]
+        const offset = verts.length
+        for (const point of mesh.verts) verts.push(point)
+        for (const face of mesh.faces) {
+          const next = { v: face.v.map((value) => value + offset) }
+          if (face.holes) next.holes = face.holes.map((hole) => hole.map((value) => value + offset))
+          if (face.inner) next.inner = true
+          faces.push(next)
+        }
+      }
+      return { verts, faces }
+    }
+
+    /**
+     * 任意二维轮廓沿 Z 挤出（带孔）。齿轮/齿条/凸轮/棘轮/槽轮/连杆都走这一条路，
+     * 所以「写个形状」和「真的长出齿」之间只差一个轮廓函数。
+     */
+    function prismMesh(loop, thickness, holes) {
+      const mesh = createMesh()
+      const half = thickness / 2
+      const top = mesh.addLoop(loop.map(([x, y]) => [x, y, half]))
+      const bottom = mesh.addLoop(loop.map(([x, y]) => [x, y, -half]))
+      const topHoles = []
+      const bottomHoles = []
+
+      for (const hole of holes || []) {
+        const topLoop = mesh.addLoop(hole.map(([x, y]) => [x, y, half]))
+        const bottomLoop = mesh.addLoop(hole.map(([x, y]) => [x, y, -half]))
+        topHoles.push(topLoop)
+        bottomHoles.push(bottomLoop)
+        for (let index = 0; index < topLoop.length; index += 1) {
+          const next = (index + 1) % topLoop.length
+          // 孔壁法线朝轴心：投影时只画背对相机的那半，孔才看起来是凹进去的。
+          mesh.addFace([topLoop[index], topLoop[next], bottomLoop[next], bottomLoop[index]], null, true)
+        }
+      }
+
+      mesh.addFace(top.slice(), topHoles)
+      mesh.addFace(bottom.slice().reverse(), bottomHoles.map((hole) => hole.slice().reverse()))
+      for (let index = 0; index < top.length; index += 1) {
+        const next = (index + 1) % top.length
+        mesh.addFace([top[index], bottom[index], bottom[next], top[next]])
+      }
+      return { verts: mesh.verts, faces: mesh.faces }
+    }
+
+    /** 直齿轮轮廓：齿槽底 → 齿面 → 齿顶 → 齿面，逐齿绕一圈。 */
+    function gearProfile(pitchRadius, teeth) {
+      const module = (2 * pitchRadius) / teeth
+      const tip = pitchRadius + module
+      const root = Math.max(pitchRadius * 0.2, pitchRadius - 1.25 * module)
+      const step = (Math.PI * 2) / teeth
+      const points = []
+      const add = (angle, radius) => points.push([Math.cos(angle) * radius, Math.sin(angle) * radius])
+      for (let index = 0; index < teeth; index += 1) {
+        const base = index * step
+        add(base, root)
+        add(base + 0.19 * step, root)
+        add(base + 0.34 * step, root)
+        add(base + 0.42 * step, tip)
+        add(base + 0.46 * step, tip)
+        add(base + 0.54 * step, tip)
+        add(base + 0.58 * step, tip)
+        add(base + 0.66 * step, root)
+      }
+      return points
+    }
+
+    /** 链轮：齿矮而圆，齿槽深，看上去就是吃链条的那个轮。 */
+    function sprocketProfile(pitchRadius, teeth) {
+      const step = (Math.PI * 2) / teeth
+      const tip = pitchRadius * (1 + 0.6 / teeth)
+      const root = pitchRadius * (1 - 0.75 / teeth)
+      const points = []
+      const add = (angle, radius) => points.push([Math.cos(angle) * radius, Math.sin(angle) * radius])
+      for (let index = 0; index < teeth; index += 1) {
+        const base = index * step
+        add(base, root)
+        add(base + 0.22 * step, root)
+        add(base + 0.32 * step, tip)
+        add(base + 0.5 * step, tip)
+        add(base + 0.68 * step, tip)
+        add(base + 0.78 * step, root)
+      }
+      return points
+    }
+
+    /** 棘轮：缓坡上升 + 径向直落的锯齿轮廓。 */
+    function ratchetProfile(radius, teeth) {
+      const step = (Math.PI * 2) / teeth
+      const root = radius * 0.72
+      const points = []
+      const add = (angle, r) => points.push([Math.cos(angle) * r, Math.sin(angle) * r])
+      for (let index = 0; index < teeth; index += 1) {
+        const base = index * step
+        add(base, root)
+        add(base + 0.16 * step, root)
+        add(base + 0.55 * step, radius * 0.88)
+        add(base + 0.94 * step, radius)
+        add(base + 0.96 * step, root)
+      }
+      return points
+    }
+
+    /** 槽轮：圆盘上开 n 条开口槽（槽口朝外），拨盘销子从槽里进出。 */
+    function genevaProfile(radius, slots) {
+      const step = (Math.PI * 2) / slots
+      const half = 0.1 * step
+      const inner = radius * 0.58
+      const points = []
+      const at = (angle, r) => points.push([Math.cos(angle) * r, Math.sin(angle) * r])
+      for (let index = 0; index < slots; index += 1) {
+        const base = index * step
+        // 槽口两侧到槽底
+        at(base - half, radius)
+        const samples = 4
+        for (let k = 1; k < samples; k += 1) at(base - half + (2 * half * k) / samples, inner)
+        at(base + half, inner)
+        at(base + half, radius)
+        // 槽与槽之间的外圆弧
+        if (index + 1 < slots) {
+          at(base + half + step * 0.16, radius)
+          at(base + half + step * 0.44, radius)
+        }
+      }
+      return points
+    }
+
+    /** 凸轮：偏心圆（升程从 0 到 rise 的余弦过渡），一眼能看出「转一圈顶一次」。 */
+    function camProfile(baseRadius, rise) {
+      const points = []
+      const samples = 72
+      for (let index = 0; index < samples; index += 1) {
+        const angle = (index / samples) * Math.PI * 2
+        const radius = baseRadius + rise * 0.5 * (1 - Math.cos(angle))
+        points.push([Math.cos(angle) * radius, Math.sin(angle) * radius])
+      }
+      return points
+    }
+
+    /** 齿条：一侧是直边，另一侧长齿。 */
+    function rackProfile(length, width, teeth) {
+      const halfLength = length / 2
+      const halfWidth = width / 2
+      const pitch = length / Math.max(1, teeth)
+      const height = Math.min(width * 0.32, pitch * 0.62)
+      const points = [[-halfLength, -halfWidth], [halfLength, -halfWidth], [halfLength, halfWidth - height]]
+      for (let index = 0; index < teeth; index += 1) {
+        const x0 = halfLength - index * pitch
+        const x1 = x0 - pitch
+        points.push([x0, halfWidth - height])
+        points.push([x0 - pitch * 0.18, halfWidth])
+        points.push([x0 - pitch * 0.62, halfWidth])
+        points.push([x0 - pitch * 0.8, halfWidth - height])
+        if (x1 < -halfLength) break
+      }
+      points.push([-halfLength, halfWidth - height])
+      return points
+    }
+
+    /** 连杆：两端半圆 + 直腰，形状就是「一根杆两头有销孔」。 */
+    function linkProfile(length, width) {
+      const radius = width / 2
+      const half = length / 2
+      const points = []
+      const samples = 14
+      for (let index = 0; index <= samples; index += 1) {
+        const angle = -Math.PI / 2 + (index / samples) * Math.PI
+        points.push([half + Math.cos(angle) * radius, Math.sin(angle) * radius])
+      }
+      for (let index = 0; index <= samples; index += 1) {
+        const angle = Math.PI / 2 + (index / samples) * Math.PI
+        points.push([-half + Math.cos(angle) * radius, Math.sin(angle) * radius])
+      }
+      return points
+    }
+
+    /** 带轮：两侧挡边 + 中间 V 槽的回转体。 */
+    function pulleyMesh(outer, length, inner) {
+      const ro = outer / 2
+      const half = length / 2
+      const ri = Math.max(0.8, inner ? inner / 2 : ro * 0.3)
+      const grooveHalf = Math.max(0.6, Math.min(length * 0.16, ro * 0.16))
+      const grooveRadius = Math.max(ri + 0.75, ro - Math.max(1.1, ro * 0.1))
+      const profile = [
+        [ri, -half],
+        [ro, -half],
+        [ro, -grooveHalf],
+        [grooveRadius, 0],
+        [ro, grooveHalf],
+        [ro, half],
+        [ri, half],
+        [ri, -half],
+      ]
+      const mesh = lathe(profile, SEGMENTS, false, false)
+      markInnerWall(mesh, ri)
+      return mesh
+    }
+
+    function normalize3(v) {
+      const length = Math.hypot(v[0], v[1], v[2]) || 1
+      return [v[0] / length, v[1] / length, v[2] / length]
+    }
+
+    function cross3(a, b) {
+      return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    }
+
+    /** 沿折线扫掠一根圆管（弹簧、螺纹、蜗杆共用）。 */
+    function sweepTube(path, radius, sides) {
+      const verts = []
+      const rings = []
+      let carried = null
+      const addPoint = (point) => {
+        verts.push(point)
+        return verts.length - 1
+      }
+      for (let index = 0; index < path.length; index += 1) {
+        const previous = path[Math.max(0, index - 1)]
+        const next = path[Math.min(path.length - 1, index + 1)]
+        const tangent = normalize3([next[0] - previous[0], next[1] - previous[1], next[2] - previous[2]])
+        let normal
+        if (!carried) {
+          const seed = Math.abs(tangent[2]) > 0.9 ? [1, 0, 0] : [0, 0, 1]
+          normal = normalize3(cross3(tangent, seed))
+        } else {
+          const projected = [
+            carried[0] - tangent[0] * (carried[0] * tangent[0] + carried[1] * tangent[1] + carried[2] * tangent[2]),
+            carried[1] - tangent[1] * (carried[0] * tangent[0] + carried[1] * tangent[1] + carried[2] * tangent[2]),
+            carried[2] - tangent[2] * (carried[0] * tangent[0] + carried[1] * tangent[1] + carried[2] * tangent[2]),
+          ]
+          const length = Math.hypot(projected[0], projected[1], projected[2])
+          normal = length < 1e-6 ? normalize3(cross3(tangent, [1, 0, 0])) : [projected[0] / length, projected[1] / length, projected[2] / length]
+        }
+        carried = normal
+        const binormal = cross3(tangent, normal)
+        const ring = []
+        for (let side = 0; side < sides; side += 1) {
+          const angle = (side / sides) * Math.PI * 2
+          const cx = Math.cos(angle)
+          const sx = Math.sin(angle)
+          ring.push(
+            addPoint([
+              path[index][0] + radius * (cx * normal[0] + sx * binormal[0]),
+              path[index][1] + radius * (cx * normal[1] + sx * binormal[1]),
+              path[index][2] + radius * (cx * normal[2] + sx * binormal[2]),
+            ]),
+          )
+        }
+        rings.push(ring)
+      }
+      const faces = []
+      for (let index = 0; index + 1 < rings.length; index += 1) {
+        for (let side = 0; side < sides; side += 1) {
+          const nextSide = (side + 1) % sides
+          faces.push({ v: [rings[index][side], rings[index][nextSide], rings[index + 1][nextSide], rings[index + 1][side]] })
+        }
+      }
+      if (rings.length) {
+        faces.push({ v: rings[0].slice().reverse() })
+        faces.push({ v: rings[rings.length - 1].slice() })
+      }
+      return { verts, faces }
+    }
+
+    /** 绕 Z 的螺旋线，offset 用于多头螺纹错开角度。 */
+    function helixPath(radius, length, pitch, offset) {
+      const turns = Math.max(1, length / Math.max(1, pitch))
+      const count = Math.max(20, Math.round(turns * 20))
+      const points = []
+      const start = offset || 0
+      for (let index = 0; index <= count; index += 1) {
+        const t = index / count
+        const angle = start + t * turns * Math.PI * 2
+        points.push([Math.cos(angle) * radius, Math.sin(angle) * radius, -length / 2 + t * length])
+      }
+      return points
+    }
+
+    function screwMesh(diameter, length, starts) {
+      const radius = diameter / 2
+      const body = cylinderMesh(diameter, length, 0)
+      const threads = Math.max(1, starts || 1)
+      const pitch = Math.max(diameter * 0.5, length / Math.max(2, Math.round(length / (diameter * 0.8))))
+      const ridge = Math.max(0.7, diameter * 0.08)
+      const parts = [body]
+      for (let index = 0; index < threads; index += 1) {
+        parts.push(sweepTube(helixPath(radius, length, pitch, (index / threads) * Math.PI * 2), ridge, 6))
+      }
+      return mergeMesh.apply(null, parts)
+    }
+
+    function wormMesh(diameter, length, starts) {
+      const radius = diameter / 2
+      const body = cylinderMesh(diameter, length, 0)
+      const threads = Math.max(1, Math.min(4, starts || 1))
+      const pitch = Math.max(diameter * 0.55, length / Math.max(2, Math.round(length / (diameter * 0.9))))
+      const ridge = Math.max(1.2, diameter * 0.12)
+      const parts = [body]
+      for (let index = 0; index < threads; index += 1) {
+        parts.push(sweepTube(helixPath(radius, length, pitch, (index / threads) * Math.PI * 2), ridge, 6))
+      }
+      return mergeMesh.apply(null, parts)
+    }
+
+    function springMesh(meanDiameter, length, wire) {
+      const radius = meanDiameter / 2
+      const coil = Math.max(wire * 2.4, meanDiameter * 0.55)
+      const path = helixPath(radius, length, coil, 0)
+      return sweepTube(path, Math.max(0.5, wire / 2), 7)
+    }
+
+    /** 轴承：外圈 + 内圈 + 一圈滚珠。 */
+    function bearingMesh(outer, inner, width) {
+      const ro = outer / 2
+      const ri = Math.min(inner / 2, ro * 0.85)
+      const half = width / 2
+      const wall = Math.max(0.8, (ro - ri) * 0.26)
+      const outerRing = lathe(
+        [
+          [ri + wall * 1.4, -half],
+          [ro, -half],
+          [ro, half],
+          [ri + wall * 1.4, half],
+          [ri + wall * 1.4, -half],
+        ],
+        SEGMENTS,
+        false,
+        false,
+      )
+      markInnerWall(outerRing, ro)
+      const innerRing = lathe(
+        [
+          [ri, -half],
+          [ri + wall, -half],
+          [ri + wall, half],
+          [ri, half],
+          [ri, -half],
+        ],
+        SEGMENTS,
+        false,
+        false,
+      )
+      markInnerWall(innerRing, ri + wall)
+      const ballRadius = Math.max(0.6, (ro - ri) * 0.26)
+      const orbit = (ro + ri) / 2
+      const balls = []
+      for (let index = 0; index < 8; index += 1) {
+        const angle = (index / 8) * Math.PI * 2
+        const mesh = lathe(sphereProfile(ballRadius * 2), 12, false, false)
+        const cx = Math.cos(angle) * orbit
+        const cy = Math.sin(angle) * orbit
+        balls.push({ verts: mesh.verts.map(([x, y, z]) => [x + cx, y + cy, z]), faces: mesh.faces })
+      }
+      return mergeMesh.apply(null, [outerRing, innerRing].concat(balls))
+    }
+
+    function localMesh(part) {
+      const dims = part.dims
+      const features = part.features || []
+      switch (part.shape) {
+        case 'box':
+        case 'plate':
+          return boxMesh(dims[0], dims[1], dims[2], features)
+        case 'cylinder':
+        case 'rod':
+        case 'sleeve': {
+          const inner = part.hole || (part.shape === 'sleeve' ? dims[0] * 0.55 : 0)
+          const mesh = cylinderMesh(dims[0], dims[1], inner)
+          if (inner) markInnerWall(mesh, inner / 2)
+          return mesh
+        }
+        case 'sphere':
+          return lathe(sphereProfile(dims[0]), SEGMENTS, false, false)
+        case 'cone':
+          return lathe(
+            [
+              [dims[0] / 2, -dims[2] / 2],
+              [dims[1] / 2, dims[2] / 2],
+            ],
+            SEGMENTS,
+            true,
+            dims[1] > 1e-6,
+          )
+        case 'torus':
+          return torusMesh(dims[0], Math.min(dims[1], dims[0] * 0.95))
+        case 'capsule':
+          return lathe(capsuleProfile(dims[0], dims[1]), SEGMENTS, false, false)
+        // ---- 机构形态：轮廓真的按机构长出来 ---------------------------------
+        case 'gear': {
+          const teeth = Math.max(6, Math.round(part.teeth || 18))
+          const holes = part.hole ? [circle2D(0, 0, part.hole / 2, HOLE_SEGMENTS)] : []
+          return prismMesh(gearProfile(dims[0] / 2, teeth), dims[1], holes)
+        }
+        case 'sprocket': {
+          const teeth = Math.max(6, Math.round(part.teeth || 18))
+          const holes = part.hole ? [circle2D(0, 0, part.hole / 2, HOLE_SEGMENTS)] : []
+          return prismMesh(sprocketProfile(dims[0] / 2, teeth), dims[1], holes)
+        }
+        case 'pulley':
+          return pulleyMesh(dims[0], dims[1], part.hole)
+        case 'ratchet': {
+          const teeth = Math.max(4, Math.round(part.teeth || 12))
+          const holes = part.hole ? [circle2D(0, 0, part.hole / 2, HOLE_SEGMENTS)] : []
+          return prismMesh(ratchetProfile(dims[0] / 2, teeth), dims[1], holes)
+        }
+        case 'geneva': {
+          const slots = Math.max(3, Math.round(part.slots || 4))
+          const holes = part.hole ? [circle2D(0, 0, part.hole / 2, HOLE_SEGMENTS)] : []
+          return prismMesh(genevaProfile(dims[0] / 2, slots), dims[1], holes)
+        }
+        case 'cam': {
+          const holes = part.hole ? [circle2D(0, 0, part.hole / 2, HOLE_SEGMENTS)] : []
+          return prismMesh(camProfile(dims[0] / 2, dims[1]), dims[2], holes)
+        }
+        case 'rack':
+          return prismMesh(rackProfile(dims[0], dims[1], Math.max(4, Math.round(part.teeth || 16))), dims[2], featureHoles(features))
+        case 'link': {
+          const pin = linkPin(dims, features)
+          const holes = [
+            circle2D(-dims[0] / 2, 0, pin / 2, HOLE_SEGMENTS),
+            circle2D(dims[0] / 2, 0, pin / 2, HOLE_SEGMENTS),
+          ]
+          for (const feature of features) {
+            if (feature.kind !== 'bore') continue
+            // 两端销孔已经画了，别叠成一个环套环（奇偶规则下会互相抵消）。
+            if (Math.abs(Math.abs(feature.at[0]) - dims[0] / 2) < 1) continue
+            holes.push(circle2D(feature.at[0], feature.at[1], feature.dia / 2, HOLE_SEGMENTS))
+          }
+          return prismMesh(linkProfile(dims[0], dims[1]), dims[2], holes)
+        }
+        case 'screw':
+          return screwMesh(dims[0], dims[1], 1)
+        case 'worm':
+          return wormMesh(dims[0], dims[1], part.starts || 1)
+        case 'spring':
+          return springMesh(dims[0], dims[1], dims[2])
+        case 'bearing':
+          return bearingMesh(dims[0], dims[1], dims[2])
+        default:
+          return boxMesh(40, 40, 40, [])
+      }
+    }
+
+    function faceNormal(verts, indices) {
+      const a = verts[indices[0]]
+      const b = verts[indices[1]]
+      const c = verts[indices[2]]
+      const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+      const ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+      const nx = ab[1] * ac[2] - ab[2] * ac[1]
+      const ny = ab[2] * ac[0] - ab[0] * ac[2]
+      const nz = ab[0] * ac[1] - ab[1] * ac[0]
+      const length = Math.hypot(nx, ny, nz)
+      if (length < 1e-12) return [0, 0, 0]
+      return [nx / length, ny / length, nz / length]
+    }
+
+    const LIGHT = (() => {
+      const raw = [-0.35, -0.55, 0.76]
+      const length = Math.hypot(raw[0], raw[1], raw[2])
+      return [raw[0] / length, raw[1] / length, raw[2] / length]
+    })()
+
+    function shadeColor(hex, normal) {
+      const lambert = Math.max(0, normal[0] * LIGHT[0] + normal[1] * LIGHT[1] + normal[2] * LIGHT[2])
+      return { fill: scaleColor(hex, 0.74 + 0.34 * lambert), stroke: scaleColor(hex, 0.52) }
+    }
+
+    // ---------------------------------------------------------------------------
+    // 传动副：带 / 链 / 啮合
+    // ---------------------------------------------------------------------------
+
+    /** 圆盘类零件的有效半径（带、链、啮合都按这个半径算切点）。 */
+    function roundOf(part) {
+      if (!part) return null
+      let diameter = 0
+      switch (part.shape) {
+        case 'gear':
+        case 'sprocket':
+        case 'cylinder':
+        case 'rod':
+        case 'sleeve':
+        case 'ratchet':
+        case 'geneva':
+        case 'bearing':
+          diameter = part.dims[0]
+          break
+        case 'pulley':
+          // 带绕在轮缘上，不是埋在 V 槽里；贴着外径画才看得见。
+          diameter = part.dims[0] * 0.995
+          break
+        default:
+          return null
+      }
+      const axis = applyMatrix(rotationMatrix(part.rot || [0, 0, 0]), [0, 0, 1])
+      const pitch = part.shape === 'gear' || part.shape === 'sprocket' ? part.dims[0] / 2 : diameter / 2
+      return { radius: diameter / 2, pitch, axis, center: part.at || [0, 0, 0] }
+    }
+
+    function centerGap(a, b, axis) {
+      const delta = [b.at[0] - a.at[0], b.at[1] - a.at[1], b.at[2] - a.at[2]]
+      const along = delta[0] * axis[0] + delta[1] * axis[1] + delta[2] * axis[2]
+      const planar = [delta[0] - along * axis[0], delta[1] - along * axis[1], delta[2] - along * axis[2]]
+      return { planar: Math.hypot(planar[0], planar[1], planar[2]), along, delta }
+    }
+
+    /**
+     * 板上声明的传动副 + 自动认出来的齿轮啮合（分度圆相切）。
+     * 只补注释和带/链的实体，不动零件本身。
+     */
+    function mechsOf(board) {
+      const parts = Array.isArray(board && board.parts) ? board.parts : []
+      const byId = new Map(parts.map((part) => [part.id, part]))
+      const mechs = []
+      const seen = new Set()
+      const add = (kind, a, b, extra) => {
+        const key = kind + '|' + [a, b].sort().join('|')
+        if (seen.has(key)) return
+        seen.add(key)
+        mechs.push(Object.assign({ kind, a, b }, extra || {}))
+      }
+      for (const link of (board && Array.isArray(board.links) ? board.links : [])) {
+        if (!link || link.mech !== true) continue
+        const pa = byId.get(link.a)
+        const pb = byId.get(link.b)
+        if (!pa || !pb) continue
+        add(link.kind, pa.id, pb.id, { crossed: link.crossed === true })
+      }
+      for (let index = 0; index < parts.length; index += 1) {
+        const a = parts[index]
+        if (a.shape !== 'gear' && a.shape !== 'sprocket') continue
+        for (let other = index + 1; other < parts.length; other += 1) {
+          const b = parts[other]
+          if (b.shape !== 'gear' && b.shape !== 'sprocket') continue
+          const A = roundOf(a)
+          const B = roundOf(b)
+          if (!A || !B) continue
+          const dot = A.axis[0] * B.axis[0] + A.axis[1] * B.axis[1] + A.axis[2] * B.axis[2]
+          if (Math.abs(dot) < 0.98) continue
+          const gap = centerGap(a, b, A.axis)
+          const want = A.pitch + B.pitch
+          if (Math.abs(gap.planar - want) > Math.max(1.2, want * 0.1)) continue
+          add('mesh', a.id, b.id, { auto: true })
+        }
+      }
+      return mechs
+    }
+
+    /** 传动副的一句话说明，摘要里用。 */
+    function mechText(mech, parts) {
+      const list = Array.isArray(parts) ? parts : []
+      const a = list.find((part) => part.id === mech.a)
+      const b = list.find((part) => part.id === mech.b)
+      if (!a || !b) return ''
+      const A = roundOf(a)
+      const B = roundOf(b)
+      const name = (part) => part.label || part.id
+      const ratio = (x, y) => {
+        if (!x || !y || !y.pitch) return ''
+        const value = x.pitch / y.pitch
+        return value > 0.01 ? ` i ${Math.round(value * 100) / 100}` : ''
+      }
+      if (mech.kind === 'belt' || mech.kind === 'chain') {
+        const gap = A ? centerGap(a, b, A.axis).planar : 0
+        const word = mech.kind === 'belt' ? '带' : '链'
+        return `${word} ${name(a)}→${name(b)} 中心距${Math.round(gap)}${ratio(B, A)}${mech.crossed ? ' 交叉' : ''}`
+      }
+      if (mech.kind === 'mesh') {
+        const teethA = a.teeth || 0
+        const teethB = b.teeth || 0
+        const value = teethA && teethB ? Math.round((teethB / teethA) * 100) / 100 : 0
+        return `啮合 ${name(a)}×${name(b)}${value ? ` i ${value}` : ''}${mech.auto ? '（自动）' : ''}`
+      }
+      if (mech.kind === 'rack') return `齿条 ${name(a)}×${name(b)}`
+      return `蜗杆 ${name(a)}×${name(b)}`
+    }
+
+    function wrapAngle(value) {
+      const twoPi = Math.PI * 2
+      return ((value % twoPi) + twoPi) % twoPi
+    }
+
+    /** 带/链的中心线：两段包角 + 两条切线，闭合。交叉带用内公切线。 */
+    function beltPath3D(a, b, crossed) {
+      const A = roundOf(a)
+      const B = roundOf(b)
+      if (!A || !B) return null
+      const dot = A.axis[0] * B.axis[0] + A.axis[1] * B.axis[1] + A.axis[2] * B.axis[2]
+      if (Math.abs(dot) < 0.9) return null
+      const axis = dot < 0 ? [-A.axis[0], -A.axis[1], -A.axis[2]] : A.axis
+      const gap = centerGap(a, b, axis)
+      const d = gap.planar
+      if (d < 1e-3) return null
+      const ra = A.radius
+      const rb = B.radius
+      const k = (crossed ? ra + rb : rb - ra) / d
+      if (Math.abs(k) > 0.995) return null
+      const u = [
+        (b.at[0] - a.at[0] - gap.along * axis[0]) / d,
+        (b.at[1] - a.at[1] - gap.along * axis[1]) / d,
+        (b.at[2] - a.at[2] - gap.along * axis[2]) / d,
+      ]
+      const v = [
+        axis[1] * u[2] - axis[2] * u[1],
+        axis[2] * u[0] - axis[0] * u[2],
+        axis[0] * u[1] - axis[1] * u[0],
+      ]
+      const scale = Math.sqrt(Math.max(0, 1 - k * k))
+      const normalAt = (sign) => [
+        u[0] * k + v[0] * scale * sign,
+        u[1] * k + v[1] * scale * sign,
+        u[2] * k + v[2] * scale * sign,
+      ]
+      const m1 = normalAt(1)
+      const m2 = normalAt(-1)
+      const pointOn = (center, radius, normal, outward) => [
+        center[0] + normal[0] * radius * outward,
+        center[1] + normal[1] * radius * outward,
+        center[2] + normal[2] * radius * outward,
+      ]
+      const ca = a.at
+      const cb = b.at
+      const pA1 = pointOn(ca, ra, m1, 1)
+      const pA2 = pointOn(ca, ra, m2, 1)
+      const pB1 = pointOn(cb, rb, m1, crossed ? -1 : 1)
+      const pB2 = pointOn(cb, rb, m2, crossed ? -1 : 1)
+      const center = { x: ca, u, v, r: ra }
+      const centerB = { x: cb, u, v, r: rb }
+      const angleOf = (info, point) => {
+        const dx = point[0] - info.x[0]
+        const dy = point[1] - info.x[1]
+        const dz = point[2] - info.x[2]
+        return Math.atan2(dx * v[0] + dy * v[1] + dz * v[2], dx * u[0] + dy * u[1] + dz * u[2])
+      }
+      const arc = (info, from, to, through) => {
+        const start = angleOf(info, from)
+        const end = angleOf(info, to)
+        let span = wrapAngle(end - start)
+        if (wrapAngle(through - start) > span) span -= Math.PI * 2
+        const steps = Math.max(8, Math.round((Math.abs(span) / (Math.PI * 2)) * 40))
+        const points = []
+        for (let index = 0; index <= steps; index += 1) {
+          const angle = start + (span * index) / steps
+          points.push([
+            info.x[0] + Math.cos(angle) * info.r * u[0] + Math.sin(angle) * info.r * v[0],
+            info.x[1] + Math.cos(angle) * info.r * u[1] + Math.sin(angle) * info.r * v[1],
+            info.x[2] + Math.cos(angle) * info.r * u[2] + Math.sin(angle) * info.r * v[2],
+          ])
+        }
+        return points
+      }
+      // 带永远绕在「远离对方」的那一侧：A 走 -u，B 走 +u。
+      const arcA = arc(center, pA1, pA2, Math.PI)
+      const arcB = arc(centerB, pB2, pB1, 0)
+      return { axis, points: arcA.concat(arcB), width: Math.max(5, Math.min(ra, rb) * 0.5), ra, rb }
+    }
+
+    /** 沿闭环扫出一个矩形截面的「带」。 */
+    function ribbonMesh(points, width, thickness, axis) {
+      const verts = []
+      const rings = []
+      const count = points.length
+      for (let index = 0; index < count; index += 1) {
+        const point = points[index]
+        const previous = points[(index - 1 + count) % count]
+        const next = points[(index + 1) % count]
+        const tangent = normalize3([next[0] - previous[0], next[1] - previous[1], next[2] - previous[2]])
+        const side = normalize3([
+          axis[1] * tangent[2] - axis[2] * tangent[1],
+          axis[2] * tangent[0] - axis[0] * tangent[2],
+          axis[0] * tangent[1] - axis[1] * tangent[0],
+        ])
+        const halfRadial = thickness / 2
+        const halfAxial = width / 2
+        const ring = []
+        for (const [sr, sa] of [
+          [1, 1],
+          [1, -1],
+          [-1, -1],
+          [-1, 1],
+        ]) {
+          verts.push([
+            point[0] + side[0] * halfRadial * sr + axis[0] * halfAxial * sa,
+            point[1] + side[1] * halfRadial * sr + axis[1] * halfAxial * sa,
+            point[2] + side[2] * halfRadial * sr + axis[2] * halfAxial * sa,
+          ])
+          ring.push(verts.length - 1)
+        }
+        rings.push(ring)
+      }
+      const faces = []
+      for (let index = 0; index < rings.length; index += 1) {
+        const nextRing = rings[(index + 1) % rings.length]
+        for (let side = 0; side < 4; side += 1) {
+          const nextSide = (side + 1) % 4
+          faces.push({ v: [rings[index][side], rings[index][nextSide], nextRing[nextSide], nextRing[side]] })
+        }
+      }
+      return { verts, faces }
+    }
+
+    function shadeFaces(color, verts, faces) {
+      return faces.map((face) => {
+        const normal = faceNormal(verts, face.v)
+        const colors = shadeColor(color, normal)
+        return {
+          indices: face.v,
+          holes: face.holes || null,
+          inner: face.inner === true,
+          normal,
+          fill: colors.fill,
+          stroke: colors.stroke,
+        }
+      })
+    }
+
+    const MECH_COLOR = { belt: '#4c5563', chain: '#5b6472', mesh: '#8b5cf6' }
+
+    /**
+     * 传动副的世界空间几何：带/链是实体带，啮合是分度圆虚线圈。
+     * 这些不进 parts（不占零件位），只作为叠加层画在零件之间。
+     */
+    function compileMechs(board) {
+      const parts = Array.isArray(board && board.parts) ? board.parts : []
+      const byId = new Map(parts.map((part) => [part.id, part]))
+      const overlays = []
+      const circles = []
+      const skipped = []
+      for (const mech of mechsOf(board)) {
+        const a = byId.get(mech.a)
+        const b = byId.get(mech.b)
+        if (!a || !b) continue
+        if (mech.kind === 'belt' || mech.kind === 'chain') {
+          const path = beltPath3D(a, b, mech.crossed === true)
+          if (!path) {
+            skipped.push(`${mechText(mech, parts)}：两轮不在同一平面或靠得太近，带画不出来`)
+            continue
+          }
+          const bandWidth = Math.max(8, Math.min(path.ra, path.rb) * 0.9)
+          const thickness = Math.max(1.4, Math.min(6, bandWidth * 0.14))
+          const mesh = ribbonMesh(path.points, bandWidth, thickness, path.axis)
+          const color = MECH_COLOR[mech.kind]
+          overlays.push({
+            id: `${mech.kind}-${a.id}-${b.id}`,
+            kind: mech.kind,
+            color,
+            alpha: 0.88,
+            verts: mesh.verts,
+            faces: shadeFaces(color, mesh.verts, mesh.faces),
+            edges: [],
+            dashed: false,
+          })
+          continue
+        }
+        if (mech.kind === 'mesh') {
+          for (const part of [a, b]) {
+            const info = roundOf(part)
+            if (!info) continue
+            circles.push({ center: part.at, axis: info.axis, radius: info.pitch, color: MECH_COLOR.mesh })
+            circles.push({ center: part.at, axis: info.axis, radius: info.pitch * 0.985, color: MECH_COLOR.mesh })
+          }
+        }
+      }
+      return { overlays, circles, skipped }
+    }
+
+    /**
+     * 把一块板编译成世界空间的顶点、面与特征边。相机变化时无需重算。
+     */
+    function compileBoard(board) {
+      const parts = []
+      const source = Array.isArray(board && board.parts) ? board.parts : []
+      // 啮合的齿轮错开半齿：否则两轮的齿顶会一头撞在另一头齿顶上，看着像插在一起。
+      const phaseOf = new Map()
+      for (const mech of mechsOf(board)) {
+        if (mech.kind !== 'mesh') continue
+        const driven = source.find((part) => part.id === mech.b)
+        if (driven && driven.teeth) phaseOf.set(driven.id, 180 / driven.teeth)
+      }
+      for (let index = 0; index < source.length; index += 1) {
+        const part = source[index]
+        // 被隐藏的分层：留个空壳占位，下标不变（图例、悬停索引照旧对得上），但不生成网格，
+        // 既省下这段几何计算，也不会进 bbox 把视野撑大。
+        if (part && part.hidden) {
+          parts.push({
+            id: part.id,
+            label: part.label,
+            color: part.color,
+            role: part.role,
+            roleLabel: part.roleLabel,
+            hidden: true,
+            alpha: 0,
+            verts: [],
+            faces: [],
+            edgeList: [],
+            ports: [],
+            at: part.at || [0, 0, 0],
+          })
+          continue
+        }
+        const mesh = localMesh(part)
+        const baseRot = part.rot || [0, 0, 0]
+        const rotation = rotationMatrix([baseRot[0], baseRot[1], baseRot[2] + (phaseOf.get(part.id) || 0)])
+        const at = part.at || [0, 0, 0]
+        const verts = mesh.verts.map((point) => {
+          const r = applyMatrix(rotation, point)
+          return [r[0] + at[0], r[1] + at[1], r[2] + at[2]]
+        })
+
+        const faces = mesh.faces.map((face) => {
+          const normal = faceNormal(verts, face.v)
+          const colors = shadeColor(part.color, normal)
+          return {
+            indices: face.v,
+            holes: face.holes || null,
+            inner: face.inner === true,
+            normal,
+            fill: colors.fill,
+            stroke: colors.stroke,
+          }
+        })
+
+        // 特征边：折痕 > 32° 的共边、单面边界边；轮廓边在投影时按相机再判。
+        // 孔环也走同一条路径，所以孔的边缘、内壁和杯口都会自然出现。
+        const edges = new Map()
+        const addEdges = (indices, normal, faceIndex) => {
+          for (let k = 0; k < indices.length; k += 1) {
+            const a = indices[k]
+            const b = indices[(k + 1) % indices.length]
+            const key = a < b ? a + ':' + b : b + ':' + a
+            const existing = edges.get(key)
+            if (existing) {
+              existing.n2 = normal
+              existing.f2 = faceIndex
+            } else {
+              edges.set(key, { a: Math.min(a, b), b: Math.max(a, b), n1: normal, n2: null, f1: faceIndex, f2: -1 })
+            }
+          }
+        }
+        const addFaceEdges = (face, faceIndex) => {
+          addEdges(face.indices, face.normal, faceIndex)
+          if (face.holes) for (const hole of face.holes) addEdges(hole, face.normal, faceIndex)
+        }
+        for (let faceIndex = 0; faceIndex < faces.length; faceIndex += 1) addFaceEdges(faces[faceIndex], faceIndex)
+
+        // 折痕是相机无关的：两邻面法线夹角 < 32° 就不画。逐帧只再判轮廓。
+        const edgeList = Array.from(edges.values())
+        for (const edge of edgeList) {
+          edge.crease = edge.n2
+            ? edge.n1[0] * edge.n2[0] + edge.n1[1] * edge.n2[1] + edge.n1[2] * edge.n2[2] < CREASE_DOT
+            : true
+        }
+
+        const ports = (part.ports || []).map((port) => {
+          const world = portWorld(part, port)
+          return {
+            id: port.id,
+            kind: port.kind,
+            dia: port.dia || 0,
+            p: world.p,
+            n: world.n,
+          }
+        })
+
+        parts.push({
+          id: part.id,
+          label: part.label,
+          color: part.color,
+          stroke: scaleColor(part.color, 0.5),
+          light: scaleColor(part.color, 1.45),
+          alpha: part.alpha,
+          confidence: part.confidence,
+          dashed: part.confidence < LOW_CONFIDENCE,
+          verts,
+          faces,
+          edges: edgeList,
+          ports,
+          center: at,
+        })
+      }
+
+      const report = linkReport(board)
+      const lookup = new Map()
+      for (const part of parts) for (const port of part.ports) lookup.set(`${part.id}/${port.id}`, port)
+      const links = []
+      for (const link of report.links) {
+        const a = lookup.get(link.a)
+        const b = lookup.get(link.b)
+        if (!a || !b) continue
+        links.push({ ...link, ap: a.p, an: a.n, bp: b.p, bn: b.n, dia: Math.min(a.dia, b.dia) })
+      }
+      const open = []
+      for (const port of report.open) {
+        const found = lookup.get(port.ref)
+        if (!found) continue
+        open.push({ ...port, p: found.p, n: found.n })
+      }
+
+      const mech = compileMechs(board)
+
+      // 覆盖件（带 / 链）的边表与分度圆环同样是相机无关的，编译时算一次。
+      const overlays = (mech.overlays || []).map((overlay) => {
+        const edgeMap = new Map()
+        const faces = overlay.faces
+        const add = (indices, normal, faceIndex) => {
+          for (let k = 0; k < indices.length; k += 1) {
+            const a = indices[k]
+            const b = indices[(k + 1) % indices.length]
+            const key = a < b ? a + ':' + b : b + ':' + a
+            const existing = edgeMap.get(key)
+            if (existing) {
+              existing.n2 = normal
+              existing.f2 = faceIndex
+            } else {
+              edgeMap.set(key, { a: Math.min(a, b), b: Math.max(a, b), n1: normal, n2: null, f1: faceIndex, f2: -1 })
+            }
+          }
+        }
+        for (let faceIndex = 0; faceIndex < faces.length; faceIndex += 1) {
+          const face = faces[faceIndex]
+          add(face.indices, face.normal, faceIndex)
+          if (face.holes) for (const hole of face.holes) add(hole, face.normal, faceIndex)
+        }
+        const color = scaleColor(overlay.color, 0.55)
+        const light = scaleColor(overlay.color, 1.4)
+        const edgeList = Array.from(edgeMap.values())
+        for (const edge of edgeList) {
+          edge.crease = edge.n2
+            ? edge.n1[0] * edge.n2[0] + edge.n1[1] * edge.n2[1] + edge.n1[2] * edge.n2[2] < CREASE_DOT
+            : true
+          edge.color = color
+          edge.light = light
+        }
+        return { ...overlay, edgeList }
+      })
+      const circles = (mech.circles || []).map((circle) => ({ ...circle, ring: circleRingPoints(circle) }))
+
+      return {
+        parts,
+        links,
+        open,
+        overlays,
+        circles,
+        level: board && Number.isInteger(board.level) ? board.level : 0,
+      }
+    }
+
+    function cameraBasis(camera) {
+      const yaw = (camera.yaw || 0) * DEG
+      const pitch = clamp(camera.pitch || 0, -89.9, 89.9) * DEG
+      const cy = Math.cos(yaw)
+      const sy = Math.sin(yaw)
+      const cp = Math.cos(pitch)
+      const sp = Math.sin(pitch)
+      return {
+        u: [cy, sy, 0],
+        v: [-sy * sp, cy * sp, cp],
+        w: [sy * cp, -cy * cp, sp],
+      }
+    }
+
+    function projectPoint(point, camera) {
+      const basis = cameraBasis(camera)
+      return {
+        x: point[0] * basis.u[0] + point[1] * basis.u[1] + point[2] * basis.u[2],
+        y: -(point[0] * basis.v[0] + point[1] * basis.v[1] + point[2] * basis.v[2]),
+        d: point[0] * basis.w[0] + point[1] * basis.w[1] + point[2] * basis.w[2],
+      }
+    }
+
+    function addDashSegments(target, a, b, base, pattern, depths, depth) {
+      const dx = b[0] - a[0]
+      const dy = b[1] - a[1]
+      const length = Math.hypot(dx, dy)
+      if (length < 1e-6) return
+      const on = pattern ? pattern[0] : 5
+      const off = pattern ? pattern[1] : 4
+      const period = on + off
+      let travelled = 0
+      while (travelled < length) {
+        const end = Math.min(length, travelled + on)
+        const t0 = travelled / length
+        const t1 = end / length
+        const segment = {
+          ...base,
+          a: [a[0] + dx * t0, a[1] + dy * t0],
+          b: [a[0] + dx * t1, a[1] + dy * t1],
+        }
+        if (depths) {
+          segment.d = depth
+          depths.push(depth)
+        }
+        target.push(segment)
+        travelled = end + off
+      }
+    }
+
+    /**
+     * 投影成可绘制列表：fills 与 edges 混合后按深度从远到近排序。
+     * 每个 drawable：
+     *   { kind:'fill', p, holes?, fill, alpha, d }
+     *   { kind:'edge', a, b, color, light, alpha, width, d }
+     */
+    /**
+     * 投影成可绘制列表：fills 与 edges 混合后按深度从远到近排序。
+     *
+     * 每个 drawable：
+     *   { kind:'fill', p, holes?, fill, alpha, d }
+     *   { kind:'edge', a, b, color, light, alpha, width, d }
+     *
+     * 性能上的三条硬规矩（72 件 ≈ 2.5 万个面时，一顿饭和一帧的区别就在这儿）：
+     *   1. 顶点投影进每件自己的 Float64Array 草稿，逐帧不建对象、不惊动 GC；
+     *   2. 折痕方向、覆盖件边表、分度圆环都是相机无关的，compileBoard 时就排好，
+     *      逐帧只剩一次点乘判轮廓；
+     *   3. 给了 viewport 就按**屏幕像素**剔掉看不见的亚像素面与边——本来也画不出来，
+     *      省的是纯开销，不是细节。
+     */
+    function projectBoard(compiled, camera, options) {
+      const cam = camera || VIEWS.iso
+      const opts = options || {}
+      const basis = cameraBasis(cam)
+      const ux = basis.u[0]
+      const uy = basis.u[1]
+      const uz = basis.u[2]
+      const vx = basis.v[0]
+      const vy = basis.v[1]
+      const vz = basis.v[2]
+      const wx = basis.w[0]
+      const wy = basis.w[1]
+      const wz = basis.w[2]
+
+      let minX = Infinity
+      let minY = Infinity
+      let maxX = -Infinity
+      let maxY = -Infinity
+
+      const projectInto = (holder) => {
+        const verts = holder.verts
+        const count = verts.length
+        if (!holder._sx || holder._sx.length < count) {
+          holder._sx = new Float64Array(count)
+          holder._sy = new Float64Array(count)
+          holder._sd = new Float64Array(count)
+        }
+        const sx = holder._sx
+        const sy = holder._sy
+        const sd = holder._sd
+        for (let index = 0; index < count; index += 1) {
+          const point = verts[index]
+          const x = point[0]
+          const y = point[1]
+          const z = point[2]
+          const px = x * ux + y * uy + z * uz
+          const py = -(x * vx + y * vy + z * vz)
+          const pd = x * wx + y * wy + z * wz
+          sx[index] = px
+          sy[index] = py
+          sd[index] = pd
+          if (px < minX) minX = px
+          if (px > maxX) maxX = px
+          if (py < minY) minY = py
+          if (py > maxY) maxY = py
+        }
+      }
+
+      const projectPoint = (point) => {
+        const x = point[0]
+        const y = point[1]
+        const z = point[2]
+        const px = x * ux + y * uy + z * uz
+        const py = -(x * vx + y * vy + z * vz)
+        const pd = x * wx + y * wy + z * wz
+        if (px < minX) minX = px
+        if (px > maxX) maxX = px
+        if (py < minY) minY = py
+        if (py > maxY) maxY = py
+        return { x: px, y: py, d: pd }
+      }
+
+      for (const part of compiled.parts) projectInto(part)
+      for (const overlay of compiled.overlays || []) projectInto(overlay)
+
+      // 分度圆：3D 环在 compile 时算好，逐帧只投影。
+      const circleRings = []
+      for (const circle of compiled.circles || []) {
+        const ring = circle.ring && circle.ring.length ? circle.ring : circleRingPoints(circle)
+        const projected = new Array(ring.length)
+        for (let index = 0; index < ring.length; index += 1) {
+          const point = ring[index]
+          const x = point[0]
+          const y = point[1]
+          const z = point[2]
+          const px = x * ux + y * uy + z * uz
+          const py = -(x * vx + y * vy + z * vz)
+          projected[index] = { x: px, y: py, d: x * wx + y * wy + z * wz }
+          if (px < minX) minX = px
+          if (px > maxX) maxX = px
+          if (py < minY) minY = py
+          if (py > maxY) maxY = py
+        }
+        circleRings.push(projected)
+      }
+
+      const viewport = opts.viewport
+      const fit =
+        viewport && isFinite(minX)
+          ? fitTransform({ minX, minY, maxX, maxY }, viewport.width, viewport.height, viewport.padding)
+          : null
+      const scale = fit ? fit.scale : 1
+      const minArea = fit && finiteNumber(opts.minArea) && opts.minArea > 0 ? opts.minArea : 0
+      const minEdge = fit && finiteNumber(opts.minEdge) && opts.minEdge > 0 ? opts.minEdge : 0
+      const scaleSq = scale * scale
+
+      const draw = []
+      const depths = []
+      const pushItem = (item, depth) => {
+        item.d = depth
+        draw.push(item)
+        depths.push(depth)
+      }
+
+      for (let partIndex = 0; partIndex < compiled.parts.length; partIndex += 1) {
+        const part = compiled.parts[partIndex]
+        const faces = part.faces
+        const sx = part._sx
+        const sy = part._sy
+        const sd = part._sd
+        const count = faces.length
+        if (!part._facing || part._facing.length < count) {
+          part._facing = new Float64Array(count)
+          part._front = new Uint8Array(count)
+        }
+        const facing = part._facing
+        const front = part._front
+        for (let index = 0; index < count; index += 1) {
+          const normal = faces[index].normal
+          const value = normal[0] * wx + normal[1] * wy + normal[2] * wz
+          facing[index] = value
+          front[index] = value > 0 ? 1 : 0
+        }
+
+        const alphaForCull = part.alpha < 0.12 ? 0.12 : part.alpha
+
+        for (let index = 0; index < count; index += 1) {
+          const face = faces[index]
+          // 孔壁只画正对相机的那半边：通过孔口能看见的永远是远侧内壁，
+          // 近侧那半在实体里被材料挡住，画出来会让孔看起来像凸出来的一根短管。
+          if (face.inner && facing[index] < 0.06) continue
+          const indices = face.indices
+          const size = indices.length
+          let depth = 0
+          for (let k = 0; k < size; k += 1) depth += sd[indices[k]]
+          depth /= size
+          if (minArea > 0) {
+            let double = 0
+            for (let k = 0; k < size; k += 1) {
+              const a = indices[k]
+              const b = indices[k + 1 === size ? 0 : k + 1]
+              double += sx[a] * sy[b] - sx[b] * sy[a]
+            }
+            const area = Math.abs(double) * 0.5
+            if (area * scaleSq * alphaForCull < minArea) continue
+          }
+          const p = new Array(size)
+          for (let k = 0; k < size; k += 1) {
+            const point = indices[k]
+            p[k] = [sx[point], sy[point]]
+          }
+          const item = {
+            kind: 'fill',
+            part: partIndex,
+            p,
+            fill: face.fill,
+            alpha: part.alpha,
+          }
+          if (face.holes) {
+            const holes = new Array(face.holes.length)
+            for (let h = 0; h < face.holes.length; h += 1) {
+              const loop = face.holes[h]
+              const ring = new Array(loop.length)
+              for (let k = 0; k < loop.length; k += 1) {
+                const point = loop[k]
+                ring[k] = [sx[point], sy[point]]
+              }
+              holes[h] = ring
+            }
+            item.holes = holes
+          }
+          pushItem(item, depth)
+        }
+
+        const edgeAlpha = Math.min(0.95, 0.35 + part.alpha * 0.8)
+        const edgeList = part.edges
+        for (let index = 0; index < edgeList.length; index += 1) {
+          const edge = edgeList[index]
+          const second = edge.f2 === undefined ? -1 : edge.f2
+          let visible
+          if (second < 0) visible = true
+          else {
+            const crease =
+              edge.crease !== undefined
+                ? edge.crease
+                : edge.n1[0] * edge.n2[0] + edge.n1[1] * edge.n2[1] + edge.n1[2] * edge.n2[2] < CREASE_DOT
+            visible = crease || front[edge.f1] !== front[second]
+          }
+          if (!visible) continue
+          const ai = edge.a
+          const bi = edge.b
+          const ax = sx[ai]
+          const ay = sy[ai]
+          const bx = sx[bi]
+          const by = sy[bi]
+          if (minEdge > 0) {
+            const dx = bx - ax
+            const dy = by - ay
+            if (dx * dx + dy * dy < (minEdge / scale) * (minEdge / scale)) continue
+          }
+          const base = {
+            kind: 'edge',
+            part: partIndex,
+            color: part.stroke,
+            light: part.light,
+            alpha: edgeAlpha,
+            width: EDGE_WIDTH,
+          }
+          const depth = (sd[ai] + sd[bi]) / 2 + 1e-3
+          if (part.dashed) addDashSegments(draw, [ax, ay], [bx, by], base, undefined, depths, depth)
+          else {
+            const item = { ...base, a: [ax, ay], b: [bx, by] }
+            pushItem(item, depth)
+          }
+        }
+      }
+
+      // ---- 几何注释：接头（实线轴 + 虚线跨接）与未接端口（十字）----------------
+      const annotation = (colorPair, alpha) => ({
+        color: colorPair.color,
+        light: colorPair.light,
+        alpha,
+        width: 1.05,
+      })
+
+      for (const link of compiled.links || []) {
+        const a = projectPoint(link.ap)
+        const b = projectPoint(link.bp)
+        const depth = (a.d + b.d) / 2 + 0.6
+        const base = { kind: 'edge', part: -1, ...annotation(ANNOTATION, 0.85) }
+        const stub = Math.max(1.2, Math.min(4, (link.dia || 6) * 0.45))
+        for (const end of [
+          { point: link.ap, normal: link.an },
+          { point: link.bp, normal: link.bn },
+        ]) {
+          const tip = [
+            end.point[0] + end.normal[0] * stub,
+            end.point[1] + end.normal[1] * stub,
+            end.point[2] + end.normal[2] * stub,
+          ]
+          const p0 = projectPoint(end.point)
+          const p1 = projectPoint(tip)
+          pushItem({ ...base, a: [p0.x, p0.y], b: [p1.x, p1.y] }, p0.d + 0.6)
+        }
+        const gap = Math.hypot(a.x - b.x, a.y - b.y)
+        if (gap > 1.5) {
+          addDashSegments(draw, [a.x, a.y], [b.x, b.y], base, [4, 3], depths, depth)
+        }
+      }
+
+      for (const port of compiled.open || []) {
+        const at = projectPoint(port.p)
+        const tick = Math.max(0.9, Math.min(3, (port.dia || 5) * 0.3))
+        const base = { kind: 'edge', part: -1, ...annotation(OPEN_PORT, 0.9) }
+        for (const [dx, dy] of [
+          [tick, tick],
+          [tick, -tick],
+        ]) {
+          pushItem({ ...base, a: [at.x - dx, at.y - dy], b: [at.x + dx, at.y + dy] }, at.d + 0.7)
+        }
+      }
+
+      // ---- 传动副：带 / 链（实体）------------------------------------------------
+      for (const overlay of compiled.overlays || []) {
+        const sx = overlay._sx
+        const sy = overlay._sy
+        const sd = overlay._sd
+        const faces = overlay.faces
+        const count = faces.length
+        if (!overlay._facing || overlay._facing.length < count) {
+          overlay._facing = new Float64Array(count)
+          overlay._front = new Uint8Array(count)
+        }
+        const facing = overlay._facing
+        const front = overlay._front
+        for (let index = 0; index < count; index += 1) {
+          const normal = faces[index].normal
+          const value = normal[0] * wx + normal[1] * wy + normal[2] * wz
+          facing[index] = value
+          front[index] = value > 0 ? 1 : 0
+        }
+        const alphaForCull = overlay.alpha < 0.12 ? 0.12 : overlay.alpha
+        for (let index = 0; index < count; index += 1) {
+          const face = faces[index]
+          if (face.inner && facing[index] < 0.06) continue
+          const indices = face.indices
+          const size = indices.length
+          let depth = 0
+          for (let k = 0; k < size; k += 1) depth += sd[indices[k]]
+          depth /= size
+          if (minArea > 0) {
+            let double = 0
+            for (let k = 0; k < size; k += 1) {
+              const a = indices[k]
+              const b = indices[k + 1 === size ? 0 : k + 1]
+              double += sx[a] * sy[b] - sx[b] * sy[a]
+            }
+            if (Math.abs(double) * 0.5 * scaleSq * alphaForCull < minArea) continue
+          }
+          const p = new Array(size)
+          for (let k = 0; k < size; k += 1) {
+            const point = indices[k]
+            p[k] = [sx[point], sy[point]]
+          }
+          const item = { kind: 'fill', part: -2, p, fill: face.fill, alpha: overlay.alpha }
+          if (face.holes) {
+            const holes = new Array(face.holes.length)
+            for (let h = 0; h < face.holes.length; h += 1) {
+              const loop = face.holes[h]
+              const ring = new Array(loop.length)
+              for (let k = 0; k < loop.length; k += 1) {
+                const point = loop[k]
+                ring[k] = [sx[point], sy[point]]
+              }
+              holes[h] = ring
+            }
+            item.holes = holes
+          }
+          pushItem(item, depth)
+        }
+
+        const edgeAlpha = Math.min(0.95, 0.3 + overlay.alpha * 0.75)
+        const edgeList = overlay.edgeList || []
+        for (let index = 0; index < edgeList.length; index += 1) {
+          const edge = edgeList[index]
+          const second = edge.f2 === undefined ? -1 : edge.f2
+          let visible
+          if (second < 0) visible = true
+          else {
+            const crease =
+              edge.crease !== undefined
+                ? edge.crease
+                : edge.n1[0] * edge.n2[0] + edge.n1[1] * edge.n2[1] + edge.n1[2] * edge.n2[2] < CREASE_DOT
+            visible = crease || front[edge.f1] !== front[second]
+          }
+          if (!visible) continue
+          const ai = edge.a
+          const bi = edge.b
+          const ax = sx[ai]
+          const ay = sy[ai]
+          const bx = sx[bi]
+          const by = sy[bi]
+          if (minEdge > 0) {
+            const dx = bx - ax
+            const dy = by - ay
+            if (dx * dx + dy * dy < (minEdge / scale) * (minEdge / scale)) continue
+          }
+          pushItem(
+            {
+              kind: 'edge',
+              part: -2,
+              a: [ax, ay],
+              b: [bx, by],
+              color: edge.color,
+              light: edge.light,
+              alpha: edgeAlpha,
+              width: EDGE_WIDTH,
+            },
+            (sd[ai] + sd[bi]) / 2 + 1e-3,
+          )
+        }
+      }
+
+      // ---- 啮合分度圆（虚线圈）---------------------------------------------------
+      for (let index = 0; index < circleRings.length; index += 1) {
+        const circle = compiled.circles[index]
+        const points = circleRings[index]
+        if (!points.length) continue
+        const base = {
+          kind: 'edge',
+          part: -3,
+          color: circle.color || '#8b5cf6',
+          light: circle.color || '#8b5cf6',
+          alpha: 0.5,
+          width: 1,
+        }
+        const radius = circle.radius || 0
+        for (let step = 0; step < points.length - 1; step += 1) {
+          const a = points[step]
+          const b = points[step + 1]
+          // 虚线段的长度是屏幕量：半径极小的分度圆在缩小后不再撒一地碎段。
+          if (minEdge > 0 && radius * scale < minEdge) break
+          addDashSegments(
+            draw,
+            [a.x, a.y],
+            [b.x, b.y],
+            base,
+            [5, 4],
+            depths,
+            points[0].d + 0.8,
+          )
+        }
+      }
+
+      const total = draw.length
+      if (total > 1) {
+        const order = new Array(total)
+        for (let index = 0; index < total; index += 1) order[index] = index
+        const depthBuffer = Float64Array.from(depths)
+        order.sort((a, b) => depthBuffer[a] - depthBuffer[b])
+        const sorted = new Array(total)
+        for (let index = 0; index < total; index += 1) sorted[index] = draw[order[index]]
+        if (!isFinite(minX)) {
+          minX = 0
+          minY = 0
+          maxX = 1
+          maxY = 1
+        }
+        return {
+          draw: sorted,
+          bbox: { minX, minY, maxX, maxY },
+          scale: fit ? fit.scale : undefined,
+          offsetX: fit ? fit.offsetX : undefined,
+          offsetY: fit ? fit.offsetY : undefined,
+          width: viewport ? viewport.width : undefined,
+          height: viewport ? viewport.height : undefined,
+        }
+      }
+
+      if (!isFinite(minX)) {
+        minX = 0
+        minY = 0
+        maxX = 1
+        maxY = 1
+      }
+      return {
+        draw,
+        bbox: { minX, minY, maxX, maxY },
+        scale: fit ? fit.scale : undefined,
+        offsetX: fit ? fit.offsetX : undefined,
+        offsetY: fit ? fit.offsetY : undefined,
+        width: viewport ? viewport.width : undefined,
+        height: viewport ? viewport.height : undefined,
+      }
+    }
+
+    /** 分度圆环（3D）：与相机无关，compile 时算一次。 */
+    function circleRingPoints(circle, steps) {
+      const count = Number.isInteger(steps) && steps > 8 ? steps : 48
+      const axis = circle.axis || [0, 0, 1]
+      const seed = Math.abs(axis[2]) > 0.9 ? [1, 0, 0] : [0, 0, 1]
+      const u = normalize3([
+        seed[1] * axis[2] - seed[2] * axis[1],
+        seed[2] * axis[0] - seed[0] * axis[2],
+        seed[0] * axis[1] - seed[1] * axis[0],
+      ])
+      const v = [
+        axis[1] * u[2] - axis[2] * u[1],
+        axis[2] * u[0] - axis[0] * u[2],
+        axis[0] * u[1] - axis[1] * u[0],
+      ]
+      const points = new Array(count + 1)
+      for (let index = 0; index <= count; index += 1) {
+        const angle = (index / count) * Math.PI * 2
+        const cos = Math.cos(angle)
+        const sin = Math.sin(angle)
+        points[index] = [
+          circle.center[0] + (cos * u[0] + sin * v[0]) * circle.radius,
+          circle.center[1] + (cos * u[1] + sin * v[1]) * circle.radius,
+          circle.center[2] + (cos * u[2] + sin * v[2]) * circle.radius,
+        ]
+      }
+      return points
+    }
+
+    function buildScene(board, camera) {
+      return projectBoard(compileBoard(board), camera || VIEWS[board.view] || VIEWS.iso)
+    }
+
+    function fitTransform(bbox, width, height, padding) {
+      const pad = typeof padding === 'number' ? padding : 0.1
+      const boxWidth = Math.max(bbox.maxX - bbox.minX, 1e-6)
+      const boxHeight = Math.max(bbox.maxY - bbox.minY, 1e-6)
+      const scale = Math.min((width * (1 - pad * 2)) / boxWidth, (height * (1 - pad * 2)) / boxHeight)
+      const centerX = (bbox.minX + bbox.maxX) / 2
+      const centerY = (bbox.minY + bbox.maxY) / 2
+      return { scale, offsetX: width / 2 - centerX * scale, offsetY: height / 2 - centerY * scale }
+    }
+
+    function summarize(board) {
+      const parts = Array.isArray(board && board.parts) ? board.parts : []
+      const report = linkReport(board)
+      const total = parts.reduce((sum, part) => sum + part.confidence, 0)
+      const low = parts
+        .filter((part) => part.confidence < LOW_CONFIDENCE)
+        .map((part) => ({ label: labelOf(part), confidence: part.confidence }))
+      return {
+        count: parts.length,
+        average: parts.length ? Math.round((total / parts.length) * 100) / 100 : 0,
+        low,
+        level: Number.isInteger(board && board.level) ? board.level : levelOf(parts, (board && board.links) || []),
+        features: parts.reduce((sum, part) => sum + (part.features ? part.features.length : 0), 0),
+        ports: report.total,
+        connected: report.connected,
+        links: report.links.length,
+        open: report.open.length,
+        mechs: mechsOf(board).length,
+      }
+    }
+
+    function round(value) {
+      return Math.round(value * 10) / 10
+    }
+
+    /** 显示用的名字：没起名就用 id。 */
+    function labelOf(part) {
+      if (!part) return '?'
+      return part.label || part.id || '?'
+    }
+
+    function dimsText(part) {
+      const d = part.dims
+      switch (part.shape) {
+        case 'box':
+        case 'plate':
+          return `${round(d[0])}×${round(d[1])}×${round(d[2])}`
+        case 'cylinder':
+        case 'rod':
+        case 'capsule':
+          return part.hole ? `⌀${round(d[0])}×${round(d[1])} 内⌀${round(part.hole)}` : `⌀${round(d[0])}×${round(d[1])}`
+        case 'sleeve':
+          return `⌀${round(d[0])}×${round(d[1])} 内⌀${round(part.hole || d[0] * 0.55)}`
+        case 'sphere':
+          return `⌀${round(d[0])}`
+        case 'cone':
+          return `⌀${round(d[0])}→⌀${round(d[1])}×${round(d[2])}`
+        case 'torus':
+          return `⌀${round(d[0])}/管⌀${round(d[1])}`
+        case 'gear':
+          return `分度⌀${round(d[0])} z${part.teeth || '?'} 厚${round(d[1])}`
+        case 'sprocket':
+          return `分度⌀${round(d[0])} z${part.teeth || '?'} 厚${round(d[1])}`
+        case 'pulley':
+          return `⌀${round(d[0])}×${round(d[1])}`
+        case 'worm':
+          return `⌀${round(d[0])}×${round(d[1])}${part.starts > 1 ? ` ${part.starts}头` : ''}`
+        case 'screw':
+          return `⌀${round(d[0])}×${round(d[1])}`
+        case 'ratchet':
+          return `⌀${round(d[0])} z${part.teeth || '?'} 厚${round(d[1])}`
+        case 'geneva':
+          return `⌀${round(d[0])} ${part.slots || 4}槽 厚${round(d[1])}`
+        case 'cam':
+          return `基圆⌀${round(d[0])} 升程${round(d[1])} 厚${round(d[2])}`
+        case 'rack':
+          return `${round(d[0])}×${round(d[1])}×${round(d[2])} z${part.teeth || '?'}`
+        case 'link':
+          return `中心距${round(d[0])} 宽${round(d[1])} 厚${round(d[2])}`
+        case 'spring':
+          return `中径⌀${round(d[0])} 线径${round(d[2])} 自由长${round(d[1])}`
+        case 'bearing':
+          return `⌀${round(d[0])}/⌀${round(d[1])}×${round(d[2])}`
+        default:
+          return d.map(round).join('×')
+      }
+    }
+
+    /**
+     * 一句话描述这个零件是什么（含机构参数）：摘要和画板底部都用它，
+     * 这样「齿轮」不只是个圆柱，而是 z20 m6 的直齿轮。
+     */
+    function shapeText(part) {
+      if (!part) return ''
+      const spec = SHAPES[part.shape]
+      const name = spec && spec.mech ? spec.mech : part.shape
+      const dims = dimsText(part)
+      let extra = ''
+      if (part.shape === 'gear' && part.teeth) {
+        const module = part.dims[0] / part.teeth
+        extra = ` · m${Math.round(module * 100) / 100} 齿顶⌀${Math.round(part.extent[0])}`
+      } else if (part.shape === 'sprocket' && part.teeth) {
+        extra = ` · 节距${Math.round((Math.PI * part.dims[0]) / part.teeth * 100) / 100}`
+      }
+      return `${name} ${dims}${extra}`
+    }
+
+    /** 特征的一句话说明，摘要里用。 */
+    function featuresText(part) {
+      const features = part.features || []
+      if (!features.length) return ''
+      const count = { bore: 0, boss: 0, slot: 0 }
+      for (const feature of features) {
+        if (feature.derived) continue
+        count[feature.kind] = (count[feature.kind] || 0) + 1
+      }
+      const bits = []
+      if (count.bore) bits.push(`孔${count.bore}`)
+      if (count.boss) bits.push(`台${count.boss}`)
+      if (count.slot) bits.push(`槽${count.slot}`)
+      return bits.join(' ')
+    }
+
+    // ---------------------------------------------------------------------------
+    // 渲染内核
+    // ---------------------------------------------------------------------------
+
+    // 两档画质：拖动时只画「看得出」的图元，松手后补一帧全细节。
+    // 阈值是屏幕像素：小于 minArea 的面、短于 minEdge 的线肉眼不可见，直接不投影不建路径。
+    const QUALITY = {
+      motion: { minArea: 10, minEdge: 7 },
+      settle: { minArea: 0.9, minEdge: 1.2 },
+    }
+
+    const styleCache = new Map()
+
+    function renderHexToRgb(hex) {
+      const text = typeof hex === 'string' && hex.length >= 7 ? hex : '#888888'
+      return [parseInt(text.slice(1, 3), 16), parseInt(text.slice(3, 5), 16), parseInt(text.slice(5, 7), 16)]
+    }
+
+    function styleOf(hex, alpha) {
+      const key = `${hex}|${alpha}`
+      const cached = styleCache.get(key)
+      if (cached !== undefined) return cached
+      const rgb = renderHexToRgb(hex)
+      const value = alpha === 1 || alpha === undefined ? `rgb(${rgb[0]},${rgb[1]},${rgb[2]})` : `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${alpha})`
+      if (styleCache.size > 4096) styleCache.clear()
+      styleCache.set(key, value)
+      return value
+    }
+
+    function fillStyleOf(item) {
+      return styleOf(item.fill, item.alpha)
+    }
+
+    function strokeStyleOf(item, dark) {
+      return styleOf(dark ? item.light : item.color, item.alpha)
+    }
+
+    /**
+     * 投影 + 生成「图元 + 样式串」。不建 Path2D —— 一万多个对象的光分配和 GC 就是十几毫秒。
+     * @param {object} compiled compileBoard 的结果
+     * @param {{yaw:number,pitch:number}} camera
+     * @param {number} zoom
+     * @param {{width:number,height:number,dpr:number}} size CSS 像素尺寸
+     * @param {'motion'|'settle'} quality
+     * @param {{css:string,dark:boolean}} background
+     */
+    function buildFrame(compiled, camera, zoom, size, quality, background) {
+      const width = Math.max(1, Math.round(size.width))
+      const height = Math.max(1, Math.round(size.height))
+      const dpr = Math.min(size.dpr || 1, 2)
+      const motion = quality === 'motion'
+      const tier = motion ? QUALITY.motion : QUALITY.settle
+      const scene = projectBoard(compiled, camera, {
+        viewport: { width, height, padding: 0.12 },
+        minArea: tier.minArea / (zoom * zoom),
+        minEdge: tier.minEdge / zoom,
+      })
+      const fit = fitTransform(scene.bbox, width, height, 0.12)
+      const scale = fit.scale * zoom
+      const centerX = (scene.bbox.minX + scene.bbox.maxX) / 2
+      const centerY = (scene.bbox.minY + scene.bbox.maxY) / 2
+      const offsetX = width / 2 - centerX * scale
+      const offsetY = height / 2 - centerY * scale
+      const dark = !!(background && background.dark)
+      const draw = new Array(scene.draw.length)
+      for (let index = 0; index < scene.draw.length; index += 1) {
+        const item = scene.draw[index]
+        draw[index] = { item, style: item.kind === 'fill' ? fillStyleOf(item) : strokeStyleOf(item, dark) }
+      }
+      return {
+        key: `${camera.yaw}|${camera.pitch}|${zoom}|${width}x${height}@${dpr}|${motion ? 'm' : 's'}`,
+        compiled,
+        quality: motion ? 'motion' : 'settle',
+        items: draw.length,
+        parts: scene.draw.length ? new Set(scene.draw.map((item) => item.part)).size : 0,
+        width,
+        height,
+        dpr,
+        background: background || { css: '#f7f8fa', dark: false },
+        scale,
+        offsetX,
+        offsetY,
+        draw,
+      }
+    }
+
+    function traceLoop(context, loop, scale, offsetX, offsetY) {
+      if (!loop.length) return
+      context.moveTo(loop[0][0] * scale + offsetX, loop[0][1] * scale + offsetY)
+      for (let index = 1; index < loop.length; index += 1) {
+        context.lineTo(loop[index][0] * scale + offsetX, loop[index][1] * scale + offsetY)
+      }
+      context.closePath()
+    }
+
+    /** 画整块板。ctx 的 canvas 尺寸必须是 width*dpr × height*dpr。 */
+    function paintFrame(context, frame) {
+      context.setTransform(1, 0, 0, 1, 0, 0)
+      context.fillStyle = frame.background.css
+      context.fillRect(0, 0, Math.round(frame.width * frame.dpr), Math.round(frame.height * frame.dpr))
+      context.setTransform(frame.dpr, 0, 0, frame.dpr, 0, 0)
+      context.lineJoin = 'round'
+      context.lineCap = 'round'
+      const scale = frame.scale
+      const offsetX = frame.offsetX
+      const offsetY = frame.offsetY
+      for (let index = 0; index < frame.draw.length; index += 1) {
+        const entry = frame.draw[index]
+        const item = entry.item
+        context.beginPath()
+        if (item.kind === 'fill') {
+          traceLoop(context, item.p, scale, offsetX, offsetY)
+          if (item.holes) for (const hole of item.holes) traceLoop(context, hole, scale, offsetX, offsetY)
+          context.fillStyle = entry.style
+          context.fill('evenodd')
+        } else {
+          context.moveTo(item.a[0] * scale + offsetX, item.a[1] * scale + offsetY)
+          context.lineTo(item.b[0] * scale + offsetX, item.b[1] * scale + offsetY)
+          context.strokeStyle = entry.style
+          context.lineWidth = item.width
+          context.stroke()
+        }
+      }
+    }
+
+    /** 悬停叠加层：盖一层背景色（别人淡出），再把悬停零件按原样画一遍。 */
+    function paintHover(context, frame, hover) {
+      const deviceWidth = Math.round(frame.width * frame.dpr)
+      const deviceHeight = Math.round(frame.height * frame.dpr)
+      context.setTransform(1, 0, 0, 1, 0, 0)
+      context.clearRect(0, 0, deviceWidth, deviceHeight)
+      if (hover < 0) return
+      context.setTransform(frame.dpr, 0, 0, frame.dpr, 0, 0)
+      context.globalAlpha = 0.87
+      context.fillStyle = frame.background.css
+      context.fillRect(0, 0, frame.width, frame.height)
+      context.globalAlpha = 1
+      context.lineJoin = 'round'
+      context.lineCap = 'round'
+      const scale = frame.scale
+      const offsetX = frame.offsetX
+      const offsetY = frame.offsetY
+      for (let index = 0; index < frame.draw.length; index += 1) {
+        const entry = frame.draw[index]
+        const item = entry.item
+        if (item.part !== hover) continue
+        context.beginPath()
+        if (item.kind === 'fill') {
+          traceLoop(context, item.p, scale, offsetX, offsetY)
+          if (item.holes) for (const hole of item.holes) traceLoop(context, hole, scale, offsetX, offsetY)
+          context.fillStyle = entry.style
+          context.fill('evenodd')
+        } else {
+          context.moveTo(item.a[0] * scale + offsetX, item.a[1] * scale + offsetY)
+          context.lineTo(item.b[0] * scale + offsetX, item.b[1] * scale + offsetY)
+          context.strokeStyle = entry.style
+          context.lineWidth = item.width
+          context.stroke()
+        }
+      }
+    }
+
+    /** 解析式拾取：屏幕坐标反变换回世界坐标，从最前面往后找。 */
+    function hitAt(frame, x, y) {
+      const scale = frame.scale
+      if (!(scale > 0)) return -1
+      const wx = (x - frame.offsetX) / scale
+      const wy = (y - frame.offsetY) / scale
+      const tol = 3.5 / scale
+      let best = -1
+      let bestDepth = -Infinity
+      for (let index = frame.draw.length - 1; index >= 0; index -= 1) {
+        const item = frame.draw[index].item
+        // 负索引是叠加层（带/链）与注释，不算「零件」，悬停时不该把整板变暗。
+        if (item.part < 0) continue
+        if (item.kind === 'fill') {
+          if (pointInLoops(wx, wy, item.p, item.holes)) return item.part
+        } else if (item.d > bestDepth && nearSegment(wx, wy, item.a, item.b, tol)) {
+          bestDepth = item.d
+          best = item.part
+        }
+      }
+      return best
+    }
+
+    function pointInLoops(x, y, loop, holes) {
+      if (!pointInLoop(x, y, loop)) return false
+      if (holes) {
+        for (const hole of holes) {
+          if (pointInLoop(x, y, hole)) return false
+        }
+      }
+      return true
+    }
+
+    function pointInLoop(x, y, loop) {
+      let inside = false
+      for (let i = 0, j = loop.length - 1; i < loop.length; j = i, i += 1) {
+        const xi = loop[i][0]
+        const yi = loop[i][1]
+        const xj = loop[j][0]
+        const yj = loop[j][1]
+        if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside
+      }
+      return inside
+    }
+
+    function nearSegment(x, y, a, b, tol) {
+      const dx = b[0] - a[0]
+      const dy = b[1] - a[1]
+      const lengthSq = dx * dx + dy * dy
+      let t = lengthSq > 0 ? ((x - a[0]) * dx + (y - a[1]) * dy) / lengthSq : 0
+      if (t < 0) t = 0
+      else if (t > 1) t = 1
+      const px = a[0] + dx * t - x
+      const py = a[1] + dy * t - y
+      return px * px + py * py <= tol * tol
+    }
+    // __CORE_END__
+
+    const STATE_URL = '/api/freecad-draft/state'
+    const EVENTS_URL = '/api/freecad-draft/events'
+    const VIEW_LABELS = [
+      ['iso', '等轴'],
+      ['front', '正视'],
+      ['side', '侧视'],
+      ['top', '俯视'],
+    ]
+
+    const CSS = `
+.draftb-root { display:flex; flex-direction:column; height:100%; min-height:280px; background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font:12px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
+.draftb-head { display:flex; align-items:center; gap:6px; padding:8px 10px 0; flex:0 0 auto; }
+.draftb-title { font-weight:600; font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:42%; }
+.draftb-sub { color:var(--dsw-alias-label-secondary); font-size:11px; white-space:nowrap; }
+.draftb-pill { border:1px solid var(--dsw-alias-border-l1); border-radius:999px; padding:0 7px; font-size:10px; line-height:16px; color:var(--dsw-alias-label-secondary); white-space:nowrap; }
+.draftb-pill[data-lvl="1"] { border-color:color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, transparent); color:var(--dsw-alias-label-primary); }
+.draftb-pill[data-lvl="2"] { border-color:var(--dsw-alias-brand-primary); background:color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, transparent); color:var(--dsw-alias-label-primary); }
+.draftb-spacer { flex:1 1 auto; }
+.draftb-tools { display:flex; align-items:center; gap:6px; padding:6px 10px 8px; border-bottom:1px solid var(--dsw-alias-border-l1); flex:0 0 auto; }
+.draftb-seg { display:flex; border:1px solid var(--dsw-alias-border-l1); border-radius:7px; overflow:hidden; }
+.draftb-seg button { appearance:none; border:0; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:11px; padding:3px 8px; cursor:pointer; }
+.draftb-seg button + button { border-left:1px solid var(--dsw-alias-border-l1); }
+.draftb-seg button[data-on="1"] { background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-primary); }
+.draftb-toggle { appearance:none; border:1px solid var(--dsw-alias-border-l1); background:transparent; color:var(--dsw-alias-label-secondary); border-radius:7px; font:inherit; font-size:11px; padding:3px 8px; cursor:pointer; }
+.draftb-toggle[data-on="1"] { background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-primary); }
+.draftb-step { display:flex; align-items:center; border:1px solid var(--dsw-alias-border-l1); border-radius:7px; overflow:hidden; flex:0 0 auto; }
+.draftb-step button { appearance:none; border:0; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:11px; width:19px; line-height:18px; padding:0; cursor:pointer; }
+.draftb-step button:disabled { opacity:.3; cursor:default; }
+.draftb-step span { font-size:10px; color:var(--dsw-alias-label-secondary); line-height:18px; padding:0 5px; border-left:1px solid var(--dsw-alias-border-l1); border-right:1px solid var(--dsw-alias-border-l1); font-variant-numeric:tabular-nums; }
+.draftb-banner { flex:0 0 auto; display:flex; align-items:center; gap:8px; padding:4px 10px; font-size:11px; color:var(--dsw-alias-label-secondary); background:color-mix(in srgb, var(--dsw-alias-brand-primary) 9%, transparent); border-bottom:1px solid var(--dsw-alias-border-l1); }
+.draftb-banner button { appearance:none; margin-left:auto; border:0; background:transparent; color:var(--dsw-alias-brand-primary); font:inherit; font-size:11px; cursor:pointer; padding:0; }
+.draftb-stage { position:relative; flex:1 1 auto; min-height:220px; }
+.draftb-layers { position:absolute; inset:0; }
+.draftb-canvas { position:absolute; inset:0; display:block; width:100%; height:100%; touch-action:none; }
+.draftb-base { background:var(--dsw-alias-bg-base); cursor:grab; }
+.draftb-base:active { cursor:grabbing; }
+.draftb-hover { pointer-events:none; }
+.draftb-fade { position:absolute; inset:0; animation:draftb-in 220ms ease-out; }
+@keyframes draftb-in { from { opacity:0 } to { opacity:1 } }
+.draftb-foot { flex:0 0 auto; border-top:1px solid var(--dsw-alias-border-l1); padding:6px 8px; display:flex; gap:6px; overflow-x:auto; }
+.draftb-chip { display:flex; align-items:center; gap:5px; border:1px solid var(--dsw-alias-border-l1); border-radius:999px; padding:1px 8px 1px 6px; font-size:11px; color:var(--dsw-alias-label-secondary); white-space:nowrap; cursor:default; background:transparent; }
+.draftb-chip[data-on="1"] { border-color:var(--dsw-alias-brand-primary); color:var(--dsw-alias-label-primary); }
+.draftb-roles { flex:0 0 auto; display:flex; gap:6px; padding:6px 8px 0; overflow-x:auto; }
+.draftb-role { appearance:none; font:inherit; cursor:pointer; }
+.draftb-role[data-on="0"] { opacity:.4; text-decoration:line-through; }
+.draftb-chip-off { opacity:.4; text-decoration:line-through; cursor:default; }
+.draftb-dot { width:7px; height:7px; border-radius:50%; flex:0 0 auto; }
+.draftb-empty { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; color:var(--dsw-alias-label-secondary); font-size:12px; pointer-events:none; text-align:center; padding:0 16px; }
+.draftb-empty b { font-weight:600; color:var(--dsw-alias-label-primary); }
+.draftb-caption { position:absolute; left:12px; right:12px; bottom:26px; padding:4px 8px; border-radius:6px; background:color-mix(in srgb, var(--dsw-alias-bg-layer-1) 88%, transparent); border:1px solid var(--dsw-alias-border-l1); color:var(--dsw-alias-label-secondary); font-size:11px; line-height:1.4; pointer-events:none; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.draftb-caption b { color:var(--dsw-alias-label-primary); font-weight:600; }
+.draftb-err { margin:8px 12px; padding:6px 8px; border-radius:6px; background:color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent); color:var(--dsw-alias-state-error-primary); font-size:11px; }
+.draftb-window { position:fixed; right:16px; bottom:16px; width:min(430px, calc(100vw - 32px)); height:min(58vh, 540px); display:flex; flex-direction:column; border:1px solid var(--dsw-alias-border-l1); border-radius:12px; background:var(--dsw-alias-bg-layer-1); box-shadow:0 14px 44px rgba(0,0,0,.20), 0 2px 8px rgba(0,0,0,.10); overflow:hidden; pointer-events:auto; z-index:40; }
+.draftb-window[data-wide="1"] { width:min(760px, calc(100vw - 32px)); height:min(78vh, 780px); }
+.draftb-window .draftb-root { height:100%; min-height:0; border-radius:0; }
+.draftb-iconbtn { appearance:none; border:0; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:12px; line-height:18px; width:20px; padding:0; border-radius:5px; cursor:pointer; flex:0 0 auto; }
+.draftb-iconbtn:hover { background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-primary); }
+.draftb-file { height:100%; min-height:320px; background:transparent; }
+.draftb-filebar { display:flex; align-items:center; gap:6px; padding:8px 10px; border-bottom:1px solid var(--dsw-alias-border-l1); flex:0 0 auto; }
+.draftb-file .draftb-stage { margin:8px; border:1px solid var(--dsw-alias-border-l1); border-radius:8px; overflow:hidden; }
+@media (prefers-reduced-motion: reduce) { .draftb-fade { animation:none } }
+`
+
+    // ------------------------------------------------------------------
+    // 数据：一条 SSE + 一个共享快照
+    // ------------------------------------------------------------------
+    const store = { state: { loading: true }, listeners: new Set(), started: false }
+
+    function publish(next) {
+      store.state = next
+      for (const listener of store.listeners) {
+        try {
+          listener(next)
+        } catch {
+          /* 单个订阅者出错不影响其它 */
+        }
+      }
+    }
+
+    async function refresh() {
+      try {
+        const response = await fetch(STATE_URL, { cache: 'no-store', credentials: 'same-origin' })
+        if (!response.ok) throw new Error(`state ${response.status}`)
+        const data = await response.json()
+        publish({ loading: false, ...data })
+      } catch (error) {
+        publish({ ...store.state, loading: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    }
+
+    function ensureStream() {
+      if (store.started) return
+      store.started = true
+      void refresh()
+      try {
+        const source = new EventSource(EVENTS_URL)
+        source.addEventListener('rev', () => void refresh())
+        source.onerror = () => {
+          /* EventSource 自己会重连；state 会在重连后重新拉一次 */
+        }
+      } catch {
+        setInterval(() => void refresh(), 2000)
+      }
+    }
+
+    function useBoard() {
+      const [state, setState] = React.useState(store.state)
+      React.useEffect(() => {
+        store.listeners.add(setState)
+        ensureStream()
+        return () => {
+          store.listeners.delete(setState)
+        }
+      }, [])
+      return state
+    }
+
+    // ------------------------------------------------------------------
+    // 小工具
+    // ------------------------------------------------------------------
+    function ago(iso) {
+      if (!iso) return ''
+      const time = Date.parse(iso)
+      if (!Number.isFinite(time)) return ''
+      const delta = Math.max(0, Date.now() - time)
+      if (delta < 60000) return '刚刚'
+      if (delta < 3600000) return `${Math.floor(delta / 60000)} 分钟前`
+      if (delta < 86400000) return `${Math.floor(delta / 3600000)} 小时前`
+      return `${Math.floor(delta / 86400000)} 天前`
+    }
+
+    function pct(value) {
+      return `${Math.round((Number(value) || 0) * 100)}%`
+    }
+
+    function cameraOf(view) {
+      return VIEWS[view] || VIEWS.iso
+    }
+
+    function readBackground(canvas) {
+      let text = ''
+      try {
+        text = window.getComputedStyle(canvas).backgroundColor || ''
+      } catch {
+        text = ''
+      }
+      const match = /rgba?\(([^)]+)\)/.exec(text)
+      let rgb = [247, 248, 250]
+      let alpha = 1
+      if (match) {
+        const parts = match[1].split(',').map((value) => Number(value.trim()))
+        if (parts.length >= 3 && parts.every((value) => Number.isFinite(value))) {
+          rgb = [parts[0], parts[1], parts[2]]
+          if (parts.length >= 4) alpha = parts[3]
+        }
+      }
+      if (!alpha) rgb = [247, 248, 250]
+      const luma = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255
+      return { css: `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`, dark: luma < 0.45 }
+    }
+
+    // ------------------------------------------------------------------
+    // 绘制
+    // ------------------------------------------------------------------
+    // 投影与「生成绘制指令」是贵活，填色是便宜活。分成两段：
+    //   buildFrame 只在相机/缩放/尺寸变了才跑，产出每个图元一条原生 Path2D；
+    //   paint 每次都只是把缓存好的路径填出来，所以悬停、点高亮不再重算投影。
+    // 拾取也走 Path2D：命中测试交给浏览器，不再对每个零件做 JS 顶点循环。
+    function measureCanvas(canvas) {
+      const rect = canvas.getBoundingClientRect()
+      const width = Math.max(1, Math.round(rect.width))
+      const height = Math.max(1, Math.round(rect.height))
+      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      return { width, height, dpr }
+    }
+
+
+    // 背景色只跟主题走，主题不会在拖动中变：按 canvas 缓存，命不上才读 computed style。
+    const backgroundCache = new WeakMap()
+
+    function cachedBackground(canvas) {
+      const cached = backgroundCache.get(canvas)
+      if (cached) return cached
+      const value = readBackground(canvas)
+      backgroundCache.set(canvas, value)
+      return value
+    }
+
+    // 桥：量尺寸、对齐设备像素、决定要不要重画；画什么交给 render-core（Worker 里跑的是同一份）。
+    function paint(canvas, compiled, camera, zoom, hover, cached, measured, quality) {
+      const size = measured || measureCanvas(canvas)
+      const tier = quality === 'motion' ? 'motion' : 'settle'
+      const key = `${camera.yaw}|${camera.pitch}|${zoom}|${size.width}x${size.height}@${size.dpr}|${tier === 'motion' ? 'm' : 's'}`
+      const frame =
+        cached && cached.key === key && cached.compiled === compiled
+          ? cached
+          : buildFrame(compiled, camera, zoom, size, tier, cachedBackground(canvas))
+      const deviceWidth = Math.round(frame.width * frame.dpr)
+      const deviceHeight = Math.round(frame.height * frame.dpr)
+      // 底板已经是这一帧就整段跳过：hover、松手回静置档这些高频重绘不用再走一万多次 fill/stroke。
+      if (canvas.__draftKey === frame.key && canvas.__draftCompiled === compiled && canvas.__draftW === deviceWidth && canvas.__draftH === deviceHeight) {
+        return frame
+      }
+      if (canvas.width !== deviceWidth || canvas.height !== deviceHeight) {
+        canvas.width = deviceWidth
+        canvas.height = deviceHeight
+      }
+      const context = canvas.getContext('2d')
+      if (!context) return null
+      paintFrame(context, frame)
+      canvas.__draftKey = frame.key
+      canvas.__draftCompiled = compiled
+      canvas.__draftW = deviceWidth
+      canvas.__draftH = deviceHeight
+      return frame
+    }
+
+    function paintHoverCanvas(canvas, frame, hover) {
+      if (!canvas || !frame) return
+      const deviceWidth = Math.round(frame.width * frame.dpr)
+      const deviceHeight = Math.round(frame.height * frame.dpr)
+      if (canvas.width !== deviceWidth || canvas.height !== deviceHeight) {
+        canvas.width = deviceWidth
+        canvas.height = deviceHeight
+      }
+      const context = canvas.getContext('2d')
+      if (context) paintHover(context, frame, hover)
+    }
+
+    // 渲染 Worker：投影 + 绘制都在后台线程，主线程只剩事件转发。
+    const WORKER_URL = '/api/freecad-draft/worker.js'
+
+    function canUseWorker() {
+      try {
+        return (
+          typeof window.Worker === 'function' &&
+          typeof window.OffscreenCanvas === 'function' &&
+          typeof HTMLCanvasElement !== 'undefined' &&
+          typeof HTMLCanvasElement.prototype.transferControlToOffscreen === 'function'
+        )
+      } catch {
+        return false
+      }
+    }
+
+    function DraftCanvas(props) {
+      const { compiled, source, camera, zoom, hover, onCamera, onZoom, onHover } = props
+      const canvasRef = React.useRef(null)
+      const overlayRef = React.useRef(null)
+      const overlayFrameRef = React.useRef(null)
+      const overlayHoverRef = React.useRef(-1)
+      const frameRef = React.useRef(null)
+      const sizeRef = React.useRef(null)
+      const dragRef = React.useRef(null)
+      const rafRef = React.useRef(0)
+      const workerRef = React.useRef(null)
+      // 试过一次就记住：Worker 起不来（CSP / 404 / 老浏览器）就永远走主线程，不再反复重试。
+      const workerOffRef = React.useRef(false)
+      const [workerGen, setWorkerGen] = React.useState(0)
+      // 交互期间只改这个 ref，再排一帧；React 的 state 留到验证过的那一拍再同步。
+      const viewRef = React.useRef({ camera, zoom, hover })
+      const seenRef = React.useRef({ camera, zoom, hover })
+      const sourceRef = React.useRef(source)
+      const hoverSinkRef = React.useRef(onHover)
+      sourceRef.current = source
+      hoverSinkRef.current = onHover
+
+      if (seenRef.current.camera !== camera) {
+        seenRef.current.camera = camera
+        viewRef.current.camera = camera
+      }
+      if (seenRef.current.zoom !== zoom) {
+        seenRef.current.zoom = zoom
+        viewRef.current.zoom = zoom
+      }
+      if (seenRef.current.hover !== hover) {
+        seenRef.current.hover = hover
+        viewRef.current.hover = hover
+      }
+
+      const draw = React.useCallback(() => {
+        const canvas = canvasRef.current
+        if (!canvas) return
+        const view = viewRef.current
+        const quality = dragRef.current ? 'motion' : 'settle'
+        const worker = workerRef.current
+        if (worker) {
+          // 后台线程画：只发一条消息，主线程不碰像素。
+          const size = sizeRef.current || measureCanvas(canvas)
+          if (!sizeRef.current) sizeRef.current = size
+          worker.postMessage({
+            type: 'view',
+            camera: view.camera,
+            zoom: view.zoom,
+            quality,
+            width: size.width,
+            height: size.height,
+            dpr: size.dpr,
+            background: cachedBackground(canvas),
+          })
+          return
+        }
+        const frame = paint(canvas, compiled, view.camera, view.zoom, -1, frameRef.current, sizeRef.current, quality)
+        frameRef.current = frame
+        if (!frame) return
+        sizeRef.current = { width: frame.width, height: frame.height, dpr: frame.dpr }
+        const overlay = overlayRef.current
+        const wantHover = dragRef.current ? -1 : view.hover
+        if (overlay && (overlayFrameRef.current !== frame || overlayHoverRef.current !== wantHover)) {
+          overlayFrameRef.current = frame
+          overlayHoverRef.current = wantHover
+          paintHoverCanvas(overlay, frame, wantHover)
+        }
+      }, [compiled])
+
+      const schedule = React.useCallback(() => {
+        if (rafRef.current) return
+        rafRef.current = window.requestAnimationFrame(() => {
+          rafRef.current = 0
+          draw()
+        })
+      }, [draw])
+
+      // ---- Worker 启动 ----------------------------------------------------
+      React.useEffect(() => {
+        if (workerOffRef.current || !sourceRef.current || !canUseWorker()) return undefined
+        const canvas = canvasRef.current
+        const overlay = overlayRef.current
+        if (!canvas || !overlay) return undefined
+        let worker
+        try {
+          worker = new Worker(WORKER_URL)
+        } catch {
+          workerOffRef.current = true
+          return undefined
+        }
+        let base
+        let over
+        try {
+          base = canvas.transferControlToOffscreen()
+          over = overlay.transferControlToOffscreen()
+        } catch {
+          try {
+            worker.terminate()
+          } catch {
+            /* ignore */
+          }
+          workerOffRef.current = true
+          return undefined
+        }
+        let alive = true
+        workerRef.current = worker
+        worker.onmessage = (event) => {
+          const message = event.data || {}
+          if (message.type === 'hover') {
+            const part = typeof message.part === 'number' ? message.part : -1
+            viewRef.current.hover = part
+            if (hoverSinkRef.current) hoverSinkRef.current(part)
+          }
+        }
+        worker.onerror = () => {
+          // Worker 起不来（CSP、不支持、脚本 404）就退回主线程：换一批 canvas 重挂。
+          if (!alive) return
+          alive = false
+          workerOffRef.current = true
+          workerRef.current = null
+          setWorkerGen((value) => value + 1)
+        }
+        const size = sizeRef.current || measureCanvas(canvas)
+        worker.postMessage(
+          {
+            type: 'boot',
+            base,
+            hover: over,
+            width: size.width,
+            height: size.height,
+            dpr: size.dpr,
+            camera: viewRef.current.camera,
+            zoom: viewRef.current.zoom,
+            background: cachedBackground(canvas),
+            board: sourceRef.current,
+          },
+          [base, over],
+        )
+        frameRef.current = null
+        overlayFrameRef.current = null
+        return () => {
+          alive = false
+          if (workerRef.current === worker) workerRef.current = null
+          try {
+            worker.terminate()
+          } catch {
+            /* ignore */
+          }
+        }
+      }, [workerGen])
+
+      // 板子变了只发一条 board 消息，不重建 Worker。
+      React.useEffect(() => {
+        const worker = workerRef.current
+        if (!worker || !source) return
+        worker.postMessage({ type: 'board', board: source })
+      }, [source])
+
+      React.useEffect(() => {
+        draw()
+      }, [draw])
+
+      React.useEffect(() => {
+        const canvas = canvasRef.current
+        if (!canvas) return undefined
+        let observer
+        try {
+          observer = new ResizeObserver(() => {
+            sizeRef.current = null
+            schedule()
+          })
+          observer.observe(canvas)
+        } catch {
+          observer = null
+        }
+        return () => {
+          if (observer) observer.disconnect()
+        }
+      }, [schedule, workerGen])
+
+      React.useEffect(() => {
+        schedule()
+      }, [camera, zoom, hover, schedule])
+
+      React.useEffect(
+        () => () => {
+          if (rafRef.current) window.cancelAnimationFrame(rafRef.current)
+          rafRef.current = 0
+        },
+        [],
+      )
+
+      React.useEffect(() => {
+        const canvas = canvasRef.current
+        if (!canvas) return undefined
+        const onWheel = (event) => {
+          event.preventDefault()
+          onZoom(clamp(viewRef.current.zoom * (event.deltaY < 0 ? 1.12 : 0.9), 0.4, 3))
+        }
+        const target = canvas.parentElement || canvas
+        target.addEventListener('wheel', onWheel, { passive: false })
+        return () => target.removeEventListener('wheel', onWheel)
+      }, [onZoom, workerGen])
+
+      const onPointerDown = (event) => {
+        try {
+          event.currentTarget.setPointerCapture(event.pointerId)
+        } catch {
+          /* ignore */
+        }
+        dragRef.current = { x: event.clientX, y: event.clientY, moved: false }
+      }
+
+      const onPointerMove = (event) => {
+        const drag = dragRef.current
+        if (drag) {
+          const dx = event.clientX - drag.x
+          const dy = event.clientY - drag.y
+          if (Math.abs(dx) + Math.abs(dy) > 1) drag.moved = true
+          drag.x = event.clientX
+          drag.y = event.clientY
+          viewRef.current.camera = {
+            // 左右拖动跟手：往右拖，模型跟着往右转（相机反向绕）。
+            yaw: viewRef.current.camera.yaw - dx * 0.45,
+            pitch: clamp(viewRef.current.camera.pitch + dy * 0.45, -89, 89),
+          }
+          schedule()
+          return
+        }
+        const rect = event.currentTarget.getBoundingClientRect()
+        const x = event.clientX - rect.left
+        const y = event.clientY - rect.top
+        const worker = workerRef.current
+        if (worker) {
+          worker.postMessage({ type: 'probe', x, y })
+          return
+        }
+        const frame = frameRef.current
+        if (!frame) return
+        const hit = hitAt(frame, x, y)
+        if (hit !== viewRef.current.hover) {
+          viewRef.current.hover = hit
+          schedule()
+          onHover(hit)
+        }
+      }
+
+      const onPointerUp = (event) => {
+        const drag = dragRef.current
+        dragRef.current = null
+        try {
+          event.currentTarget.releasePointerCapture(event.pointerId)
+        } catch {
+          /* ignore */
+        }
+        if (drag && drag.moved) {
+          onCamera(viewRef.current.camera)
+          // 松手补一帧全细节（拖动时是粗档）。
+          schedule()
+        }
+      }
+
+      const onPointerLeave = () => {
+        if (dragRef.current) return
+        const worker = workerRef.current
+        if (worker) {
+          worker.postMessage({ type: 'leave' })
+          return
+        }
+        if (viewRef.current.hover !== -1) {
+          viewRef.current.hover = -1
+          schedule()
+          onHover(-1)
+        }
+      }
+
+      return h(
+        'div',
+        {
+          className: 'draftb-layers',
+          onPointerDown,
+          onPointerMove,
+          onPointerUp,
+          onPointerCancel: onPointerUp,
+          onPointerLeave,
+          onDoubleClick: () => {
+            onCamera(null)
+            onZoom(1)
+          },
+        },
+        h('canvas', { key: 'base-' + workerGen, ref: canvasRef, className: 'draftb-canvas draftb-base' }),
+        h('canvas', { key: 'hover-' + workerGen, ref: overlayRef, className: 'draftb-canvas draftb-hover' }),
+      )
+    }
+
+    // ------------------------------------------------------------------
+    // 历史版本（只读回看）：每版都落成 history/rev-N.json，按版本号取一次就永久缓存
+    // ------------------------------------------------------------------
+    const boardCache = new Map()
+
+    async function loadRevision(rev) {
+      const cached = boardCache.get(rev)
+      if (cached) return cached
+      const response = await fetch(`/api/freecad-draft/board?rev=${rev}`, { cache: 'no-store', credentials: 'same-origin' })
+      if (!response.ok) throw new Error(`rev ${rev} 读不到`)
+      const board = await response.json()
+      boardCache.set(rev, board)
+      return board
+    }
+
+    function averageOf(parts) {
+      if (!parts || !parts.length) return 0
+      let total = 0
+      for (const part of parts) total += Number(part.confidence) || 0
+      return total / parts.length
+    }
+
+    // ------------------------------------------------------------------
+    // 开合状态：窗口和按钮共用一个极小的外部 store（不依赖任何 tab 服务）
+    // ------------------------------------------------------------------
+    const ui = { open: false, wide: false, listeners: new Set() }
+
+    function setUi(patch) {
+      Object.assign(ui, patch)
+      const snapshot = { open: ui.open, wide: ui.wide }
+      for (const listener of ui.listeners) {
+        try {
+          listener(snapshot)
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    function useUi() {
+      const [value, setValue] = React.useState({ open: ui.open, wide: ui.wide })
+      React.useEffect(() => {
+        const listener = (next) => setValue(next)
+        ui.listeners.add(listener)
+        setValue({ open: ui.open, wide: ui.wide })
+        return () => {
+          ui.listeners.delete(listener)
+        }
+      }, [])
+      return value
+    }
+
+    // ------------------------------------------------------------------
+    // 右栏画板
+    // ------------------------------------------------------------------
+    // 分层过滤：记忆在本机，四层各自能关。
+    const ROLE_FILTER_KEY = 'dsh-freecad-draft.hiddenRoles'
+    const ROLE_COLOR = { shell: '#94a3b8', fix: '#64748b', drive: '#2563eb', act: '#ea580c' }
+
+    function readRoleFilter() {
+      try {
+        const raw = window.localStorage.getItem(ROLE_FILTER_KEY)
+        if (!raw) return {}
+        const parsed = JSON.parse(raw)
+        const out = {}
+        if (parsed && typeof parsed === 'object') {
+          for (const key of ROLE_KEYS) if (parsed[key]) out[key] = true
+        }
+        return out
+      } catch {
+        return {}
+      }
+    }
+
+    function writeRoleFilter(value) {
+      try {
+        window.localStorage.setItem(ROLE_FILTER_KEY, JSON.stringify(value))
+      } catch {
+        /* ignore */
+      }
+    }
+
+    function BoardPanel(props) {
+      const onClose = props && props.onClose ? props.onClose : () => {}
+      // 收在右栏 tab 里时没有「放大/缩小」这回事：栏本身就能拖宽、能拆。
+      const inTab = !!(props && props.inTab)
+      const shell = useUi()
+      const wide = shell.wide
+      const state = useBoard()
+      const [view, setView] = React.useState('iso')
+      const [camera, setCamera] = React.useState(null)
+      const [zoom, setZoom] = React.useState(1)
+      const [explode, setExplode] = React.useState(false)
+      // 分层显示：按 壳/固定/传动/执行 隐藏某一层，选择记在本机。
+      const [hiddenRoles, setHiddenRoles] = React.useState(() => readRoleFilter())
+      const [hover, setHover] = React.useState(-1)
+      const [scrub, setScrub] = React.useState(0)
+      const [past, setPast] = React.useState(null)
+      const [pastError, setPastError] = React.useState('')
+      const pickedRef = React.useRef(false)
+      const revisionRef = React.useRef(-1)
+
+      React.useEffect(() => {
+        const rev = Number(state.rev) || 0
+        if (rev === revisionRef.current) return
+        revisionRef.current = rev
+        if (!pickedRef.current) setView(state.view || 'iso')
+        setHover(-1)
+        setScrub(0)
+      }, [state.rev, state.view])
+
+      React.useEffect(() => {
+        if (!scrub) {
+          setPast(null)
+          setPastError('')
+          return undefined
+        }
+        let alive = true
+        setPastError('')
+        loadRevision(scrub)
+          .then((board) => {
+            if (alive) setPast(board)
+          })
+          .catch((error) => {
+            if (alive) setPastError(error instanceof Error ? error.message : String(error))
+          })
+        return () => {
+          alive = false
+        }
+      }, [scrub, state.rev])
+
+      const shown =
+        scrub && past
+          ? past
+          : { parts: Array.isArray(state.parts) ? state.parts : [], links: state.links || [], level: state.level }
+      const shownRev = scrub || Number(state.rev) || 0
+      const revs = Array.isArray(state.revs) ? state.revs : []
+      const stepIndex = scrub ? Math.max(0, revs.findIndex((entry) => entry.rev === scrub)) : 0
+      const older = scrub ? revs[stepIndex + 1] : revs[1]
+      const newer = scrub ? (stepIndex <= 1 ? null : revs[stepIndex - 1]) : null
+
+      const drawSource = React.useMemo(() => {
+        const parts = Array.isArray(shown.parts) ? shown.parts : []
+        const prepared = explode
+          ? parts.map((part) => ({
+              ...part,
+              at: Array.isArray(part.at) ? part.at.map((value) => value * 1.25) : part.at,
+            }))
+          : parts
+        return { parts: prepared, links: shown.links || [] }
+      }, [shown, explode])
+
+      const compiled = React.useMemo(() => {
+        try {
+          return compileBoard(drawSource)
+        } catch {
+          return { parts: [], links: [], open: [] }
+        }
+      }, [drawSource])
+
+      const cameraValue = camera || cameraOf(view)
+      const isEmpty = !shown.parts || shown.parts.length === 0
+      const level = scrub ? (past ? past.level : state.level) : state.level
+      const levelLabel = LEVEL_LABEL[level] || ''
+      const jointTotal = compiled.links.length + compiled.open.length
+      const meta = []
+      if (!isEmpty) {
+        meta.push(`${shown.parts.length} 件`)
+        meta.push(`平均 ${pct(averageOf(shown.parts))}`)
+        if (jointTotal) meta.push(`接 ${compiled.links.length}`)
+        if (compiled.open.length) meta.push(`未接 ${compiled.open.length}`)
+        const driveCount = (compiled.overlays ? compiled.overlays.length : 0) + (compiled.circles ? compiled.circles.length / 4 : 0)
+        if (state.mechs) meta.push(`传动 ${state.mechs}`)
+        else if (driveCount) meta.push(`传动 ${Math.round(driveCount)}`)
+      }
+
+      return h(
+        'div',
+        { className: 'draftb-root' },
+        h('style', { key: 'css' }, CSS),
+        h(
+          'div',
+          { className: 'draftb-head', key: 'head' },
+          h('span', { className: 'draftb-title' }, state.title || '未命名草稿'),
+          shownRev ? h('span', { className: 'draftb-pill' }, `rev ${shownRev}`) : null,
+          levelLabel ? h('span', { className: 'draftb-pill', 'data-lvl': String(level) }, levelLabel) : null,
+          h('span', { className: 'draftb-sub' }, isEmpty ? '等待第一版' : ago(state.updatedAt)),
+          h('span', { className: 'draftb-spacer' }),
+          revs.length > 1
+            ? h(
+                'div',
+                { className: 'draftb-step', title: '逐版回看（只读）：看它是怎么一步步具体起来的' },
+                h(
+                  'button',
+                  { type: 'button', disabled: !older, onClick: () => older && setScrub(older.rev), 'aria-label': '更早一版' },
+                  '‹',
+                ),
+                h('span', null, `${stepIndex + 1}/${revs.length}`),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    disabled: !scrub,
+                    onClick: () => setScrub(newer ? newer.rev : 0),
+                    'aria-label': '更新一版',
+                  },
+                  '›',
+                ),
+              )
+            : null,
+          inTab
+            ? null
+            : h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'draftb-iconbtn',
+                  title: wide ? '缩小' : '放大',
+                  onClick: () => setUi({ wide: !wide }),
+                },
+                wide ? '◱' : '◰',
+              ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'draftb-iconbtn',
+              title: inTab ? '关掉这个标签页' : '收起 freecad 草稿',
+              onClick: onClose,
+            },
+            '×',
+          ),
+        ),
+        h(
+          'div',
+          { className: 'draftb-tools', key: 'tools' },
+          h(
+            'div',
+            { className: 'draftb-seg' },
+            VIEW_LABELS.map(([id, label]) =>
+              h(
+                'button',
+                {
+                  key: id,
+                  type: 'button',
+                  'data-on': view === id ? '1' : '0',
+                  onClick: () => {
+                    pickedRef.current = true
+                    setCamera(null)
+                    setView(id)
+                  },
+                },
+                label,
+              ),
+            ),
+          ),
+          h('span', { className: 'draftb-spacer' }),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'draftb-toggle',
+              'data-on': explode ? '1' : '0',
+              title: '把零件沿中心拉开，方便看互相关系',
+              onClick: () => setExplode((value) => !value),
+            },
+            '分离',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'draftb-toggle',
+              title: '回到默认视角',
+              onClick: () => {
+                pickedRef.current = true
+                setCamera(null)
+                setZoom(1)
+              },
+            },
+            '复位',
+          ),
+        ),
+        scrub && pastError
+          ? h('div', { className: 'draftb-err', key: 'pasterr' }, `历史版本：${pastError}`)
+          : null,
+        scrub
+          ? h(
+              'div',
+              { className: 'draftb-banner', key: 'banner' },
+              h('span', null, `只看 rev ${shownRev}，画板不会跟着新版动`),
+              h('button', { type: 'button', onClick: () => setScrub(0) }, '回最新'),
+            )
+          : null,
+        state.error ? h('div', { className: 'draftb-err', key: 'err' }, `画板连不上：${state.error}`) : null,
+        h(
+          'div',
+          { className: 'draftb-stage', key: 'stage' },
+          h(
+            'div',
+            { className: 'draftb-fade', key: `rev-${shownRev}` },
+            h(DraftCanvas, {
+              compiled,
+              source: drawSource,
+              camera: cameraValue,
+              zoom,
+              hover,
+              onCamera: (next) => {
+                if (next === null) return
+                setCamera(next)
+              },
+              onZoom: setZoom,
+              onHover: setHover,
+            }),
+          ),
+          isEmpty
+            ? h(
+                'div',
+                { className: 'draftb-empty' },
+                h('b', null, '还没有草稿'),
+                h('span', null, '让模型描述一下它想象的形状——说「齿轮」「带传动」，外形会自己长出来'),
+              )
+            : null,
+          !isEmpty && meta.length
+            ? h(
+                'div',
+                {
+                  className: 'draftb-sub',
+                  style: { position: 'absolute', left: 12, bottom: 8, pointerEvents: 'none' },
+                },
+                meta.join(' · '),
+              )
+            : null,
+          !isEmpty && hover >= 0 && shown.parts && shown.parts[hover]
+            ? h(
+                'div',
+                { className: 'draftb-caption', key: 'caption' },
+                h('b', null, shown.parts[hover].label || shown.parts[hover].id),
+                ` · ${shapeText(shown.parts[hover])}`,
+                shown.parts[hover].desc ? ` · ${shown.parts[hover].desc}` : '',
+              )
+            : null,
+        ),
+        !isEmpty && shown.parts
+          ? h(
+              'div',
+              { className: 'draftb-roles', key: 'roles' },
+              (() => {
+                const counts = roleCounts(shown.parts)
+                return ROLE_KEYS.filter((key) => counts[key] > 0).map((key) => {
+                  const hidden = !!hiddenRoles[key]
+                  return h(
+                    'button',
+                    {
+                      key,
+                      type: 'button',
+                      className: 'draftb-chip draftb-role',
+                      'data-on': hidden ? '0' : '1',
+                      title: `${ROLES[key].hint} · 点一下${hidden ? '显示' : '隐藏'}这一层`,
+                      onClick: () => {
+                        const next = { ...hiddenRoles }
+                        if (hidden) delete next[key]
+                        else next[key] = true
+                        setHiddenRoles(next)
+                        writeRoleFilter(next)
+                      },
+                    },
+                    h('span', { className: 'draftb-dot', style: { background: ROLE_COLOR[key] } }),
+                    ROLES[key].label,
+                    h('span', { style: { opacity: 0.6 } }, String(counts[key])),
+                  )
+                })
+              })(),
+            )
+          : null,
+        !isEmpty && shown.parts
+          ? h(
+              'div',
+              { className: 'draftb-foot', key: 'foot' },
+              shown.parts.map((part, index) => {
+                const details = [shapeText(part)]
+                const roleOfPart = partRole(part)
+                details.unshift(ROLES[roleOfPart].label)
+                const off = !!hiddenRoles[roleOfPart]
+                details.push(`确信度 ${pct(part.confidence)}`)
+                if (part.desc) details.push(part.desc)
+                const features = featuresText(part)
+                if (features) details.push(features)
+                if (part.insert && part.insert.host) details.push(`镶 ${part.insert.host}`)
+                return h(
+                  'span',
+                  {
+                    key: `${part.label}-${index}`,
+                    className: off ? 'draftb-chip draftb-chip-off' : 'draftb-chip',
+                    'data-on': hover === index && !off ? '1' : '0',
+                    onMouseEnter: () => setHover(off ? -1 : index),
+                    onMouseLeave: () => setHover(-1),
+                    title: details.join(' · '),
+                  },
+                  h('span', { className: 'draftb-dot', style: { background: part.color } }),
+                  part.label,
+                  h('span', { style: { opacity: 0.65 } }, pct(part.confidence)),
+                )
+              }),
+            )
+          : null,
+      )
+    }
+
+    // ------------------------------------------------------------------
+    // 私有格式预览：.draftboard
+    //
+    // 交付文件就是一块板本身。DSH 的文档预览按后缀派发渲染器，我们登记这个后缀，
+    // 再把画板挂到 sidebar.right.tab.document——于是对话末尾点一下交付卡片，
+    // 右栏里就是同一套绘制代码画出来的草稿，能转、能缩、能悬停。
+    // ------------------------------------------------------------------
+    const PREVIEW_ID = '@local/dsh-freecad-draft/board'
+    const PREVIEW_EXTENSION = '.draftboard'
+    // 右栏那个「页面型」标签：没有 patterns，按 kind 打开，正文在 sidebar.right.pane.tab 里。
+    const DRAFT_TAB_ID = '@local/dsh-freecad-draft/board-tab'
+    const DRAFT_KIND = 'freecad-draft'
+
+    function decodeDraftText(content) {
+      if (!content) return ''
+      if (content.kind === 'text') return String(content.text || '')
+      if (content.kind === 'bytes' && content.data) {
+        try {
+          return new TextDecoder('utf-8', { fatal: false }).decode(content.data)
+        } catch {
+          return ''
+        }
+      }
+      return ''
+    }
+
+    function BoardFilePreview(props) {
+      const content = props && props.content
+      const [camera, setCamera] = React.useState(null)
+      const [zoom, setZoom] = React.useState(1)
+      const [hover, setHover] = React.useState(-1)
+      const [explode, setExplode] = React.useState(false)
+
+      const parsed = React.useMemo(() => {
+        const text = decodeDraftText(content)
+        if (!text) return { pending: true }
+        try {
+          const spec = JSON.parse(text)
+          const normalized = normalize(
+            {
+              title: spec.title,
+              note: spec.note,
+              view: spec.view,
+              parts: Array.isArray(spec.parts) ? spec.parts : [],
+              links: Array.isArray(spec.links) ? spec.links : [],
+            },
+            { maxParts: 0 },
+          )
+          if (!normalized.ok) return { error: (normalized.error && normalized.error.message) || '文件读不懂' }
+          const board = normalized.board
+          return { board, summary: summarize(board) }
+        } catch (error) {
+          return { error: error && error.message ? error.message : String(error) }
+        }
+      }, [content])
+
+      const board = parsed.board
+      const parts = (board && board.parts) || []
+      const drawSource = React.useMemo(() => {
+        if (!board) return { parts: [], links: [] }
+        const prepared = explode
+          ? board.parts.map((part) => ({
+              ...part,
+              at: Array.isArray(part.at) ? part.at.map((value) => value * 1.25) : part.at,
+            }))
+          : board.parts
+        // 隐藏某一层：只打标记不删零件，下标不变，图例和悬停还能对上。
+        const flagged = prepared.map((part) => {
+          const key = partRole(part)
+          return hiddenRoles[key] ? { ...part, hidden: true } : part
+        })
+        return { parts: flagged, links: board.links || [] }
+      }, [board, explode, hiddenRoles])
+
+      const compiled = React.useMemo(() => {
+        try {
+          return compileBoard(drawSource)
+        } catch {
+          return { parts: [], links: [], open: [] }
+        }
+      }, [drawSource])
+
+      if (parsed.pending) {
+        return h(
+          'div',
+          { className: 'draftb-root draftb-file' },
+          h('style', { key: 'css' }, CSS),
+          h('div', { className: 'draftb-empty', style: { position: 'static', padding: '24px 16px' } }, h('b', null, '正在读草稿…')),
+        )
+      }
+      if (parsed.error) {
+        return h(
+          'div',
+          { className: 'draftb-root draftb-file' },
+          h('style', { key: 'css' }, CSS),
+          h('div', { className: 'draftb-err', key: 'err' }, `这个文件不是一块 freecad 草稿：${parsed.error}`),
+        )
+      }
+
+      const summary = parsed.summary
+      const level = Number.isInteger(summary.level) ? summary.level : 0
+      const view = board.view || 'iso'
+      const meta = [`${parts.length} 件`, `平均 ${pct(summary.average)}`]
+      const jointTotal = compiled.links.length + compiled.open.length
+      if (jointTotal) meta.push(`接 ${compiled.links.length}`)
+      if (compiled.open.length) meta.push(`未接 ${compiled.open.length}`)
+
+      return h(
+        'div',
+        { className: 'draftb-root draftb-file' },
+        h('style', { key: 'css' }, CSS),
+        h(
+          'div',
+          { className: 'draftb-filebar', key: 'bar' },
+          h('span', { className: 'draftb-title' }, board.title || '未命名草稿'),
+          h('span', { className: 'draftb-pill' }, `rev ${board.rev || 1}`),
+          h('span', { className: 'draftb-pill', 'data-lvl': String(level) }, LEVEL_LABEL[level] || ''),
+          h('span', { className: 'draftb-spacer' }),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'draftb-toggle',
+              'data-on': explode ? '1' : '0',
+              title: '把零件沿中心拉开，方便看互相关系',
+              onClick: () => setExplode((value) => !value),
+            },
+            '分离',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'draftb-toggle',
+              title: '回到默认视角',
+              onClick: () => {
+                setCamera(null)
+                setZoom(1)
+              },
+            },
+            '复位',
+          ),
+        ),
+        h(
+          'div',
+          { className: 'draftb-stage', key: 'stage' },
+          h(DraftCanvas, {
+            compiled,
+            source: drawSource,
+            camera: camera || cameraOf(view),
+            zoom,
+            hover,
+            onCamera: (next) => {
+              if (next !== null) setCamera(next)
+            },
+            onZoom: setZoom,
+            onHover: setHover,
+          }),
+          h(
+            'div',
+            { className: 'draftb-sub', style: { position: 'absolute', left: 12, bottom: 8, pointerEvents: 'none' } },
+            meta.join(' · '),
+          ),
+          hover >= 0 && parts[hover]
+            ? h(
+                'div',
+                { className: 'draftb-caption', key: 'caption' },
+                h('b', null, parts[hover].label || parts[hover].id),
+                ` · ${shapeText(parts[hover])}`,
+                parts[hover].desc ? ` · ${parts[hover].desc}` : '',
+              )
+            : null,
+        ),
+      )
+    }
+
+    // ------------------------------------------------------------------
+    // 浮动窗口
+    // ------------------------------------------------------------------
+    function DraftWindow() {
+      const state = useBoard()
+      const shell = useUi()
+      if (!shell.open) return null
+      const rev = Number(state.rev) || 0
+      return h(
+        'div',
+        { className: 'draftb-window', 'data-wide': shell.wide ? '1' : '0', key: `draft-window-${rev > 0 ? 1 : 0}` },
+        h(BoardPanel, { onClose: () => setUi({ open: false }) }),
+      )
+    }
+
+    // 右栏标签页的正文：板还是原来那块，只是座位从浮层换成了 DSH 的右栏。
+    function DraftTabBody(props) {
+      const useTabInfo = props && props.useTabInfo
+      let close = () => {}
+      if (typeof useTabInfo === 'function') {
+        const info = useTabInfo()
+        const tab = info && info.tab
+        if (tab && tab.actions && typeof tab.actions.close === 'function') close = () => tab.actions.close()
+      }
+      return h(BoardPanel, { onClose: close, inTab: true })
+    }
+
+    // 打开画板的唯一入口：右栏服务在就用右栏，不在才退回浮窗。
+    let openBoardView = () => setUi({ open: true })
+
+    function Watcher() {
+      const state = useBoard()
+      const baselineRef = React.useRef(null)
+      React.useEffect(() => {
+        if (!state || state.loading) return
+        const rev = Number(state.rev) || 0
+        if (baselineRef.current === null) {
+          // 页面打开时已经存在的板不主动弹出，只记录基线；之后每出现新的一版就打开画板。
+          baselineRef.current = rev
+          return
+        }
+        if (rev <= baselineRef.current) return
+        baselineRef.current = rev
+        if (state.config && state.config.autoOpen === false) return
+        openBoardView()
+      }, [state && state.rev, state && state.loading])
+      return null
+    }
+
+    // ------------------------------------------------------------------
+    // 注册
+    // ------------------------------------------------------------------
+    return {
+      inject: ['slots'],
+      apply(ctx) {
+        const mount = (slot, id, Component) => {
+          try {
+            ctx.slots.inject(slot, () => ctx.slots.register({ name: slot, id }, Component))
+          } catch (error) {
+            console.error(`[draft] ${slot} 注册失败`, error)
+          }
+        }
+
+        // 画板住在 DSH 右栏：一个「页面型」标签类型（没有 patterns，按 kind 打开），
+        // 正文就是原来那块板。右栏服务若比本插件晚就位，就等它出现；
+        // 一直等不到（更早的版本没有右栏注册）才退回帧级浮层的浮动窗口。
+        let inSidebar = false
+        let windowMounted = false
+
+        const ensureWindow = () => {
+          if (inSidebar || windowMounted) return
+          windowMounted = true
+          mount('shell.overlay', 'draft-window', DraftWindow)
+        }
+
+        const attachSidebar = (host) => {
+          if (inSidebar) return true
+          const tabs = host.get('sidebarRightTabs')
+          const nav = host.get('sidebarRight')
+          if (!tabs || !nav || typeof tabs.register !== 'function' || typeof nav.openTab !== 'function') return false
+          host.effect(() =>
+            tabs.register({
+              id: DRAFT_TAB_ID,
+              kind: DRAFT_KIND,
+              title: () => 'freecad 草稿',
+            }),
+          )
+          host.effect(() =>
+            host.slots.inject('sidebar.right.pane.tab', () =>
+              host.slots.register({ name: 'sidebar.right.pane.tab', key: DRAFT_TAB_ID }, DraftTabBody),
+            ),
+          )
+          openBoardView = () => {
+            try {
+              nav.openTab(DRAFT_KIND)
+            } catch (error) {
+              console.error('[draft] 打开右栏标签页失败', error)
+            }
+          }
+          inSidebar = true
+          // 右栏接手后，之前弹出来的浮窗不该继续留着。
+          setUi({ open: false })
+          return true
+        }
+
+        mount('shell.overlay', 'draft-autowatch', Watcher)
+
+        // 右栏还没就位时的退路：第一次真要打开时才把浮窗挂上去。
+        openBoardView = () => {
+          ensureWindow()
+          setUi({ open: true })
+        }
+
+        try {
+          if (!attachSidebar(ctx)) {
+            if (typeof ctx.inject === 'function') {
+              ctx.inject(['sidebarRightTabs', 'sidebarRight'], (inner) => {
+                try {
+                  attachSidebar(inner)
+                } catch (error) {
+                  console.error('[draft] 右栏标签页注册失败', error)
+                }
+              })
+            }
+          }
+        } catch (error) {
+          console.error('[draft] 右栏标签页注册失败', error)
+        }
+
+        // 私有格式的说明书写在这儿：.draftboard 后缀 → 本插件的渲染器。
+        // 注册不上也不影响浮窗（两条路各走各的）。
+        const registerPreview = (host) => {
+          const previews = host.get('documentPreviews')
+          if (!previews || typeof previews.register !== 'function') return false
+          host.effect(() =>
+            previews.register({
+              id: PREVIEW_ID,
+              extensions: [PREVIEW_EXTENSION],
+              priority: 'extension',
+              title: () => '设计草稿',
+              loading: 'bytes-complete',
+              wrap: false,
+            }),
+          )
+          host.effect(() =>
+            host.slots.inject('sidebar.right.tab.document', () =>
+              host.slots.register({ name: 'sidebar.right.tab.document', key: PREVIEW_ID }, BoardFilePreview),
+            ),
+          )
+          return true
+        }
+
+        try {
+          // 服务可能比本插件晚就位：先直接试，没就位就等它出现（等不到就只是没有文件预览）。
+          if (!registerPreview(ctx) && typeof ctx.inject === 'function') {
+            ctx.inject(['documentPreviews'], (inner) => {
+              try {
+                registerPreview(inner)
+              } catch (error) {
+                console.error('[draft] .draftboard 预览注册失败', error)
+              }
+            })
+          }
+        } catch (error) {
+          console.error('[draft] .draftboard 预览注册失败', error)
+        }
+      },
+    }
+  },
+})
