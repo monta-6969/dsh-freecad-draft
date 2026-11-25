@@ -315,16 +315,16 @@ const root = path.dirname(fileURLToPath(import.meta.url))
 const read = (relative) => readFileSync(path.join(root, relative), 'utf8')
 
 test('manifest exposes both halves and the tools subpath', () => {
-  const manifest = JSON.parse(read('package.json'))
+  const manifest = JSON.parse(readFileSync(path.join(root, '..', 'package.json'), 'utf8'))
   assert.equal(manifest.name, '@local/dsh-freecad-draft')
   assert.equal(manifest.type, 'module')
-  assert.equal(manifest.exports['.'], './index.js')
-  assert.equal(manifest.exports['./tools.js'], './tools.js')
-  assert.equal(manifest.exports['./client'], './client.js')
-  assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml')
+  assert.equal(manifest.exports['.'], './src/index.js')
+  assert.equal(manifest.exports['./tools.js'], './src/tools.js')
+  assert.equal(manifest.exports['./client'], './src/client.js')
+  assert.equal(manifest.dsh.bundle.patch, './src/cordis.patch.yml')
   assert.equal(manifest.dsh.client.platform, 'web')
   assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-sidebar-right'))
-  for (const file of ['index.js', 'tools.js', 'client.js', 'worker.js', 'core.js', 'host.js', 'build.mjs', 'cordis.patch.yml', 'locale/*.json', 'icon.svg']) {
+  for (const file of ['src']) {
     assert.ok(manifest.files.includes(file), `files must ship ${file}`)
   }
 })

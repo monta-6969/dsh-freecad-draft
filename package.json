@@ -6,29 +6,20 @@
   "type": "module",
   "license": "MIT",
   "exports": {
-    ".": "./index.js",
-    "./tools.js": "./tools.js",
-    "./client": "./client.js",
-    "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg",
+    ".": "./src/index.js",
+    "./tools.js": "./src/tools.js",
+    "./client": "./src/client.js",
+    "./locale/*.json": "./src/locale/*.json",
+    "./icon": "./src/icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
-    "index.js",
-    "tools.js",
-    "client.js",
-    "worker.js",
-    "core.js",
-    "host.js",
-    "build.mjs",
-    "cordis.patch.yml",
-    "locale/*.json",
-    "icon.svg",
+    "src",
     "README.md"
   ],
   "dsh": {
     "bundle": {
-      "patch": "./cordis.patch.yml"
+      "patch": "./src/cordis.patch.yml"
     },
     "client": {
       "platform": "web",

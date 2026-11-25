@@ -5,6 +5,8 @@
 
 一个独立的 DSH 插件包，只在一个预设里生效：**freecad 草稿**。别的会话工具面完全不变。
 
+顶层只有三样：`package.json`、`README.md`、`src/`。
+
 ## 三个工具
 
 | 工具 | 干什么 |
@@ -17,15 +19,14 @@
 
 ## 装上
 
-```sh
-# 在 DSH 里把本目录作为本地插件装进当前 profile
-#   dsh plugin install link:<本目录>
+```
+dsh plugin install link:C:\Users\mota\Desktop\工程自动化\插件\dsh-freecad草稿
 ```
 
-装好后在插件列表里启用 `@local/dsh-freecad-draft`，预设「freecad 草稿」就有了三个工具和右栏预览。
+装好后启用 `@local/dsh-freecad-draft`，预设「freecad 草稿」就有了三个工具和右栏预览。
 数据落在 `$DSH_HOME/draft/`（`current.json`、`history/`、`render/`、`digest.md`）。
 
-## 文件
+## src/ 里是什么
 
 ```
 index.js            Host 半边：HTTP 路由（state / events / worker.js / board / image）+ 文件监视 + SSE
@@ -35,9 +36,9 @@ host.js             Host 侧：PNG 光栅化 + 落盘 + 摘要
 client.js           ← build.mjs 生成：浏览器半边（右栏标签页 + 预览）
 worker.js           ← build.mjs 生成：渲染 Worker（投影 + 绘制 + 命中测试）
 build.mjs           把 core.js 注入 client.js、拼出 worker.js
-test.mjs            全部测试：node --test test.mjs
+test.mjs            全部测试：node --test src/test.mjs
 cordis.patch.yml    两行：全局画板行 + 预设行
-package.json · icon.svg · locale/ · README.md
+icon.svg · locale/  插件列表里的图标、名字和一句话介绍
 ```
 
 ## 渲染
@@ -52,9 +53,9 @@ package.json · icon.svg · locale/ · README.md
 ## 开发
 
 ```sh
-node build.mjs           # 改了 core.js 之后必须跑：重写 client.js 与 worker.js
-node build.mjs --check   # 只校验，不一致退出码 1
-node --test test.mjs     # 87 个测试
+node src/build.mjs           # 改了 src/core.js 之后必须跑：重写 client.js 与 worker.js
+node src/build.mjs --check   # 只校验，不一致退出码 1
+node --test src/test.mjs     # 87 个测试
 ```
 
-`client.js` 和 `worker.js` 是产物，不要手改——手改会在下次 `build.mjs` 时被覆盖。
+`src/client.js` 和 `src/worker.js` 是产物，不要手改——手改会在下次 `build.mjs` 时被覆盖。
