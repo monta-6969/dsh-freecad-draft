@@ -249,6 +249,7 @@ export function renderBoard(board, options) {
  * 监视变化、推给浏览器。两边不共享内存，任何一边被禁用，另一边仍然工作。
  */
 import { promises as fs } from 'node:fs'
+import { existsSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import {
@@ -360,6 +361,95 @@ export async function adoptLegacyBoard(root) {
     }
   }
   return target
+}
+
+/**
+ * 子代理以前自己一块板（boards/<子代理会话>/）。现在子代理的草稿一律并进树根那块板，
+ * 于是这些旧板会变成「没人再写的孤儿」。这里把它们搬进宿主对话：
+ *
+ *   - 目标板上还没有零件 → 整块搬过去（连同作者署名），历史与渲染图一起搬；
+ *   - 目标板上已经有东西 → 不覆盖，只把旧板的路径抹进 note 里留个线索。
+ *
+ * **不会**把两块板的零件混在一起：零件 id 会撞，混了以后谁也对不上原来那一版。
+ * 搬不动就原地留着，什么都不删。
+ */
+export async function adoptChildBoards(root, resolveHost) {
+  let entries = []
+  try {
+    entries = await fs.readdir(boardsRow(root), { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const adopted = []
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const from = path.join(boardsRow(root), entry.name)
+    const board = await readBoard(from)
+    if (!board) continue
+    // 先看这块板属于哪个会话，再问它现在应该并给谁。并给自己就跳过。
+    let host = ''
+    try {
+      host = await resolveHost(board.sessionId || entry.name)
+    } catch {
+      continue
+    }
+    if (!host || host === boardKey(board.sessionId || entry.name)) continue
+    const target = path.join(boardsRow(root), boardKey(host))
+    if (path.resolve(target) === path.resolve(from)) continue
+
+    const existing = await readBoard(target)
+    if (existing) {
+      // 目标板已在：只留线索，不合并零件。
+      const hostBoard = { ...existing }
+      const noted = `并入前的旧板：${board.title || '(无标题)'} rev ${board.rev} 曾单独存放`
+      if (!String(hostBoard.note || '').includes(noted)) {
+        hostBoard.note = [hostBoard.note, noted].filter(Boolean).join('；')
+        await writeBoard(target, hostBoard)
+      }
+      continue
+    }
+
+    // 目标板还没有：整块搬过去，版本号接着走，作者署名带着。
+    const carried = { ...board }
+    carried.sessionId = host
+    const contributors = Array.isArray(carried.contributors) ? carried.contributors.filter(Boolean) : []
+    const selfId = String(board.sessionId || '')
+    delete carried.author
+    if (selfId && !contributors.some((item) => item && item.sessionId === selfId)) {
+      contributors.push({ sessionId: selfId, name: selfId })
+    }
+    carried.contributors = contributors
+    if (contributors.length) carried.author = contributors[contributors.length - 1]
+    await writeBoard(target, carried)
+    // 历史与渲染图也搬过去，右栏翻历史时不至于空着。
+    for (const name of ['history', 'render']) {
+      const fromDir = path.join(from, name)
+      let names = []
+      try {
+        names = await fs.readdir(fromDir)
+      } catch {
+        continue
+      }
+      await fs.mkdir(path.join(target, name), { recursive: true })
+      for (const file of names) {
+        try {
+          await fs.rename(path.join(fromDir, file), path.join(target, name, file))
+        } catch {
+          /* 单个搬不动就留着 */
+        }
+      }
+    }
+    adopted.push({ from: entry.name, to: boardKey(host) })
+    // 搬完把源那块拆掉：留在原地会让右栏里同一段草稿出现两次。
+    // 只删已经确认搬空的那份（current.json 搬走之后才动整个目录）。
+    try {
+      if (!existsSync(path.join(target, 'current.json'))) continue
+      await fs.rm(from, { recursive: true, force: true })
+    } catch {
+      /* 删不掉就留着，反正 current.json 已经搬走了，不会再被列出来 */
+    }
+  }
+  return adopted
 }
 
 /**

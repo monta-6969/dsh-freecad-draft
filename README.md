@@ -21,7 +21,8 @@
 
 多智能体协作时，子代理画的每一笔都落到**这棵子代理树的根会话**那块板上，摘要里
 「作者：」标出是谁画的，下拉框里也会标「子代理 reviewer」——主代理 `draft_peek` 读得到
-整队人的进度，用户右栏看到的也是同一块板。
+整队人的进度，用户右栏看到的也是同一块板。旧版「子代理各占一块板」留下的孤儿板会在下次
+调用时并回宿主（宿主板上已有内容就不动，宁可不搬也不混零件）。
 
 ## 装上
 
@@ -62,7 +63,7 @@ icon.svg · locale/  插件列表里的图标、名字和一句话介绍
 ```sh
 node src/build.mjs           # 改了 src/core.js 之后必须跑：重写 client.js 与 worker.js
 node src/build.mjs --check   # 只校验，不一致退出码 1
-node --test src/test.mjs     # 98 个测试
+node --test src/test.mjs     # 99 个测试
 ```
 
 `src/client.js` 和 `src/worker.js` 是产物，不要手改——手改会在下次 `build.mjs` 时被覆盖。

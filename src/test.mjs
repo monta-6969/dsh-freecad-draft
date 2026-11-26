@@ -1561,6 +1561,96 @@ test('子代理的草稿落到树根那块板，并记下是谁画的', async ()
   assert.ok(!again.contributors.some((entry) => entry.sessionId === rootId))
 })
 
+test('子代理各自一块板时代留下的孤儿板会被并回宿主对话（不混零件）', async () => {
+  const treeRoot = 'sess-adopt-root'
+  const childA = 'sess-adopt-child-a'
+  const childB = 'sess-adopt-child-b'
+  const tree = {
+    rootOf(agent) {
+      const map = { [treeRoot]: treeRoot, [childA]: treeRoot, [childB]: treeRoot }
+      const id = map[agent.id]
+      if (!id) throw new Error('not managed')
+      return { id }
+    },
+    namesOf(agent) {
+      return { self: agent.id === childA ? 'designer' : agent.id }
+    },
+  }
+  // sessionQuery.traceSession：把子代理会话追到宿主根。
+  const query = {
+    async traceSession(sessionId) {
+      const isChild = sessionId === childA || sessionId === childB
+      return {
+        complete: true,
+        root: { header: { id: isChild ? treeRoot : sessionId } },
+      }
+    },
+  }
+  const tools3 = new Map()
+  const scoped = {
+    ...ctx,
+    get(name) {
+      if (name === 'subagents') return tree
+      if (name === 'sessionQuery') return query
+      return ctx.get(name)
+    },
+    tools: { register(definition) { tools3.set(definition.name, definition); return () => {} } },
+  }
+  apply(scoped, { inlineImages: 'never' })
+  const draft3 = tools3.get('draft')
+  const peek3 = tools3.get('draft_peek')
+  const boardsRow = path.join(home, 'draft', 'boards')
+
+  // 造两间孤儿房：宿主那块板不存在，子代理那块有 2 件。
+  // 板上的件必须是 normalize 过的（真实落盘的板都带 extent / alpha 这些派生字段）。
+  const orphanA = path.join(boardsRow, childA)
+  mkdirSync(path.join(orphanA, 'history'), { recursive: true })
+  mkdirSync(path.join(orphanA, 'render'), { recursive: true })
+  const orphanBoard = normalize({
+    title: '子代理的板',
+    parts: [
+      { id: 'x1', label: '刀盘', shape: 'gear', dims: [120, 2], teeth: 24, at: [0, 0, 0], color: 'blue', confidence: 0.5, role: 'act' },
+      { id: 'x2', label: '刀轴', shape: 'rod', dims: [15, 125], at: [0, 0, 10], color: 'gray', confidence: 0.5, role: 'drive' },
+    ],
+  })
+  assert.equal(orphanBoard.ok, true)
+  writeFileSync(
+    path.join(orphanA, 'current.json'),
+    JSON.stringify({ ...orphanBoard.board, schema: 'draft-board/1', rev: 2, sessionId: childA }),
+  )
+  writeFileSync(path.join(orphanA, 'history', 'rev-2.json'), '{}')
+
+  // 第一次调用就会触发 adopt。
+  const seen = await peek3.execute({}, { agent: { id: treeRoot } })
+  assert.equal(seen.ok, true)
+  assert.equal(seen.count, 2, '孤儿板的零件要出现在宿主那块板上')
+  assert.match(seen.digest, /子代理的板/)
+  assert.ok(existsSync(path.join(boardsRow, treeRoot, 'current.json')), '并到树根那块板上')
+  assert.ok(existsSync(path.join(boardsRow, treeRoot, 'history', 'rev-2.json')), '历史也一起搬')
+
+  const moved = JSON.parse(readFileSync(path.join(boardsRow, treeRoot, 'current.json'), 'utf8'))
+  assert.equal(moved.sessionId, treeRoot)
+  assert.deepEqual(moved.contributors.map((entry) => entry.sessionId), [childA], '谁画的要跟着搬')
+  assert.match(seen.digest, /作者：/, '摘要里也要有作者这一行')
+
+  // 宿主已经动过笔之后再出现孤儿板：不合并零件，只留一条线索。
+  const orphanB = path.join(boardsRow, childB)
+  mkdirSync(orphanB, { recursive: true })
+  const orphanBoardB = normalize({
+    title: '另一块孤儿板',
+    parts: [{ id: 'y1', label: '别人的件', shape: 'box', dims: [10, 10, 10] }],
+  })
+  assert.equal(orphanBoardB.ok, true)
+  writeFileSync(
+    path.join(orphanB, 'current.json'),
+    JSON.stringify({ ...orphanBoardB.board, schema: 'draft-board/1', rev: 5, sessionId: childB }),
+  )
+  const after = await draft3.execute({ parts: [{ id: 'z1', label: '新件', shape: 'box', dims: [12, 12, 12], role: 'fix' }] }, { agent: { id: treeRoot } })
+  assert.equal(after.ok, true)
+  assert.ok(!after.digest.includes('别人的件'), '已经有东西的板不能被别人的零件混进来')
+  assert.equal(after.count, 3, '只在原来 2 件上加 1 件')
+})
+
 test('一个对话一块板：另一段对话写自己那份，互不覆盖', async () => {
   const other = await draft.execute(
     { title: '另一份', parts: [{ id: 'q1', label: '块', shape: 'box', dims: [10, 10, 10] }] },
@@ -1581,11 +1671,18 @@ test('一个对话一块板：另一段对话写自己那份，互不覆盖', as
 
 test('listBoards 按更新时间倒序列出所有对话的草稿', async () => {
   const boards = await listBoards(path.join(home, 'draft'))
-  // sess-tree-root 是上一个用例里那棵子代理树的板：子代理画的也都算在这一块上。
+  // sess-tree-root / sess-adopt-root 是前面用例里那两棵子代理树的板：
+  // 子代理画的都算在宿主那一块上。
+  // sess-adopt-child-b 是「宿主板上已经有东西」的那块孤儿板——按设计原地不动。
   assert.deepEqual(
     boards.map((entry) => entry.key).sort(),
-    ['sess-1', 'sess-2', 'sess-file', 'sess-tree-root'],
+    ['sess-1', 'sess-2', 'sess-adopt-child-b', 'sess-adopt-root', 'sess-file', 'sess-tree-root'],
     '每段对话一份',
+  )
+  assert.ok(!boards.some((entry) => entry.key === 'sess-adopt-child-a'), '并走的孤儿板不该再出现')
+  assert.ok(
+    boards.some((entry) => entry.key === 'sess-adopt-child-b'),
+    '宿主板上已有内容时，孤儿板原地不动（宁可不搬，也不能混零件）',
   )
   const mine = boards.find((entry) => entry.key === 'sess-1')
   assert.ok(mine.count >= 2)

@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import {
+  adoptChildBoards,
   adoptLegacyBoard,
   authorshipText,
   boardDirFor,
@@ -343,8 +344,30 @@ export function apply(ctx, rawConfig) {
    */
   const boardOf = async (exec) => {
     await adoptLegacyBoard(root)
+    await adoptOrphans()
     const owner = ownerOf(exec)
     return { dir: boardDirFor(root, owner.sessionId), owner }
+  }
+
+  /**
+   * 把「子代理各自一块板」时代留下的孤儿板并回宿主对话（只搬一次，见 host.adoptChildBoards）。
+   * 拿不到 sessionQuery / subagents 就什么都不做——宁可不搬，也不能瞎搬。
+   */
+  const adoptOrphans = async () => {
+    const service = subagents()
+    if (!service || typeof service.rootOf !== 'function') return []
+    try {
+      return await adoptChildBoards(root, async (sessionId) => {
+        const query = typeof ctx.get === 'function' ? ctx.get('sessionQuery') : undefined
+        if (!query || typeof query.traceSession !== 'function' || !sessionId) return ''
+        const trace = await query.traceSession(sessionId)
+        const rootRecord = trace && trace.complete && trace.root ? trace.root : null
+        const rootId = rootRecord && rootRecord.header ? String(rootRecord.header.id) : ''
+        return rootId
+      })
+    } catch {
+      return []
+    }
   }
 
   /**
