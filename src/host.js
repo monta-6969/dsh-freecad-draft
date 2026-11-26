@@ -255,10 +255,12 @@ import os from 'node:os'
 import {
   buildScene,
   dimsText,
+  faceKey,
   fitTransform,
   hexToRgb,
   featuresText,
   hideRoles,
+  inspectBoard,
   LEVEL_LABEL,
   linkReport,
   mechText,
@@ -268,6 +270,7 @@ import {
   shapeText,
   SHAPES,
   summarize,
+  tapsText,
   VIEWS,
 } from './core.js'
 
@@ -737,6 +740,14 @@ export function digestText(board, paths) {
     if (part.desc) line += ` ·「${part.desc}」`
     const features = featuresText(part)
     if (features) line += ` · ${features}`
+    const taps = tapsText(part)
+    if (taps) line += ` · ${taps}`
+    if (part.place && part.place.hostId) {
+      line += ` · 贴 ${part.place.hostId}/${part.place.on}（${part.place.face}面）`
+      if (part.place.at && (part.place.at[0] || part.place.at[1])) {
+        line += ` 偏(${Math.round(part.place.at[0])},${Math.round(part.place.at[1])})`
+      }
+    }
     if (part.insert && part.insert.host) line += ` · 镶 ${part.insert.host}/${part.insert.feature}`
     if (part.confidence < 0.4) line += ' · 未定'
     lines.push(line)
@@ -777,6 +788,21 @@ export function digestText(board, paths) {
 
   if (summary.low.length) {
     lines.push(`未定：${summary.low.map((item) => `${item.label} ${Math.round(item.confidence * 100)}%`).join('、')}`)
+  }
+  // 检查：穿模 / 摆放角度 / 传动的轴 / 该贴的没贴住。摘要里直接说出来，
+  // 模型不用专门调一次 draft_check 才知道自己画歪了。
+  const checked = inspectBoard(board)
+  const tally = checked.counts
+  const total = tally.clash + tally.tilt + tally.axis + tally.fit
+  if (total > 0) {
+    const bits = []
+    if (tally.clash) bits.push(`穿模 ${tally.clash}`)
+    if (tally.tilt) bits.push(`角度 ${tally.tilt}`)
+    if (tally.axis) bits.push(`轴不平行 ${tally.axis}`)
+    if (tally.fit) bits.push(`没贴住 ${tally.fit}`)
+    lines.push(`检查：${bits.join(' · ')} —— 详细调 draft_check`)
+    // 头两条直接给出来：多数时候看这两条就能改完。
+    for (const issue of checked.issues.slice(0, 2)) lines.push(` · ${issue.message}`)
   }
   if (board.note) lines.push(`备注：${board.note}`)
   // 子代理画的板：主代理回读到的是「谁画的」，不然它会以为是自己画的。

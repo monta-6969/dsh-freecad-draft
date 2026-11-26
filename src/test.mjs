@@ -6,11 +6,18 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { applyEdits, compileBoard, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor } from './core.js'
+import { applyEdits, compileBoard, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor } from './host.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
+
+/** 归一化并断言成功；返回整块板。跨段共用，所以放在最外层。 */
+function build(spec) {
+  const result = normalize(spec)
+  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.error))
+  return result
+}
 
 // ---- assembly -------------------------------------------
 {
@@ -540,11 +547,6 @@ test('预览这条路不引用任何不存在的右栏服务', () => {
 
 // ---- mech -----------------------------------------------
 {
-function build(spec) {
-  const result = normalize(spec)
-  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.error))
-  return result
-}
 
 test('齿轮按齿数长出齿顶圆，默认齿数跟直径走', () => {
   const { board } = build({ parts: [{ id: 'g1', shape: 'gear', dims: [120, 14] }] })
@@ -575,6 +577,139 @@ test('描述升格不碰「齿轮箱」「轴承座」这类壳体', () => {
   })
   assert.equal(result.board.parts[0].shape, 'box')
   assert.equal(result.board.parts[1].shape, 'box')
+})
+
+// ---------------------------------------------------------------------------
+// 常用机构：斜齿轮 / 人字齿轮 / 锥齿轮 / 轴套 / 螺孔
+// ---------------------------------------------------------------------------
+
+test('斜齿轮与人字齿轮真扭出螺旋面，锥齿轮往小端收', () => {
+  const mk = (shape, extra) => build({ parts: [{ id: 'g', shape, dims: [120, 30], teeth: 24, at: [0, 0, 0], ...extra }] }).board
+
+  /**
+   * 逐层的「齿位相位」：同一顶点下标在各层之间的极角差。
+   * 必须按下标比，不能各层各挑一个最外圈顶点——那样会挑到不同的齿，量出来是虚的。
+   */
+  function phases(board) {
+    const verts = compileBoard(board).parts[0].verts
+    const zs = Array.from(new Set(verts.map((v) => Math.round(v[2] * 1e6) / 1e6))).sort((a, b) => a - b)
+    // 端点那一层里半径最大的顶点，就是这个齿的齿顶。
+    const bottomRing = verts.filter((v) => Math.abs(v[2] - zs[0]) < 1e-6)
+    let pick = 0
+    let best = -1
+    bottomRing.forEach((v, index) => {
+      const r = Math.hypot(v[0], v[1])
+      if (r > best) {
+        best = r
+        pick = index
+      }
+    })
+    return zs.map((z) => {
+      const ring = verts.filter((v) => Math.abs(v[2] - z) < 1e-6)
+      const v = ring[pick]
+      return Math.atan2(v[1], v[0])
+    })
+  }
+  const spanOf = (board) => {
+    const list = phases(board)
+    return list[list.length - 1] - list[0]
+  }
+
+  const plain = mk('gear')
+  const helical = mk('helical', { helix: 20 })
+  const herring = mk('herringbone', { helix: 30 })
+  const bevel = mk('bevel')
+
+  // 直齿：每层齿位一样，端到端扭转 0。
+  assert.ok(Math.abs(spanOf(plain)) < 1e-6, '直齿不该扭')
+  // 斜齿：端到端扭出一个螺旋角。齿宽 30、半径 60、20° → 30·tan20°/60 ≈ 0.182 rad。
+  const want = (30 * Math.tan((20 * Math.PI) / 180)) / 60
+  assert.ok(Math.abs(spanOf(helical) - want) < 0.02, `斜齿端到端该扭 ${want.toFixed(3)}，实际 ${spanOf(helical).toFixed(3)}`)
+
+  // 人字齿：相位先升到中间，再原路降回来（人字尖在中间）。
+  // 所以首尾同相、中间差得最多；写成单向扭转就成了斜齿，这正是不该发生的。
+  const list = phases(herring)
+  const mid = list[Math.floor(list.length / 2)]
+  const peak = Math.max(...list)
+  assert.ok(Math.abs(list[list.length - 1] - list[0]) < 1e-6, '人字齿首尾该同相')
+  assert.ok(Math.abs(mid - list[0]) > 0.05, `人字齿中间该扭开，实际 ${Math.abs(mid - list[0]).toFixed(3)}`)
+  assert.ok(Math.abs(peak - mid) < 1e-6, '人字形：最大的相位就在中间那一层')
+  // 单调性是「上去再下来」，不是一直上去。
+  const rising = list.slice(0, Math.floor(list.length / 2) + 1)
+  assert.ok(rising.every((value, index) => index === 0 || value > rising[index - 1]), '下半程该一路拧过去')
+
+  // 锥齿：截锥，大端明显大于小端（大端在 −Z，齿廓从大端往小端收）。
+  const bv = compileBoard(bevel).parts[0].verts
+  const rAt = (z) => Math.max(...bv.filter((v) => Math.abs(v[2] - z) < 1e-6).map((v) => Math.hypot(v[0], v[1])))
+  const bigZ = Math.min(...bv.map((v) => v[2]))
+  const smallZ = Math.max(...bv.map((v) => v[2]))
+  assert.ok(rAt(bigZ) > rAt(smallZ) * 1.3, `锥齿大端 ${rAt(bigZ)} 该明显大于小端 ${rAt(smallZ)}`)
+  // 而直齿两端一样大——这就是「截锥」和「圆柱」的区别。
+  const pv = compileBoard(plain).parts[0].verts
+  const prAt = (z) => Math.max(...pv.filter((v) => Math.abs(v[2] - z) < 1e-6).map((v) => Math.hypot(v[0], v[1])))
+  assert.ok(Math.abs(prAt(15) - prAt(-15)) < 1e-6, '直齿两端该一样大')
+
+  // 摘要要认得出是哪种齿轮，不然模型分不清自己画了什么。
+  assert.match(shapeText(helical.parts[0]), /斜齿轮/)
+  assert.match(shapeText(helical.parts[0]), /螺旋角20°/)
+  assert.match(shapeText(herring.parts[0]), /人字齿轮/)
+  assert.match(shapeText(bevel.parts[0]), /锥齿轮/)
+})
+
+test('模数换算：写 module+teeth 就自己算分度圆直径', () => {
+  const result = build({ parts: [{ id: 'g', shape: 'gear', module: 3, teeth: 20, dims: [1, 14] }] })
+  assert.equal(result.board.parts[0].dims[0], 60, 'd = m·z = 3×20')
+  assert.ok(result.warnings.some((line) => line.includes('m3×z20') || line.includes('分度圆直径')))
+})
+
+test('轴套：label 写「轴套」的圆柱长成管，内孔按外径 55% 补', () => {
+  const result = build({ parts: [{ id: 's', label: '铜轴套', shape: 'cylinder', dims: [26, 30] }] })
+  const part = result.board.parts[0]
+  assert.equal(part.shape, 'sleeve')
+  assert.ok(part.hole > 0)
+  assert.ok(result.warnings.some((line) => line.includes('sleeve') || line.includes('内孔')))
+  // 真的是管：编译后有内壁面。
+  const faces = compileBoard(result.board).parts[0].faces
+  assert.ok(faces.some((face) => face.inner === true), '轴套该有内壁')
+})
+
+test('螺孔：spec 认 M6 并算底孔，沉孔画出台阶，每个螺孔都是端口', () => {
+  const result = build({
+    parts: [
+      {
+        id: 'p1',
+        shape: 'plate',
+        dims: [120, 80, 10],
+        features: [
+          { id: 'a', kind: 'tap', spec: 'M6', at: [-40, 0] },
+          { id: 'b', kind: 'tap', spec: 'M8', at: [40, 0], counter: 14, counterDepth: 4 },
+        ],
+      },
+    ],
+  })
+  const part = result.board.parts[0]
+  const taps = part.features.filter((feature) => feature.kind === 'tap')
+  assert.equal(taps.length, 2)
+  // M6 粗牙 1.0 → 底孔 5；M8 粗牙 1.25 → 底孔 6.75
+  assert.equal(taps[0].dia, 5)
+  assert.equal(taps[0].pitch, 1)
+  assert.equal(taps[1].dia, 6.75)
+  assert.equal(taps[1].counter.dia, 14)
+  // 螺孔也是可对接的端口，而沉孔台阶要真的画出面来。
+  assert.equal(part.ports.filter((port) => port.kind === 'tap').length, 2)
+  const faces = compileBoard(result.board).parts[0].faces
+  assert.ok(faces.length > 100, '螺纹圈和沉台台阶都该有面')
+  assert.match(digestText(result.board), /螺孔2/)
+  assert.match(digestText(result.board), /M6/)
+  assert.match(digestText(result.board), /沉⌀14/)
+})
+
+test('螺孔认不出 spec 时按 dia 画，两者都没有才是字段错误', () => {
+  const byDia = build({ parts: [{ id: 'p', shape: 'plate', dims: [80, 60, 8], features: [{ kind: 'tap', dia: 5 }] }] })
+  assert.equal(byDia.board.parts[0].features[0].dia, 5)
+  const bad = normalize({ parts: [{ id: 'p', shape: 'plate', dims: [80, 60, 8], features: [{ kind: 'tap' }] }] })
+  assert.equal(bad.ok, false)
+  assert.equal(bad.error.field, 'parts[0].features[0].dia')
 })
 
 test('带传动：写 kind:"belt" 就自动绕出闭合的带', () => {
@@ -934,6 +1069,274 @@ test('roleCounts 逐层计数，缺字段的按固定件算', () => {
   assert.deepEqual(counts, { shell: 1, fix: 1, drive: 2, act: 1 })
 })
 
+// ---------------------------------------------------------------------------
+// 参数化：params 表 + 算式
+// ---------------------------------------------------------------------------
+
+test('params：尺寸写成算式，改一个参数整块板跟着变', () => {
+  const spec = {
+    parts: [
+      // 给 at 是为了不让自动排布插手：这里要验的是算式，不是摆位。
+      { id: 'g1', shape: 'gear', dims: ['m*z1', 'thick'], teeth: 'z1', at: [0, 0, 0] },
+      { id: 'g2', shape: 'gear', dims: ['m*z2', 'thick'], teeth: 'z2', at: ['(m*(z1+z2))/2', 0, 0] },
+    ],
+  }
+  const first = normalize({ ...spec, params: { m: 2, z1: 20, z2: 40, thick: 16 } })
+  assert.equal(first.ok, true)
+  assert.equal(first.board.parts[0].dims[0], 40, 'm2×z20')
+  assert.equal(first.board.parts[1].dims[0], 80, 'm2×z40')
+  assert.equal(first.board.parts[0].teeth, 20)
+  // 中心距 =(d1+d2)/2 = 60，正好相切 → 自动认成啮合。
+  assert.equal(first.board.parts[1].at[0], 60)
+  assert.equal(mechsOf(first.board).length, 1, '参数算出来的中心距应该正好啮合')
+
+  // 只改 m：所有直径、中心距一起变。
+  const second = normalize({ ...spec, params: { m: 4, z1: 20, z2: 40, thick: 16 } })
+  assert.equal(second.board.parts[0].dims[0], 80)
+  assert.equal(second.board.parts[1].at[0], 120)
+  // 参数表原样存进板里，下一版还能接着引用。
+  assert.deepEqual(second.board.params, { m: 4, z1: 20, z2: 40, thick: 16 })
+})
+
+test('params：参数之间可以互相引用，环和错名字会警告', () => {
+  const ok = normalize({
+    params: { m: 2.5, z: 18, d: 'm*z', da: 'd + 2*m' },
+    parts: [{ id: 'g', shape: 'gear', dims: ['da', 12], teeth: 'z' }],
+  })
+  assert.equal(ok.ok, true)
+  assert.equal(ok.board.params.d, 45)
+  assert.equal(ok.board.parts[0].dims[0], 50, '齿顶圆直径 da = d + 2m')
+
+  const cyclic = normalize({ params: { a: 'b+1', b: 'a+1' }, parts: [{ id: 'p', shape: 'box', dims: [10, 10, 10] }] })
+  assert.equal(cyclic.ok, true, '算不出来的参数不该让整块板失败')
+  assert.ok(cyclic.warnings.some((line) => line.includes('params.a')), '环要警告')
+
+  const missing = normalize({
+    params: { z: 20 },
+    parts: [{ id: 'p', shape: 'gear', dims: ['d*2', 12], teeth: 'z' }],
+  })
+  assert.ok(missing.warnings.some((line) => line.includes('dims')), '引用了不存在的 d 要警告')
+})
+
+test('params：算式里塞不进任何代码，只认加减乘除和括号', () => {
+  // 这不是算术题，是安全问题：输入来自模型，能执行代码的工具等于一条 shell。
+  // 原型链上的名字（constructor / __proto__ / toString）也必须挡住。
+  for (const evil of ['process.exit(1)', 'constructor', 'toString', '__proto__', 'require("fs")', '(()=>1)()', '1;2', 'alert(1)', 'x**2', 'Math.max(1,2)']) {
+    const result = normalize({
+      params: { x: 2 },
+      parts: [{ id: 'p', shape: 'box', dims: [evil, 10, 10] }],
+    })
+    assert.equal(result.ok, true, `${evil} 不该让整块板失败`)
+    assert.equal(result.board.parts[0].dims[0], 40, `${evil} 不该算出东西，该退回默认 40`)
+    assert.ok(result.warnings.some((line) => line.includes('dims')), `${evil} 该被警告`)
+  }
+  // 正常的四则运算、括号、一元负号要算对。
+  const fine = normalize({ params: { a: 6, b: 4 }, parts: [{ id: 'p', shape: 'box', dims: ['(a+b)*2-a/2', 10, 'a*b'] }] })
+  assert.equal(fine.board.parts[0].dims[0], 17, '(6+4)*2 − 6/2')
+  assert.equal(fine.board.parts[0].dims[2], 24, '6*4')
+  // 算出负数/NaN 的照旧按「非正数」处理，退回默认值。
+  const negative = normalize({ params: { a: 6, b: 4 }, parts: [{ id: 'p', shape: 'box', dims: ['-(a-b)', 10, 'a/(b-b)'] }] })
+  assert.equal(negative.board.parts[0].dims[0], 40, '负尺寸退回默认')
+  assert.equal(negative.board.parts[0].dims[2], 40, '除以 0 退回默认')
+})
+
+test('applyEdits 带 params 是 merge，reset 才清空', () => {
+  const previous = normalize({
+    params: { m: 2, z: 20 },
+    parts: [{ id: 'g', shape: 'gear', dims: ['m*z', 12], teeth: 'z' }],
+  }).board
+  const merged = applyEdits(previous, { params: { m: 3 } })
+  assert.equal(merged.ok, true)
+  assert.deepEqual(merged.spec.params, { m: 3, z: 20 }, '只改提到的参数')
+  const board = normalize(merged.spec).board
+  assert.equal(board.parts[0].dims[0], 60, 'z20 × m3 —— 上一版存的算式要重算')
+  assert.equal(board.parts[0].teeth, 20, '齿数也是算式')
+
+  const reset = applyEdits(previous, { reset: true, params: { m: 1.5 }, parts: [{ id: 'g', shape: 'gear', dims: ['m*z', 12], teeth: 'z' }] })
+  assert.deepEqual(reset.spec.params, { m: 1.5 }, 'reset 不给参数就不该带着旧表')
+})
+
+// ---------------------------------------------------------------------------
+// 落位：某一面贴到另一零件的某个面上
+// ---------------------------------------------------------------------------
+
+test('落位：底板→立柱→轴承，坐标一路算出来，不用手写', () => {
+  const { board } = build({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [120, 80, 10], at: [0, 0, 5] },
+      { id: 'post', shape: 'cylinder', dims: [20, 40], place: { on: 'base/top' } },
+      { id: 'brg', shape: 'bearing', dims: [52, 25, 15], place: { on: 'post/top' } },
+    ],
+  })
+  const [base, post, brg] = board.parts
+  // 底板上表面 z=10；立柱高 40，中心 z = 10+20。
+  assert.deepEqual(post.at, [0, 0, 30])
+  // 立柱顶面 z=50；轴承宽 15，中心 z = 50+7.5。
+  assert.equal(brg.at[2], 57.5)
+  assert.equal(post.placedOn.host, 'base')
+  assert.equal(post.placedOn.face, 'top')
+  // 自称是「底面对上去」，因为自动取了宿主的对面。
+  assert.equal(post.placedOn.own, 'bottom')
+  // 一件都不该被抛进自动排布：位置全是算出来的。
+  assert.equal(board.parts.every((part) => part.auto !== true), true)
+})
+
+test('落位：place.at 沿宿主面内挪，gap 留缝，还能沿侧面贴', () => {
+  const { board } = build({
+    parts: [
+      { id: 'base', shape: 'box', dims: [100, 100, 20], at: [0, 0, 10] },
+      { id: 'a', shape: 'cylinder', dims: [20, 30], place: { on: 'base/top', at: [30, -20] } },
+      { id: 'b', shape: 'cylinder', dims: [20, 30], place: { on: 'base/top', at: [-30, 0], gap: 5 } },
+      { id: 'c', shape: 'box', dims: [10, 20, 20], place: { on: 'base/right' } },
+    ],
+  })
+  const [, a, b, c] = board.parts
+  assert.deepEqual([a.at[0], a.at[1]], [30, -20], '[u,v] = 坐在平面上偏右 30、偏后 20')
+  assert.equal(a.at[2], 20 + 15, '底面贴着 z=20 的顶面')
+  assert.equal(b.at[2], 20 + 5 + 15, 'gap 5 就是抬起来 5')
+  // 贴侧面：c 的左边面贴 base 的右面（x=50），中心 x = 50+5。
+  assert.equal(c.at[0], 55)
+  assert.equal(c.at[2], 10)
+  // placedOn.own 是「自己的哪个面」= left；placedOn.face 是宿主的那个面 = right。
+  assert.equal(c.placedOn.own, 'left')
+  assert.equal(c.placedOn.face, 'right')
+})
+
+test('落位：自己写了 rot 就不再自动转向；认不出的面名是字段错误', () => {
+  const withRot = build({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [100, 100, 10], at: [0, 0, 5] },
+      { id: 'p', shape: 'cylinder', dims: [20, 30], rot: [90, 0, 0], place: { on: 'base/top' } },
+    ],
+  })
+  assert.deepEqual(withRot.board.parts[1].rot, [90, 0, 0], '给了 rot 就照给的放')
+  // 横躺的柱子：贴上去的是它自己的底面（本地 −Z），位置按这个面算，不按世界里的朝下。
+  assert.equal(withRot.board.parts[1].placedOn.own, 'bottom')
+  assert.equal(withRot.board.parts[1].placedOn.face, 'top')
+
+  const bad = normalize({ parts: [{ id: 'p', shape: 'box', dims: [10, 10, 10], place: { on: 'p1/斜上方' } }] })
+  assert.equal(bad.ok, false)
+  assert.equal(bad.error.field, 'parts[0].place.on')
+
+  const missing = normalize({ parts: [{ id: 'p', shape: 'box', dims: [10, 10, 10], place: { on: 'nope/top' } }] })
+  assert.equal(missing.ok, false, '宿主不存在要报错，不然坐标是瞎算的')
+  assert.match(missing.error.message, /nope/)
+})
+
+// ---------------------------------------------------------------------------
+// 检查：穿模 / 角度 / 传动的轴 / 贴合
+// ---------------------------------------------------------------------------
+
+test('穿模：没声明关系的两件撞在一起会被指出，声明了就不算', () => {
+  const overlap = normalize({
+    parts: [
+      { id: 'a', shape: 'box', dims: [40, 40, 40], at: [0, 0, 20] },
+      { id: 'b', shape: 'box', dims: [40, 40, 40], at: [0, 0, 40] },
+    ],
+  })
+  const report = inspectBoard(overlap.board)
+  assert.equal(report.counts.clash, 1)
+  assert.deepEqual(report.issues[0].parts, ['a', 'b'])
+  assert.match(report.issues[0].message, /穿模约 20/)
+
+  // 分开摆就没有。
+  const apart = normalize({
+    parts: [
+      { id: 'a', shape: 'box', dims: [40, 40, 40], at: [0, 0, 20] },
+      { id: 'b', shape: 'box', dims: [40, 40, 40], at: [120, 0, 20] },
+    ],
+  })
+  assert.equal(inspectBoard(apart.board).counts.clash, 0)
+
+  // 齿轮啮合本来就该咬着：声明了传动副就不算穿模。
+  const meshing = normalize({
+    parts: [
+      { id: 'g1', shape: 'gear', dims: [60, 14], teeth: 20, at: [0, 0, 0] },
+      { id: 'g2', shape: 'gear', dims: [60, 14], teeth: 20, at: [60, 0, 0] },
+    ],
+    links: [{ a: 'g1', b: 'g2', kind: 'mesh' }],
+  })
+  assert.equal(inspectBoard(meshing.board).counts.clash, 0, '啮合的一对不算穿模')
+
+  // 镶套压进孔里也一样。
+  const buried = normalize({
+    parts: [
+      { id: 'host', shape: 'plate', dims: [80, 60, 10], at: [0, 0, 5], features: [{ id: 'f0', kind: 'bore', dia: 20 }] },
+      { id: 'bush', shape: 'sleeve', dims: [26, 30], insert: { host: 'host', feature: 'f0' } },
+    ],
+  })
+  assert.equal(inspectBoard(buried.board).counts.clash, 0, '镶套本来就在里面')
+})
+
+test('检查：轴类零件斜着放会被指出，声明 oblique 就不再提示', () => {
+  const tilted = normalize({ parts: [{ id: 'g', shape: 'gear', dims: [80, 14], teeth: 20, rot: [0, 45, 0] }] })
+  const report = inspectBoard(tilted.board)
+  assert.equal(report.counts.tilt, 1)
+  assert.match(report.issues[0].message, /比 Z 轴偏了 45/)
+
+  // 正放和 90° 都不算错。
+  for (const rot of [[0, 0, 0], [90, 0, 0], [0, 0, 90]]) {
+    const upright = normalize({ parts: [{ id: 'g', shape: 'gear', dims: [80, 14], teeth: 20, rot }] })
+    assert.equal(inspectBoard(upright.board).counts.tilt, 0, `${JSON.stringify(rot)} 是正放`)
+  }
+
+  // 有意斜放：加了 oblique 就别再啰嗦。
+  const onPurpose = normalize({ parts: [{ id: 'g', shape: 'gear', dims: [80, 14], teeth: 20, rot: [0, 45, 0], oblique: true }] })
+  assert.equal(inspectBoard(onPurpose.board).counts.tilt, 0)
+})
+
+test('检查：带/链的两轴必须平行，锥齿啮合不按这条要求', () => {
+  const skew = normalize({
+    parts: [
+      { id: 'p1', shape: 'pulley', dims: [80, 26], at: [0, 0, 0] },
+      { id: 'p2', shape: 'pulley', dims: [80, 26], at: [150, 0, 0], rot: [90, 0, 0] },
+    ],
+    links: [{ a: 'p1', b: 'p2', kind: 'belt' }],
+  })
+  const report = inspectBoard(skew.board)
+  assert.equal(report.counts.axis, 1)
+  assert.match(report.issues[0].message, /两轴不平行，差了 90/)
+
+  // 锥齿轮要的就是相交轴，不该按「平行」要求它。
+  const bevels = normalize({
+    parts: [
+      { id: 'b1', shape: 'bevel', dims: [60, 20], teeth: 20, at: [0, 0, 0] },
+      { id: 'b2', shape: 'bevel', dims: [60, 20], teeth: 20, at: [0, 0, 60], rot: [90, 0, 0] },
+    ],
+    links: [{ a: 'b1', b: 'b2', kind: 'mesh' }],
+  })
+  assert.equal(inspectBoard(bevels.board).counts.axis, 0)
+})
+
+test('检查：啮合中心距不对会被指出——差一点点就咬不上', () => {
+  const off = normalize({
+    parts: [
+      { id: 'g1', shape: 'gear', dims: [60, 14], teeth: 20, at: [0, 0, 0] },
+      { id: 'g2', shape: 'gear', dims: [60, 14], teeth: 20, at: [200, 0, 0] },
+    ],
+    links: [{ a: 'g1', b: 'g2', kind: 'mesh' }],
+  })
+  const report = inspectBoard(off.board)
+  const fit = report.issues.find((issue) => issue.code === 'fit')
+  assert.ok(fit, '中心距 200 ≠ 60 该报出来')
+  assert.match(fit.message, /中心距/)
+})
+
+test('检查结果会出现在摘要里，模型不用专门调一次才知道', () => {
+  const { board } = build({
+    parts: [
+      { id: 'a', shape: 'box', dims: [40, 40, 40], at: [0, 0, 20] },
+      { id: 'b', shape: 'box', dims: [40, 40, 40], at: [0, 0, 40] },
+    ],
+  })
+  const text = digestText(board)
+  assert.match(text, /检查：穿模 1/)
+  assert.match(text, /穿模约 20 mm/, '头一条原因直接给出来')
+  // 干净的板不该多出这一行。
+  const clean = build({ parts: [{ id: 'a', shape: 'box', dims: [40, 40, 40], at: [0, 0, 20] }] })
+  assert.doesNotMatch(digestText(clean.board), /检查：/)
+})
+
 test('隐藏一层：几何被跳过，但零件下标不变', () => {
   const result = normalize({
     parts: [
@@ -1145,6 +1548,7 @@ apply(ctx, { inlineImages: 'changed' })
 
 const draft = tools.get('draft')
 const peek = tools.get('draft_peek')
+const check = tools.get('draft_check')
 const exec = { agent: { id: 'sess-1' } }
 
 const sample = {
@@ -1327,14 +1731,90 @@ test('draft_mech 列出常用机构、画法与传动比', async () => {
   assert.match(all.text, /i = d2\/d1/)
   assert.match(all.text, /齿轮→gear/)
   assert.match(all.text, /kind:"belt"/)
+  // 新加的常用机构：斜齿、人字、锥齿、轴套、螺孔都要在目录里。
+  for (const name of ['斜齿轮传动', '人字齿轮', '锥齿轮传动', '轴套（衬套）', '固定点位（螺孔）']) {
+    assert.ok(all.text.includes(name), `目录该有「${name}」`)
+  }
+  assert.match(all.text, /斜齿轮→helical/)
+  assert.match(all.text, /counterDepth/)
 
   const one = await mech.execute({ name: '带传动' }, exec)
   assert.match(one.text, /机构：带传动/)
   assert.match(one.text, /交叉带/)
   assert.doesNotMatch(one.text, /棘轮机构/)
 
+  // 用口语词筛也要筛得准（「斜齿轮」按词长取最长匹配，不能被「齿轮」抢先）。
+  const helical = await mech.execute({ name: '斜齿轮' }, exec)
+  assert.match(helical.text, /斜齿轮传动/)
+  assert.match(helical.text, /helix/)
+  assert.doesNotMatch(helical.text, /直齿轮传动/)
+
+  const bearing = await mech.execute({ name: 'bearing' }, exec)
+  assert.match(bearing.text, /滚动轴承/)
+
   const none = await mech.execute({ name: '不存在的东西' }, exec)
   assert.match(none.text, /没有叫/)
+})
+
+test('draft_check 逐条给出原因和改法，干净时说干净', async () => {
+  assert.ok(check, 'draft_check 要注册')
+
+  const dirty = await draft.execute(
+    {
+      reset: true,
+      title: '撞在一起',
+      parts: [
+        { id: 'a', label: '甲', shape: 'box', dims: [40, 40, 40], at: [0, 0, 20] },
+        { id: 'b', label: '乙', shape: 'box', dims: [40, 40, 40], at: [0, 0, 40] },
+        { id: 'g', label: '斜着的齿轮', shape: 'gear', dims: [80, 14], teeth: 20, at: [200, 0, 0], rot: [0, 40, 0] },
+      ],
+    },
+    exec,
+  )
+  assert.equal(dirty.ok, true)
+  assert.match(dirty.digest, /检查：穿模 1 · 角度 1/)
+
+  const report = await check.execute({}, exec)
+  assert.equal(report.ok, true)
+  assert.equal(report.clean, false)
+  assert.equal(report.counts.clash, 1)
+  assert.equal(report.counts.tilt, 1)
+  assert.match(report.text, /穿模 · 甲 与 乙 穿模约 20 mm/)
+  assert.match(report.text, /改法：/)
+  // 只查一类。
+  const onlyTilt = await check.execute({ code: 'tilt' }, exec)
+  assert.match(onlyTilt.text, /比 Z 轴偏了 40/)
+  assert.doesNotMatch(onlyTilt.text, /穿模约/)
+  // 只读：版本号不该动。
+  const after = await peek.execute({}, exec)
+  assert.equal(after.rev, dirty.rev)
+
+  // 修好之后就该说干净。
+  const clean = await draft.execute({ reset: true, title: '修好了', parts: [{ id: 'a', shape: 'box', dims: [40, 40, 40], at: [0, 0, 20] }] }, exec)
+  assert.equal(clean.ok, true)
+  const done = await check.execute({}, exec)
+  assert.equal(done.clean, true)
+  assert.match(done.text, /没查出问题/)
+})
+
+test('draft 的 schema 暴露落位、参数表与螺孔', () => {
+  const root = draft.parameters.properties
+  assert.ok(root.params, '参数表')
+  assert.ok(root.params.additionalProperties, '参数可以是数字或算式')
+  const part = root.parts.items.properties
+  assert.ok(part.place, '落位字段')
+  assert.ok(part.place.properties.on, 'place.on')
+  assert.ok(part.place.properties.mine, '贴哪个面')
+  assert.ok(part.helix, '螺旋角')
+  assert.ok(part.module, '模数')
+  assert.ok(part.oblique, '有意斜放')
+  const feature = part.features.items.properties
+  assert.deepEqual(feature.kind.enum, ['bore', 'boss', 'slot', 'tap'])
+  assert.ok(feature.spec, '螺孔公称直径')
+  assert.ok(feature.counter, '沉孔')
+  for (const shape of ['helical', 'herringbone', 'bevel']) {
+    assert.ok(part.shape.enum.includes(shape), `shape 里要有 ${shape}`)
+  }
 })
 
 test('schema 暴露机构字段与传动副', () => {

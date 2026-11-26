@@ -35,6 +35,9 @@ import {
 } from './host.js'
 import {
   applyEdits,
+  faceKey,
+  GEAR_SHAPES,
+  inspectBoard,
   LEVEL_LABEL,
   MECH_KINDS,
   normalize,
@@ -67,12 +70,36 @@ const SHAPE_ENUM = SHAPE_NAMES
  */
 const MECH_CATALOG = [
   {
-    name: '齿轮传动',
+    name: '直齿轮传动',
     shape: 'gear',
     desc: '两根平行轴靠轮齿啮合传力，传动比精确、效率高，是最常用的定比传动。',
     how: '{shape:"gear", dims:[分度圆直径, 齿厚], teeth:齿数}',
-    note: '两轮中心距 = (d1+d2)/2；分度圆相切时画板自动认成啮合、自动画分度圆并错开半齿。',
+    note: '两轮中心距 = (d1+d2)/2；分度圆相切时画板自动认成啮合、自动画分度圆并错开半齿。也可以只写 {shape:"gear", module:2, teeth:20} 让直径自己算。',
     ratio: 'i = z2/z1 = d2/d1',
+  },
+  {
+    name: '斜齿轮传动',
+    shape: 'helical',
+    desc: '齿沿轴向扭成螺旋，啮合是渐进的，比直齿平稳、噪音小、能承受更大载荷。',
+    how: '{shape:"helical", dims:[分度圆直径, 齿宽], teeth:齿数, helix:螺旋角}',
+    note: 'helix 是螺旋角（度），常用 8–20°，不给按 20°。画出来齿面沿轴向明显斜过去——和直齿一眼能分开。',
+    ratio: 'i = z2/z1（与直齿同）',
+  },
+  {
+    name: '人字齿轮',
+    shape: 'herringbone',
+    desc: '两半斜齿反向拼成一个「人」字，轴向力自己抵消，重载、低速、大功率常用。',
+    how: '{shape:"herringbone", dims:[分度圆直径, 齿宽], teeth:齿数, helix:螺旋角}',
+    note: '中间那道尖就是人字尖；helix 不给按 30°。齿宽要比斜齿轮大，不然看不出人字。',
+    ratio: 'i = z2/z1',
+  },
+  {
+    name: '锥齿轮传动',
+    shape: 'bevel',
+    desc: '两轴垂直（或成一定角度）相交时的传动，伞形，常见于差速器、手电钻转向。',
+    how: '{shape:"bevel", dims:[大端分度圆直径, 齿宽], teeth:齿数} + rot 让两轴成 90°',
+    note: '画出来是个截锥：齿顶从大端往小端收。两轴相交，不是平行——用 mesh 也不报「轴不平行」。',
+    ratio: 'i = z2/z1（按大端分度圆）',
   },
   {
     name: '带传动',
@@ -167,31 +194,63 @@ const MECH_CATALOG = [
     shape: 'bearing',
     desc: '把滑动摩擦换成滚动摩擦，支撑转轴、承受径向（和部分轴向）载荷。',
     how: '{shape:"bearing", dims:[外径, 内径, 宽]}',
-    note: '画出来是外圈 + 内圈 + 一圈滚珠；配轴时把内径对准轴的直径。',
+    note: '画出来是外圈 + 内圈 + 一圈滚珠；配轴时把内径对准轴的直径。轴承要「装进」轴承座用 insert，要「放在」某个面上用 place。',
     ratio: '—',
+  },
+  {
+    name: '轴套（衬套）',
+    shape: 'sleeve',
+    desc: '套在轴上的一圈耐磨衬里：磨损了换套不换轴，也用来定心、减摩、调间隙。',
+    how: '{shape:"sleeve", dims:[外径, 长度], features:[{kind:"bore", dia:轴径}]}',
+    note: '内孔不给会按外径 55% 补一个。压进机架的孔里用 insert:{host:"基座", feature:"那个孔的id"}，位置和轴心自动对齐。',
+    ratio: '配合：内孔 = 轴径，外径 = 座孔',
+  },
+  {
+    name: '固定点位（螺孔）',
+    shape: 'plate',
+    desc: '机架、底板上的安装点：一个 M6 / M8 的螺丝孔，带动沉孔台阶，用来「示意这里是固定点」。',
+    how: '{shape:"plate", features:[{kind:"tap", spec:"M6", at:[x,y]}]}',
+    note: 'spec 认 M3–M24，底孔 = 公称 − 粗牙螺距，自动算；也可以直接给 dia。沉孔写 counter:14（埋头孔直径）、counterDepth:4。每个螺孔都会变成可对接的端口。',
+    ratio: '底孔 ≈ 公称直径 − 螺距',
   },
 ]
 
 const DESC_WORDS = [
-  ['齿轮', 'gear'], ['齿条', 'rack'], ['带轮', 'pulley'], ['链轮', 'sprocket'],
+  ['齿轮', 'gear'], ['斜齿轮', 'helical'], ['人字齿轮', 'herringbone'], ['锥齿轮', 'bevel'],
+  ['齿条', 'rack'], ['带轮', 'pulley'], ['链轮', 'sprocket'],
   ['凸轮', 'cam'], ['棘轮', 'ratchet'], ['槽轮', 'geneva'], ['蜗杆', 'worm'],
-  ['丝杠', 'screw'], ['弹簧', 'spring'], ['轴承', 'bearing'], ['连杆', 'link'],
+  ['丝杠', 'screw'], ['弹簧', 'spring'], ['轴承', 'bearing'], ['轴套', 'sleeve'], ['连杆', 'link'],
 ]
 
 function catalogText(only) {
   const wanted = typeof only === 'string' ? only.trim() : ''
+  const key = wanted.toLowerCase()
+  // 「斜齿轮」「人字齿轮」里都含「齿轮」：按词长取最长匹配，否则永远筛到直齿。
+  const word = wanted
+    ? DESC_WORDS.filter(([text]) => wanted.includes(text)).sort((a, b) => b[0].length - a[0].length)[0]
+    : null
   const items = wanted
-    ? MECH_CATALOG.filter((item) => item.name.includes(wanted) || item.shape === wanted || item.desc.includes(wanted))
+    ? MECH_CATALOG.filter(
+        (item) =>
+          item.name.includes(wanted) ||
+          item.shape === key ||
+          (word && item.shape === word[1]) ||
+          item.desc.includes(wanted),
+      )
     : MECH_CATALOG
   if (!items.length) {
     return `没有叫「${wanted}」的机构。现有：${MECH_CATALOG.map((item) => item.name).join(' / ')}`
   }
   const lines = [
-    wanted ? `机构：${items[0].name}` : `常用机构 ${MECH_CATALOG.length} 种（写 shape 就长出外形，写 desc/label 也会自动认）`,
+    wanted
+      ? items.length === 1
+        ? `机构：${items[0].name}`
+        : `查到 ${items.length} 种：${items.map((item) => item.name).join(' / ')}`
+      : `常用机构 ${MECH_CATALOG.length} 种（写 shape 就长出外形，写 desc/label 也会自动认）`,
     '',
   ]
   items.forEach((item, index) => {
-    lines.push(`${wanted ? '' : `${index + 1}. `}${item.name} · shape:"${item.shape}"`)
+    lines.push(`${wanted ? (items.length === 1 ? '' : `${index + 1}. `) : `${index + 1}. `}${item.name} · shape:"${item.shape}"`)
     lines.push(`   描述：${item.desc}`)
     lines.push(`   画法：${item.how}`)
     lines.push(`   要点：${item.note}`)
@@ -239,9 +298,13 @@ function textValue(value) {
 
 const DRAFT_DESCRIPTION = [
   '在草稿板上画或改你想象的装配：形状、大致尺寸、颜色、确信度（→不透明度 10–80%）。',
-  '**描述即形状**：写 shape:"gear"/"pulley"/"rack"/"cam"/"ratchet"/"geneva"/"worm"/"screw"/"spring"/"bearing"/"link" 就真的长成齿轮、带轮、齿条；只在 label 或 desc 里写「齿轮」「带轮」等词，通用形状也会自动换成对应外形（会回一条提示）。',
+  '**描述即形状**：写 shape:"gear"/"helical"/"herringbone"/"bevel"/"pulley"/"rack"/"cam"/"ratchet"/"geneva"/"worm"/"screw"/"spring"/"bearing"/"sleeve"/"link" 就真的长成直齿轮、斜齿轮、人字齿轮、锥齿轮、带轮、齿条；只在 label 或 desc 里写「斜齿轮」「轴承」「轴套」等词，通用形状也会自动换成对应外形（会回一条提示）。',
+  '**位置是算出来的，不是猜的**：place:{on:"底板/top"} 就把这件的面贴到那个面的中心，坐标/朝向由几何算；at 沿该面内挪，gap 留缝。轴承装进轴承座用 insert，垫在某个面上用 place。',
+  '**参数化**：params:{m:2.5, z1:20} + dims:["m*z1",16] / teeth:"z1"——改一个参数整块板跟着变，不用重算一串数字。齿轮也可以只写 module+teeth 让直径自己算。',
+  '**固定点位**：机架上的安装点写 features:[{kind:"tap", spec:"M6", at:[x,y]}]——底孔按公称−螺距自动算，沉孔写 counter:14；每个螺孔都会变成可对接的端口。',
   '**关系自动成几何**：links 里 a/b 直接写零件 id（不带 /端口）就是传动副——kind:"belt" 会在两个带轮之间自动绕出带子，kind:"chain" 绕出链条，kind:"mesh" 画分度圆并算传动比；齿轮分度圆正好相切时不写也会自动认成啮合。',
-  '画法是三级阶梯：L0 先摆形状；L1 给零件加特征（孔 features bore、凸台 boss、槽 slot）和连接点；L2 加接头 links、传动副与镶套（shape:"sleeve" + insert）。板上会自动标出当前等级。',
+  '画法是三级阶梯：L0 先摆形状；L1 给零件加特征（孔 features bore、螺孔 tap、凸台 boss、槽 slot）和连接点；L2 加接头 links、传动副与镶套/落位。板上会自动标出当前等级。',
+  '每次改完摘要里都有一行「检查：」——穿模、角度、轴不平行、没贴住，逐条原因调 draft_check。',
   '件数不设上限：一块板想画 5 件就 5 件，想细到 200 件、每件再叠孔和凸台也可以——注意力集中在哪一处，就只写那一处。',
   '每次改完都会把整块板写成一个私有格式文件（工作区 drafts/*.draftboard，路径见摘要的「文件：」行）；交付时把这个路径 present 出去，用户点开就是可转可缩的草稿。',
   '每次调用都是**增量编辑**：不带 id 的零件是新增；带已有 id 的零件默认按 patch 只改你提到的字段（features/ports 追加、同 id 覆盖），没提到的保持原样。所以第二版只写要加细的那几件。',
@@ -262,13 +325,38 @@ const FEATURE_SCHEMA = {
   type: 'object',
   properties: {
     id: { type: 'string', description: '特征标识（如 f0），patch 时按它对上号。不给自动编号。' },
-    kind: { type: 'string', enum: ['bore', 'boss', 'slot'], description: '孔 / 凸台 / 槽。' },
-    dia: { type: 'number', description: '孔或凸台直径（毫米）。bore 必填。' },
+    kind: { type: 'string', enum: ['bore', 'boss', 'slot', 'tap'], description: '孔 / 凸台 / 槽 / 螺孔。' },
+    dia: { type: 'number', description: '孔、凸台或螺孔的底孔直径（毫米）。bore 必填；tap 可以改用 spec。' },
+    spec: { type: 'string', description: '螺孔公称直径，如 "M6"、"M8"：底孔按「公称−螺距」自动算。' },
+    pitch: { type: 'number', description: '螺距（毫米），只对 tap 有意义；不给按粗牙表。' },
+    counter: { type: 'number', description: '沉孔直径（毫米）：给了就画一圈埋头台阶。' },
+    counterDepth: { type: 'number', description: '沉孔深度（毫米）。' },
     at: { type: 'array', items: { type: 'number' }, description: '特征在零件顶面上的位置 [x,y]（零件本地坐标，中心为 0）。' },
     depth: { type: 'number', description: '深度；孔小于板厚就是盲孔，槽默认半个板厚。' },
     bore: { type: 'number', description: '凸台中心的孔直径（可选）。' },
     size: { type: 'array', items: { type: 'number' }, description: '槽的长宽 [长,宽]。' },
     height: { type: 'number', description: '凸台高度，默认 6。' },
+  },
+}
+
+const PLACE_SCHEMA = {
+  type: 'object',
+  description: '落位：把这一件的某个面贴到宿主某一面的中心（坐标由几何算出来，不用自己算）。',
+  properties: {
+    on: {
+      type: 'string',
+      description: '宿主的面，写成 "宿主id/面"，面是 top/bottom/left/right/front/back，如 "p1/top"。只写 "p1" 就是顶面。',
+    },
+    host: { type: 'string', description: '宿主的 id（不想写 "p1/top" 时用它配 face）。' },
+    face: { type: 'string', description: '宿主的面（配合 host）。' },
+    mine: { type: 'string', description: '自己的哪个面去贴，默认取宿主那面的对面（顶贴底、右贴左）。' },
+    at: {
+      type: 'array',
+      items: { type: 'number' },
+      description: '沿宿主面内挪 [u,v] 毫米（默认居中 0,0）。比如装在底板偏右 40 就写 [40,0]。',
+    },
+    gap: { type: 'number', description: '留缝（毫米）：贴合面之间留一点间隙，默认 0。' },
+    turn: { type: 'boolean', description: '默认 true：自动把自己转成两个面互相贴住。自己写了 rot 就不转。' },
   },
 }
 
@@ -448,6 +536,12 @@ export function apply(ctx, rawConfig) {
         note: { type: 'string', description: '一行备注：假设、待定项。' },
         view: { type: 'string', enum: ['iso', 'front', 'side', 'top'], description: '初始视角，默认 iso。' },
         reset: { type: 'boolean', description: 'true = 清空重画（换方案时用），默认在上一版上增量编辑。' },
+        params: {
+          type: 'object',
+          description:
+            '参数表：给尺寸起名字，零件里就能写算式。如 {m:2.5, z1:20, d1:"m*z1"}，零件写 dims:["d1",16] / teeth:"z1"。改一个 m 整块板跟着变。增量编辑时是 merge，只改提到的参数。',
+          additionalProperties: { type: ['number', 'string'] },
+        },
         parts: {
           type: 'array',
           description: `零件列表，件数不限——想细到哪一层就写到哪一层。新增时至少给 shape 和 dims。尺寸：${SHAPE_HINT}。`,
@@ -463,10 +557,13 @@ export function apply(ctx, rawConfig) {
               },
               label: { type: 'string', description: '列表里显示的名字。' },
               desc: { type: 'string', description: '一句话说它是什么（如「电机轴上的小齿轮」）。写「齿轮」「带轮」这类词时，通用形状会自动变成机构外形。' },
-              shape: { type: 'string', enum: SHAPE_ENUM, description: '形状。机构形态：gear 齿轮 / sprocket 链轮 / pulley 带轮 / worm 蜗杆 / screw 丝杠 / ratchet 棘轮 / geneva 槽轮 / cam 凸轮 / rack 齿条 / link 连杆 / spring 弹簧 / bearing 轴承。' },
-              teeth: { type: 'number', description: '齿数（gear/sprocket/rack/ratchet）；不给按直径估一个。' },
+              shape: { type: 'string', enum: SHAPE_ENUM, description: '形状。机构形态：gear 直齿轮 / helical 斜齿轮 / herringbone 人字齿轮 / bevel 锥齿轮 / sprocket 链轮 / pulley 带轮 / worm 蜗杆 / screw 丝杠 / ratchet 棘轮 / geneva 槽轮 / cam 凸轮 / rack 齿条 / link 连杆 / spring 弹簧 / bearing 轴承 / sleeve 轴套。' },
+              teeth: { type: 'number', description: '齿数（gear/helical/herringbone/bevel/sprocket/rack/ratchet）；不给按直径估一个。可以写算式引用 params。' },
+              module: { type: 'number', description: '模数（齿轮）：给了它和 teeth 就按 d=m·z 算分度圆直径，dims[0] 可以省。' },
+              helix: { type: 'number', description: '螺旋角（度），只对 helical/herringbone 有意义：常用 8–20°，不给按 20°/30°。' },
               starts: { type: 'number', description: '头数（worm/screw），默认 1。' },
               slots: { type: 'number', description: '槽数（geneva），默认 4。' },
+              oblique: { type: 'boolean', description: 'true = 这一件是有意斜放的，角度检查不再提示它。' },
               dims: {
                 type: 'array',
                 items: { type: 'number' },
@@ -480,8 +577,9 @@ export function apply(ctx, rawConfig) {
                 description:
                   '分层：shell 壳 / fix 固定机构 / drive 传动 / act 执行机构。也能写中文（"机壳""支架""齿轮""刀"）。不给时按形状猜（齿轮带轮算传动，其余算固定）。画板按层显示隐藏。',
               },
-              at: { type: 'array', items: { type: 'number' }, description: '中心点 [x,y,z] 毫米；不给的件沿 X 自动排开。' },
+              at: { type: 'array', items: { type: 'number' }, description: '中心点 [x,y,z] 毫米；不给的件沿 X 自动排开。写了 place 时不要写 at，会被顶掉。' },
               rot: { type: 'array', items: { type: 'number' }, description: '旋转 [rx,ry,rz] 度。' },
+              place: PLACE_SCHEMA,
               features: {
                 type: 'array',
                 description: '详细形状：孔 / 凸台 / 槽，画在零件顶面。patch 时追加，同 id 覆盖。',
@@ -785,6 +883,81 @@ export function apply(ctx, rawConfig) {
     timeoutMs: 8000,
     async execute(args) {
       return { ok: true, text: catalogText(args && args.name) }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'draft_check',
+    description: [
+      '检查这块板装得对不对，只读不改板：穿模（两件没声明关系的零件撞在一起）、',
+      '摆放角度（轴类零件的轴偏了）、传动的两根轴不平行（带/链要求平行）、该贴的没贴住。',
+      '摘要里那一行「检查：」是它的简版；要逐条原因和改法就调它。',
+    ].join(''),
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        rev: { type: 'number', description: '检查哪一版；不给就是最新一版。' },
+        code: {
+          type: 'string',
+          enum: ['all', 'clash', 'tilt', 'axis', 'fit'],
+          description: '只看某一类：穿模 / 角度 / 轴 / 贴合。默认全看。',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          rev: { type: 'number' },
+          clean: { type: 'boolean' },
+          counts: { type: 'object' },
+          text: { type: 'string' },
+          empty: { type: 'boolean' },
+          error: { type: 'object' },
+        },
+      },
+      render(args, value) {
+        if (value && value.ok === false) return textValue(value)
+        return [{ type: 'text', text: String((value && value.text) || '') }]
+      },
+    },
+    isConcurrencySafe: () => true,
+    timeoutMs: 15000,
+    async execute(args, exec) {
+      try {
+        const target = await boardOf(exec)
+        const wanted = args && Number.isInteger(args.rev) && args.rev > 0 ? args.rev : 0
+        const board = wanted ? await readRevision(target.dir, wanted) : await readBoard(target.dir)
+        if (!board) return { ok: true, empty: true, text: '草稿板还是空的，没什么可查的。' }
+        const report = inspectBoard(board)
+        const only = args && typeof args.code === 'string' ? args.code : 'all'
+        const issues = only === 'all' ? report.issues : report.issues.filter((issue) => issue.code === only)
+        const lines = []
+        if (!report.issues.length) {
+          lines.push(`没查出问题：${report.counts.parts} 件，没穿模、角度都正、传动的轴都对得上、该贴的都贴住了。`)
+        } else if (!issues.length) {
+          lines.push(`这一类没查出问题（这块板另有 ${report.issues.length} 条别的检查项）。`)
+        } else {
+          lines.push(`查出 ${issues.length} 处：`)
+          for (const issue of issues) {
+            const tag = { clash: '穿模', tilt: '角度', axis: '轴', fit: '贴合' }[issue.code] || issue.code
+            lines.push(` ${tag} · ${issue.message}`)
+            if (issue.hint) lines.push(`   改法：${issue.hint}`)
+          }
+        }
+        const counts = { ...report.counts }
+        return {
+          ok: true,
+          rev: board.rev,
+          clean: report.issues.length === 0,
+          counts,
+          text: [`检查 rev ${board.rev}`].concat(lines).join('\n'),
+        }
+      } catch (error) {
+        return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
+      }
     },
   })
 }
