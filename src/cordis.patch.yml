@@ -22,7 +22,7 @@
       config:
         id: freecad-draft
         name: freecad 草稿
-        description: 把设计想法画成能看的草稿，再一版版加细到装配——描述即形状（齿轮长齿、带传动自动出带）、特征、连接点、镶套，右下角实时预览。
+        description: 把设计想法画成能看的草稿，再一版版加细到装配——描述即形状，机械设计和后续更改求助ta。用户能实时预览草稿。
         order: 7
         plugins:
           - id: persona

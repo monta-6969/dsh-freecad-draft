@@ -4369,15 +4369,54 @@ window.__ModuleLoader__.load({
     const DRAFT_TAB_ID = '@local/dsh-freecad-draft/board-tab'
     const DRAFT_KIND = 'freecad-draft'
 
+    /**
+     * 预览正文的 content 有三种形态：整段文本、分页文本、整块字节。
+     * 字节在传输线上是 base64，落到组件里也可能是 Uint8Array（不同版本不一样），
+     * 所以这里都认，认不出就不解码——宁可显示「正在读」，也不要抛异常把整块面板打成空白。
+     */
+    function bytesOf(data) {
+      if (!data) return null
+      if (typeof data === 'string') {
+        const slim = data.replace(/\s+/g, '')
+        if (slim.length < 8 || slim.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(slim)) return null
+        try {
+          const binary = atob(slim)
+          const out = new Uint8Array(binary.length)
+          for (let index = 0; index < binary.length; index += 1) out[index] = binary.charCodeAt(index)
+          return out
+        } catch {
+          return null
+        }
+      }
+      if (data instanceof Uint8Array) return data
+      if (typeof ArrayBuffer !== 'undefined' && data instanceof ArrayBuffer) return new Uint8Array(data)
+      if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(data)) {
+        return new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+      }
+      return null
+    }
+
     function decodeDraftText(content) {
       if (!content) return ''
-      if (content.kind === 'text') return String(content.text || '')
-      if (content.kind === 'bytes' && content.data) {
-        try {
-          return new TextDecoder('utf-8', { fatal: false }).decode(content.data)
-        } catch {
-          return ''
+      if (content.kind === 'text') {
+        if (typeof content.text === 'string') return content.text
+        if (Array.isArray(content.pages)) {
+          return content.pages
+            .map((page) => (typeof page.text === 'string' ? page.text : Array.isArray(page.lines) ? page.lines.join('\n') : ''))
+            .join('\n')
         }
+        return ''
+      }
+      if (content.kind === 'bytes') {
+        const bytes = bytesOf(content.data)
+        if (bytes) {
+          try {
+            return new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+          } catch {
+            return ''
+          }
+        }
+        return typeof content.data === 'string' ? content.data : ''
       }
       return ''
     }
@@ -4388,6 +4427,8 @@ window.__ModuleLoader__.load({
       const [zoom, setZoom] = React.useState(1)
       const [hover, setHover] = React.useState(-1)
       const [explode, setExplode] = React.useState(false)
+      // 预览跟着画板的分层开关走（只读）：在右栏标签里隐藏的层，点开文件预览也不该突然冒出来。
+      const [hiddenRoles] = React.useState(() => readRoleFilter())
 
       const parsed = React.useMemo(() => {
         const text = decodeDraftText(content)
@@ -4530,6 +4571,42 @@ window.__ModuleLoader__.load({
             : null,
         ),
       )
+    }
+
+    /**
+     * 预览组件一旦抛异常，DSH 的 slot 边界只会把整块正文留成空白——用户看到一块黑，什么线索都没有。
+     * 用错误边界把异常变成一行可读的字，至少知道是哪一步炸的。
+     */
+    const BoundaryBase = typeof React.Component === 'function' ? React.Component : class {}
+
+    class PreviewBoundary extends BoundaryBase {
+      constructor(props) {
+        super(props)
+        this.state = { error: null }
+      }
+
+      static getDerivedStateFromError(error) {
+        return { error }
+      }
+
+      componentDidCatch(error, info) {
+        console.error('[draft] 预览渲染失败', error, info)
+      }
+
+      render() {
+        if (!this.state.error) return this.props.children
+        const message = (this.state.error && this.state.error.message) || String(this.state.error)
+        return h(
+          'div',
+          { className: 'draftb-root draftb-file' },
+          h('style', { key: 'css' }, CSS),
+          h('div', { className: 'draftb-err', key: 'err' }, `草稿预览渲染失败：${message}`),
+        )
+      }
+    }
+
+    function BoardPreviewSafe(props) {
+      return h(PreviewBoundary, null, h(BoardFilePreview, props))
     }
 
     // ------------------------------------------------------------------
@@ -4679,7 +4756,7 @@ window.__ModuleLoader__.load({
           )
           host.effect(() =>
             host.slots.inject('sidebar.right.tab.document', () =>
-              host.slots.register({ name: 'sidebar.right.tab.document', key: PREVIEW_ID }, BoardFilePreview),
+              host.slots.register({ name: 'sidebar.right.tab.document', key: PREVIEW_ID }, BoardPreviewSafe),
             ),
           )
           return true

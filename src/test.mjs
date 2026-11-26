@@ -1471,6 +1471,249 @@ test('cleanup', () => {
 })
 }
 
+// ---- client 渲染冒烟 -------------------------------------
+// 客户端半边的组件从来不跑测试，一个写错的变量就能让整块面板变成空白（真踩过：预览里引用了
+// 面板局部的 hiddenRoles）。这里用最简 React 桩把注册出来的组件真渲染一次，至少挡住这一类。
+{
+const clientSource = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+
+function makeReactStub() {
+  const noop = () => {}
+  class Component {
+    constructor(props) {
+      this.props = props
+      this.state = {}
+    }
+    setState() {}
+  }
+  return {
+    Component,
+    Fragment: Symbol('Fragment'),
+    createElement(type, props, ...children) {
+      return { type, props: { ...(props || {}), children: children.length <= 1 ? children[0] : children } }
+    },
+    useState(initial) {
+      return [typeof initial === 'function' ? initial() : initial, noop]
+    },
+    useReducer(reducer, initial) {
+      return [initial, noop]
+    },
+    useMemo(run) {
+      return run()
+    },
+    useCallback(fn) {
+      return fn
+    },
+    useRef(value) {
+      return { current: value }
+    },
+    useEffect() {},
+    useLayoutEffect() {},
+    useSyncExternalStore(subscribe, getSnapshot) {
+      return getSnapshot()
+    },
+    memo(component) {
+      return component
+    },
+    forwardRef(render) {
+      return render
+    },
+    createPortal(node) {
+      return node
+    },
+  }
+}
+
+/** 顶一层：函数组件直接调用，类组件 new 出来 render，普通元素原样记下来。 */
+function mount(node) {
+  if (node === null || node === undefined || typeof node !== 'object') return node
+  if (Array.isArray(node)) return node.map((item) => mount(item))
+  if (typeof node.type === 'function') {
+    const proto = node.type.prototype
+    if (proto && typeof proto.render === 'function') {
+      const instance = new node.type(node.props)
+      instance.props = node.props
+      instance.state = instance.state || {}
+      return mount(instance.render())
+    }
+    return mount(node.type(node.props))
+  }
+  return { type: node.type, props: { ...node.props, children: mount(node.props.children) } }
+}
+
+function flatten(node, out = []) {
+  if (!node) return out
+  if (Array.isArray(node)) {
+    for (const item of node) flatten(item, out)
+    return out
+  }
+  if (typeof node !== 'object') return out
+  out.push(node)
+  flatten(node.props && node.props.children, out)
+  return out
+}
+
+function classesOf(tree) {
+  return flatten(tree)
+    .map((element) => (element.props && element.props.className) || '')
+    .filter(Boolean)
+}
+
+function textsOf(tree) {
+  return flatten(tree)
+    .filter((element) => typeof element.props?.children === 'string')
+    .map((element) => element.props.children)
+    .join(' ')
+}
+
+const memory = new Map()
+const fakeWindow = {
+  localStorage: {
+    getItem(key) {
+      return memory.has(key) ? memory.get(key) : null
+    },
+    setItem(key, value) {
+      memory.set(key, String(value))
+    },
+    removeItem(key) {
+      memory.delete(key)
+    },
+  },
+  devicePixelRatio: 1,
+  getComputedStyle() {
+    return { backgroundColor: 'rgb(247, 248, 250)' }
+  },
+  requestAnimationFrame() {
+    return 1
+  },
+  cancelAnimationFrame() {},
+}
+fakeWindow.__ModuleLoader__ = {
+  load(definition) {
+    fakeWindow.definition = definition
+  },
+}
+
+const sandbox = {
+  window: fakeWindow,
+  console,
+  TextDecoder,
+  TextEncoder,
+  Uint8Array,
+  ArrayBuffer,
+  atob,
+  btoa,
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+}
+vm.createContext(sandbox)
+vm.runInContext(clientSource, sandbox, { filename: 'client.js' })
+
+const definition = fakeWindow.definition
+const react = makeReactStub()
+const exported = definition.factory((name) => {
+  if (name === 'react') return react
+  throw new Error(`意外的 require：${name}`)
+})
+
+const registrations = new Map()
+const previews = []
+const tabTypes = []
+const ctx = {
+  effect(callback) {
+    const result = callback()
+    return typeof result === 'function' ? result : () => {}
+  },
+  get(name) {
+    if (name === 'sidebarRightTabs') {
+      return {
+        register(spec) {
+          tabTypes.push(spec)
+          return () => {}
+        },
+      }
+    }
+    if (name === 'sidebarRight') return { openTab() {} }
+    if (name === 'documentPreviews') {
+      return {
+        register(spec) {
+          previews.push(spec)
+          return () => {}
+        },
+      }
+    }
+    return undefined
+  },
+  slots: {
+    inject(name, callback) {
+      callback()
+      return () => {}
+    },
+    register(spec, component) {
+      registrations.set(`${spec.name}|${spec.key === undefined ? spec.id : spec.key}`, component)
+      return () => {}
+    },
+  },
+}
+
+const smallBoard = {
+  format: 'dsh-draft/1',
+  rev: 3,
+  title: '冒烟板',
+  parts: [{ id: 'p1', label: '块', shape: 'box', dims: [40, 30, 20], at: [0, 10, 0], color: 'blue', confidence: 0.6 }],
+  links: [],
+}
+const boardJson = JSON.stringify(smallBoard)
+const boardBytes = new Uint8Array(new TextEncoder().encode(boardJson))
+const boardBase64 = Buffer.from(boardJson, 'utf8').toString('base64')
+
+test('client 半边能在简化的 React 上装配起来并登记两个座位', () => {
+  assert.equal(definition.id, '@local/dsh-freecad-draft')
+  assert.doesNotThrow(() => exported.apply(ctx))
+  assert.equal(tabTypes.length, 1, '右栏标签类型')
+  assert.equal(tabTypes[0].title(), 'freecad 草稿')
+  assert.equal(previews.length, 1, '文档预览登记')
+  assert.equal(Array.from(previews[0].extensions).join(','), '.draftboard')
+})
+
+test('文件预览正文三种 content 形态都渲染得出来（含 base64）', () => {
+  const Preview = registrations.get('sidebar.right.tab.document|@local/dsh-freecad-draft/board')
+  assert.ok(Preview, '预览正文登记到了 sidebar.right.tab.document')
+
+  const shapes = [
+    ['bytes/Uint8Array', { kind: 'bytes', data: boardBytes }],
+    ['bytes/base64', { kind: 'bytes', data: boardBase64 }],
+    ['text', { kind: 'text', text: boardJson }],
+    ['text-pages', { kind: 'text', pages: [{ offset: 1, text: boardJson }] }],
+  ]
+  for (const [name, content] of shapes) {
+    const tree = mount(react.createElement(Preview, { content }))
+    const classes = classesOf(tree)
+    assert.ok(classes.includes('draftb-filebar'), `${name}：要画出文件条`)
+    assert.match(textsOf(tree), /冒烟板/, `${name}：标题要出来`)
+    assert.ok(!classes.includes('draftb-err'), `${name}：不该落到错误框`)
+  }
+})
+
+test('右栏标签正文渲染得出来，空内容也不会抛', () => {
+  const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
+  assert.ok(Panel, '标签正文登记到了 sidebar.right.pane.tab')
+  const tree = mount(
+    react.createElement(Panel, { useTabInfo: () => ({ tab: { actions: { close() {} } } }) }),
+  )
+  assert.ok(classesOf(tree).includes('draftb-head'), '标签页要画出头部')
+})
+
+test('预览遇到坏文件时给一行字，而不是整块空白', () => {
+  const Preview = registrations.get('sidebar.right.tab.document|@local/dsh-freecad-draft/board')
+  const tree = mount(react.createElement(Preview, { content: { kind: 'bytes', data: new Uint8Array([1, 2, 3, 4]) } }))
+  const classes = classesOf(tree)
+  assert.ok(classes.includes('draftb-err'), '读不懂的文件要显示错误框')
+})
+}
+
 // ---- worker ---------------------------------------------
 {
 const code = readFileSync(new URL('./worker.js', import.meta.url), 'utf8')
