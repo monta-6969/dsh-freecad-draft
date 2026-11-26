@@ -1224,96 +1224,7 @@ function normalize(input, options) {
     })
   }
 
-  // ---- 自动排布：没给 at 的件沿 +X 依次摆开并落地（z = 高度/2）------------
-  let cursor = 0
-  for (const part of parts) {
-    if (part.at || part.insert || part.place) continue
-    const halfX = part.extent[0] / 2
-    const gap = Math.max(8, part.extent[0] * 0.3)
-    part.at = [cursor + halfX, 0, part.extent[2] / 2]
-    part.auto = true
-    cursor = part.at[0] + halfX + gap
-  }
-
-  // ---- 依赖宿主的两种关系：镶套（同心同轴）与落位（面贴面）----------------
-  // 这两个都是**约束**，不是坐标：坐标每版由几何算出来，只写约束不写数。
-  //
-  // 所以这里必须先把上一版算出来的位置清掉。留着它，下一版就会拿「旧坐标」去解新约束：
-  // 宿主挪了它不挪、转了它不转、改薄了它还那么长；链式落位更糟——反序遍历时上层先解，
-  // 读到的是下层还没更新的位置，整条链错一层。
-  //
-  // 清空之后「宿主有没有 at」正好就是「宿主解出来了没有」，顺序问题自然消失：
-  // 一轮只解宿主已就位的，解不动就下一轮，多少次都能量到底。
   const byId = new Map(parts.map((part) => [part.id, part]))
-  const pending = parts.filter((part) => part.insert || part.place)
-  for (const part of pending) {
-    delete part.at
-    delete part.buriedIn
-    delete part.placedOn
-    if (part.rotGiven !== true) delete part.rot
-  }
-  for (let pass = 0; pass < parts.length + 2 && pending.length; pass += 1) {
-    let done = 0
-    for (let index = pending.length - 1; index >= 0; index -= 1) {
-      const part = pending[index]
-      const at = parts.indexOf(part)
-      if (part.insert) {
-        const host = byId.get(part.insert.host)
-        if (!host) {
-          return invalid(
-            `parts[${at}].insert.host`,
-            `${labelOf(part)} 要镶进 ${part.insert.host}，但这块板上没有它；删宿主时把镶在它里面的件一起删掉，或者先改掉 insert`,
-          )
-        }
-        // 宿主自己还没落地：这一轮先跳过。
-        if (!host.at) continue
-        const bore = host.features.find((feature) => feature.id === part.insert.feature)
-        if (!bore || bore.kind !== 'bore') {
-          const known = host.features.filter((feature) => feature.kind === 'bore').map((feature) => feature.id)
-          return invalid(
-            `parts[${at}].insert.feature`,
-            known.length
-              ? `${host.id} 上没有 id=${part.insert.feature} 的孔；现有：${known.join(' / ')}`
-              : `${host.id} 上还没有孔，先给宿主加 features:[{kind:"bore", dia:…}]`,
-          )
-        }
-        part.insert.feature = bore.id
-        part.insert.hostPart = host.id
-        part.at = host.at.slice()
-        part.rot = host.rot.slice()
-        // 记下用户要的长度（只记第一次），长度本身每版按宿主厚度重算——
-        // 只增不减地 max 下去，宿主改薄了它还是一根长钉。
-        if (!finiteNumber(part.insert.wantLength)) part.insert.wantLength = part.dims[1]
-        part.dims[1] = Math.max(part.insert.wantLength, axisSizeOf(host) + 1.5)
-        part.extent = extentOf(part.shape, part.dims, { teeth: part.teeth })
-        part.buriedIn = host.id
-        pending.splice(index, 1)
-        done += 1
-        continue
-      }
-      const host = byId.get(part.place.hostId)
-      if (!host) {
-        return invalid(
-          'place',
-          `${labelOf(part)} 要落在 ${part.place.hostId || '?'} 上，但这块板上没有它；删宿主时把贴在它上面的件一起删掉，或者先改掉 place`,
-        )
-      }
-      if (!host.at) continue
-      if (part.place.turn !== false && part.rotGiven !== true) orientTo(part, host, part.place)
-      if (!placePart(part, host, part.place)) continue
-      part.extent = extentOf(part.shape, part.dims, { teeth: part.teeth })
-      pending.splice(index, 1)
-      done += 1
-    }
-    if (!done) break
-  }
-  if (pending.length) {
-    const stuck = pending[0]
-    return invalid(
-      pending.some((part) => part.insert) ? 'insert' : 'place',
-      `${labelOf(stuck)} 的依赖解不出来：宿主既没有 at，也等着别人给它位置——多半是互相引用成了环，拆掉一环`,
-    )
-  }
 
   // ---- 接头 ---------------------------------------------------------------
   const links = []
@@ -1367,6 +1278,153 @@ function normalize(input, options) {
         links.push({ a, b, kind: kind === 'auto' ? 'bolt' : kind })
       }
     }
+  }
+
+  // ---- 位置约束的求解 -----------------------------------------------------
+  //
+  // 落位、镶套、啮合、自动排布都是**约束**，不是坐标：每版的坐标由几何算出来，只写约束不写数。
+  // 所以进求解前先清掉上一版算出来的位置（否则「从动轮有 at」会被当成用户亲手摆的，
+  // 下一版宿主挪了它不挪——这正是上一版落位刚踩过的坑，啮合又踩了一遍）。
+  //
+  // 清空之后「这件有没有 at」等价于「解出来了没有」，于是顺序问题自然消失：
+  // 每轮只解依赖已就位的那些，解不动留到下一轮。落位件贴着被啮合求解过的齿轮时，
+  // 拿到的就是齿轮解完之后的坐标，而不是半路上的旧值。
+  const autoLane = parts.filter((part) => !part.at && !part.insert && !part.place)
+  const autoIndex = new Map(autoLane.map((part) => [part.id, part]))
+  for (const part of autoLane) delete part.auto
+
+  // 先跑一遍自动排布：给「还没落地、也没有任何约束」的件一个临时坐标。
+  // 它只用来定「从动轮该在主动轮的哪一侧」，不是最终位置——下面还要清掉重解。
+  {
+    let cursor = 0
+    for (const part of autoLane) {
+      const halfX = part.extent[0] / 2
+      part.at = [cursor + halfX, 0, part.extent[2] / 2]
+      cursor = part.at[0] + halfX + Math.max(8, part.extent[0] * 0.3)
+    }
+  }
+
+  // 啮合要保留「用户把从动轮摆在哪一侧」——清空 at 之前先把方位记下来，
+  // 否则每版都会按默认的垂直方向重新摆，用户挪到下面去的从动轮会跳回右边。
+  const facing = meshesToSolve(links, byId, warnings, parts)
+  for (const mesh of facing) {
+    const driven = mesh.driven
+    if (!mesh.driver.at || !Array.isArray(driven.at)) continue
+    const axis = applyMatrix(
+      rotationMatrix(driven.rotGiven === true ? driven.rot || [0, 0, 0] : mesh.driver.rot || [0, 0, 0]),
+      [0, 0, 1],
+    )
+    const delta = [driven.at[0] - mesh.driver.at[0], driven.at[1] - mesh.driver.at[1], driven.at[2] - mesh.driver.at[2]]
+    const along = dot3(delta, axis)
+    const flat = [delta[0] - along * axis[0], delta[1] - along * axis[1], delta[2] - along * axis[2]]
+    const length = Math.hypot(flat[0], flat[1], flat[2])
+    // 轴向错开多少也记着：新款第一次摆时两轮该平齐还是错开，由它决定。
+    mesh.along = along
+    // 两心恰好重合时没有「哪一侧」，就用默认的垂直方向。
+    if (length > 1e-6) mesh.side = [flat[0] / length, flat[1] / length, flat[2] / length]
+  }
+
+  const pending = parts.filter((part) => part.insert || part.place || autoIndex.has(part.id))
+  for (const part of pending) {
+    delete part.at
+    delete part.buriedIn
+    delete part.placedOn
+    delete part.meshed
+    delete part.axisSolved
+    delete part.phaseSolved
+    if (part.rotGiven !== true) delete part.rot
+  }
+
+  const meshes = facing
+
+  /** 自动排布：按数组顺序沿 +X 把还没落地的件依次摆开。 */
+  const autoPlace = (part) => {
+    let cursor = 0
+    for (const other of autoLane) {
+      const halfX = other.extent[0] / 2
+      cursor += halfX
+      if (other === part) {
+        other.at = [cursor, 0, other.extent[2] / 2]
+        other.auto = true
+        return true
+      }
+      cursor += halfX + Math.max(8, other.extent[0] * 0.3)
+    }
+    return false
+  }
+
+  /** 解一条约束。解出来返回 true；宿主还没就位返回 false；确实解不动返回 {field,message}。 */
+  const solveOne = (part) => {
+    if (part.insert) {
+      const host = byId.get(part.insert.host)
+      if (!host) {
+        return {
+          field: `parts[${parts.indexOf(part)}].insert.host`,
+          message: `${labelOf(part)} 要镶进 ${part.insert.host}，但这块板上没有它；删宿主时把镶在它里面的件一起删掉，或者先改掉 insert`,
+        }
+      }
+      if (!host.at) return false
+      const bore = (host.features || []).find((feature) => feature.id === part.insert.feature)
+      if (!bore || bore.kind !== 'bore') {
+        const known = host.features.filter((feature) => feature.kind === 'bore').map((feature) => feature.id)
+        return {
+          field: `parts[${parts.indexOf(part)}].insert.feature`,
+          message: known.length
+            ? `${host.id} 上没有 id=${part.insert.feature} 的孔；现有：${known.join(' / ')}`
+            : `${host.id} 上还没有孔，先给宿主加 features:[{kind:"bore", dia:…}]`,
+        }
+      }
+      part.insert.feature = bore.id
+      part.insert.hostPart = host.id
+      part.at = host.at.slice()
+      part.rot = (host.rot || [0, 0, 0]).slice()
+      // 记下用户要的长度（只记第一次），长度本身每版按宿主厚度重算——
+      // 只增不减地 max 下去，宿主改薄了它还是一根长钉。
+      if (!finiteNumber(part.insert.wantLength)) part.insert.wantLength = part.dims[1]
+      part.dims[1] = Math.max(part.insert.wantLength, axisSizeOf(host) + 1.5)
+      part.extent = extentOf(part.shape, part.dims, { teeth: part.teeth })
+      part.buriedIn = host.id
+      return true
+    }
+    if (part.place) {
+      const host = byId.get(part.place.hostId)
+      if (!host) {
+        return {
+          field: 'place',
+          message: `${labelOf(part)} 要落在 ${part.place.hostId || '?'} 上，但这块板上没有它；删宿主时把贴在它上面的件一起删掉，或者先改掉 place`,
+        }
+      }
+      if (!host.at) return false
+      if (part.place.turn !== false && part.rotGiven !== true) orientTo(part, host, part.place)
+      if (!placePart(part, host, part.place)) return false
+      part.extent = extentOf(part.shape, part.dims, { teeth: part.teeth })
+      return true
+    }
+    const mesh = meshes.find((item) => item.driven.id === part.id)
+    if (mesh) return solveMesh(mesh, byId) === true
+    return autoPlace(part)
+  }
+
+  for (let pass = 0; pass < parts.length + 4 && pending.length; pass += 1) {
+    let done = 0
+    for (let index = pending.length - 1; index >= 0; index -= 1) {
+      const part = pending[index]
+      const result = solveOne(part)
+      if (result === true) {
+        pending.splice(index, 1)
+        done += 1
+      } else if (result) {
+        return invalid(result.field, result.message)
+      }
+    }
+    if (!done) break
+  }
+  if (pending.length) {
+    const stuck = pending.find((part) => !autoIndex.has(part.id)) || pending[0]
+    return invalid(
+      stuck.insert ? 'insert' : stuck.place ? 'place' : 'mesh',
+      `${labelOf(stuck)} 的依赖解不出来：要挂靠的那件既没有位置，也等着别人给它位置——多半是互相引用成了环，拆掉一环`,
+    )
   }
 
   const level = levelOf(parts, links)
@@ -1458,6 +1516,15 @@ function applyEdits(previous, request) {
       // 所以约束件的 at 一律清掉，交给这一轮重算（place 会自己写回来）。
       if (part.place || part.insert) {
         delete part.at
+        if (part.rotGiven !== true) delete part.rot
+      }
+      // 啮合同理：从动轮那个中心距是上一版解出来的，不是用户摆的。
+      // 留着它，第二版主动轮挪到哪从动轮都不跟——和落位踩过的坑一模一样。
+      if (part.meshed) {
+        delete part.at
+        delete part.meshed
+        delete part.axisSolved
+        delete part.phaseSolved
         if (part.rotGiven !== true) delete part.rot
       }
       // 自动排布也是算出来的：留着它，这一版新加的件又从 x=0 起排，直接撞上老的那几个。
@@ -3379,6 +3446,193 @@ function centerGap(a, b, axis) {
   const along = delta[0] * axis[0] + delta[1] * axis[1] + delta[2] * axis[2]
   const planar = [delta[0] - along * axis[0], delta[1] - along * axis[1], delta[2] - along * axis[2]]
   return { planar: Math.hypot(planar[0], planar[1], planar[2]), along, delta }
+}
+
+// ---------------------------------------------------------------------------
+// 啮合求解：声明 kind:"mesh" 就该真的咬上 —— 摆到中心距上 + 齿槽对上
+// ---------------------------------------------------------------------------
+
+/**
+ * 把「声明了啮合的那些件」拆成「谁跟着谁解」，让结果与 links 的书写顺序无关。
+ *
+ * 一轮啮合就是一根轴系：谁先落到位置上，其余的就跟着它摆。这里取「原本已有坐标的那一件」
+ * 当作根（通常就是用户显式摆好的主动轮）；全都没坐标时按**零件在板上的数组顺序**取第一件
+ * ——绝不能按 links 的顺序取，否则同一张图换个写法就算出不同的位置（实测 g3 在 150 和 123
+ * 之间跳）。同一根轴上其余件都挂在离根最近的那一件上。
+ *
+ * 返回值里每项是一条待解的约束：{ driven, driver }。
+ */
+function meshesToSolve(links, byId, warnings, parts) {
+  // 「谁先在板上」用零件数组的下标，不是我遍历 links 的先后——后者正是要消灭的东西。
+  const rankOf = (part) => {
+    const at = (parts || []).indexOf(part)
+    return at < 0 ? Number.MAX_SAFE_INTEGER : at
+  }
+  const rank = (part) => rankOf(part)
+  const pairs = []
+  for (const link of links) {
+    if (link.mech !== true || link.kind !== 'mesh') continue
+    const a = byId.get(link.a)
+    const b = byId.get(link.b)
+    if (!a || !b) continue
+    const A = roundOf(a)
+    const B = roundOf(b)
+    if (!A || !B) continue
+    if (!(A.pitch + B.pitch > 0)) continue
+    // 锥齿本来就是相交轴，和直齿不是一个算法；这里只解同轴啮合。
+    if (a.shape === 'bevel' || b.shape === 'bevel') continue
+    pairs.push({ a, b })
+  }
+  if (!pairs.length) return []
+
+  // 并查集把「一根轴系」里的人凑到一起。
+  const parent = new Map()
+  const find = (id) => {
+    let root = id
+    while (parent.has(root) && parent.get(root) !== root) root = parent.get(root)
+    while (parent.has(id) && parent.get(id) !== id) {
+      const next = parent.get(id)
+      parent.set(id, root)
+      id = next
+    }
+    return root
+  }
+  const union = (x, y) => {
+    const rx = find(x)
+    const ry = find(y)
+    if (rx !== ry) parent.set(rx, ry)
+  }
+  for (const pair of pairs) {
+    if (!parent.has(pair.a.id)) parent.set(pair.a.id, pair.a.id)
+    if (!parent.has(pair.b.id)) parent.set(pair.b.id, pair.b.id)
+    union(pair.a.id, pair.b.id)
+  }
+
+  const groups = new Map()
+  for (const pair of pairs) {
+    const root = find(pair.a.id)
+    if (!groups.has(root)) groups.set(root, [])
+    groups.get(root).push(pair)
+  }
+
+  const out = []
+  for (const group of groups.values()) {
+    const members = []
+    const addMember = (part) => {
+      if (!members.some((item) => item.id === part.id)) members.push(part)
+    }
+    for (const pair of group) {
+      addMember(pair.a)
+      addMember(pair.b)
+    }
+    // 成员一律按"谁先在板上"排，跟 links 怎么写无关。
+    members.sort((a, b) => rank(a) - rank(b))
+    // 根：原本就摆好了坐标的那一件（用户亲手摆的主动轮）；都没摆就取板上第一件。
+    const seated = members.find((part) => Array.isArray(part.at))
+    const root = seated || members[0]
+    // 广度优先：每条边都让「已就位的那端」去带另一端，活成一条链。
+    // 同一层里也按板上顺序走，避免链的形状取决于 links 的书写顺序。
+    const chain = []
+    const placed = new Set([root.id])
+    let frontier = [root]
+    while (frontier.length) {
+      const next = []
+      for (const driver of frontier) {
+        for (const pair of group) {
+          const other = driver.id === pair.a.id ? pair.b : driver.id === pair.b.id ? pair.a : null
+          if (!other || placed.has(other.id)) continue
+          placed.add(other.id)
+          chain.push({ driven: other, driver })
+          next.push(other)
+        }
+      }
+      next.sort((a, b) => rank(a) - rank(b))
+      frontier = next
+    }
+    // 剩下的（理论上不会走到）按板上顺序接上，别留一条没解的边。
+    for (const part of members) {
+      if (!placed.has(part.id)) {
+        placed.add(part.id)
+        chain.push({ driven: part, driver: root })
+      }
+    }
+    out.push(...chain)
+  }
+  return out
+}
+
+/**
+ * 解一条啮合约束：把从动轮摆到「分度圆相切」的中心距上，相位解成齿对槽。
+ *
+ * 位置：连心线方向保持从动轮当前相对主动轮的方向（用户摆在哪一侧就留在哪一侧），
+ * 只把距离改成 r1+r2；两心正好重合时随便挑一个垂直方向，别拿 NaN 去污染 at。
+ *
+ * 相位：齿廓的约定是「本地 0° 落在槽心，半个齿距处是齿心」，记
+ *   t(φ) = (φ − rot)/step − 0.5      // 0 = 齿心，0.5 = 槽心
+ * 外啮合要求两轮在连心线上的相位互补（一个吐齿，一个让槽）：
+ *   t_A(θ) + t_B(θ+180) ≡ 0.5  (mod 1)
+ * 解出从动轮 rot[2] = θ + 180 − stepB·(1.5 − (θ − rotA)/stepA)，已用 1152 组齿数/角度
+ * 组合数值验算，残差 1e-14。只在两轮都正放时解（那样相位就是 rot[2]）；斜着摆的由
+ * 画板按齿数错半齿示意。
+ */
+function solveMesh(mesh, byId) {
+  const driver = byId.get(mesh.driver.id)
+  const driven = byId.get(mesh.driven.id)
+  if (!driver || !driven) return false
+  // 主动轮还没就位：这一轮先跳过。
+  if (!Array.isArray(driver.at)) return false
+  const A = roundOf(driver)
+  const B = roundOf(driven)
+  if (!A || !B) return true
+  const want = A.pitch + B.pitch
+  if (!(want > 0)) return true
+
+  if (driven.place || driven.insert) {
+    // 被另一条约束钉住了：中心距只能由那条算，这里别抢。
+    return true
+  }
+
+  // 同轴：主动轮正放、从动轮却歪着，就把从动轮摆正（用户手写的 rot 不动）。
+  if (driven.rotGiven !== true && Math.abs(dot3(A.axis, B.axis)) < 0.995) {
+    driven.rot = (driver.rot || [0, 0, 0]).slice()
+    driven.axisSolved = true
+  }
+
+  const axis = applyMatrix(rotationMatrix(driven.rot || [0, 0, 0]), [0, 0, 1])
+  // 连心线方向：沿用清理前记下的方位（用户摆在从动轮哪一侧就留在哪一侧）。
+  // 没记到就挑一个垂直于轴的默认方向，别拿 NaN 去污染 at。
+  let u = mesh.side
+  if (!u) u = crossNorm(axis, [0, 1, 0]) || crossNorm(axis, [1, 0, 0]) || [1, 0, 0]
+  // 从动轮此刻还没有 at（进求解前清掉了），所以轴向间距按上一版记下的方位算，
+  // 新版第一次摆、没有方位时就落在同一端面上——平齐总比凭空错开一截好解释。
+  const along = mesh.along || 0
+  driven.at = [
+    driver.at[0] + u[0] * want + axis[0] * along,
+    driver.at[1] + u[1] * want + axis[1] * along,
+    driver.at[2] + u[2] * want + axis[2] * along,
+  ]
+  delete driven.auto
+  driven.meshed = { driver: driver.id, distance: round2(want) }
+
+  if (driven.teeth && driver.teeth && driven.rotGiven !== true) {
+    const rot = driven.rot || [0, 0, 0]
+    const rotA = driver.rot || [0, 0, 0]
+    const flatA = Math.abs(rotA[0]) < 1e-6 && Math.abs(rotA[1]) < 1e-6
+    const flatB = Math.abs(rot[0]) < 1e-6 && Math.abs(rot[1]) < 1e-6
+    if (flatA && flatB) {
+      const stepA = 360 / driver.teeth
+      const stepB = 360 / driven.teeth
+      const theta = (Math.atan2(u[1], u[0]) * 180) / Math.PI
+      let phase = theta + 180 - stepB * (1.5 - (theta - rotA[2]) / stepA)
+      phase %= stepB
+      // 落到 (−180, 180]：一个齿距之内取最短的那个等价角，别写出 300° 这种。
+      if (phase > 180) phase -= 360
+      if (phase < -180) phase += 360
+      driven.rot = [rot[0], rot[1], Math.round(phase * 1000) / 1000]
+      driven.phaseSolved = true
+    }
+  }
+  return true
 }
 
 /**

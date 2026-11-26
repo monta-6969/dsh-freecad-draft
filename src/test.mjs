@@ -1466,6 +1466,84 @@ test('回归：落位过的板能再吃回去（增量编辑第二版不会把�
   assert.equal(retitled.ok, true, retitled.ok ? '' : JSON.stringify(retitled.error))
 })
 
+test('回归：啮合是约束——主动轮挪了，从动轮下一版要跟着走', () => {
+  // 从动轮那个中心距是求解器上一版算出来的，不是用户摆的。要是存着它不放，
+  // 第二版主动轮挪到 500、从动轮还杵在 75，「声明啮合」就退化成了一次性快照。
+  const first = normalize({
+    parts: [
+      { id: 'g1', shape: 'gear', dims: [60, 14], teeth: 20, at: [0, 0, 7] },
+      { id: 'g2', shape: 'gear', dims: [90, 14], teeth: 30 },
+    ],
+    links: [{ a: 'g1', b: 'g2', kind: 'mesh' }],
+  })
+  assert.equal(first.ok, true, first.ok ? '' : JSON.stringify(first.error))
+  assert.equal(first.board.parts[1].at[0], 75, '30 + 45')
+
+  const second = normalize(applyEdits(first.board, { parts: [{ id: 'g1', op: 'patch', at: [500, 0, 7] }] }).spec)
+  assert.equal(second.ok, true, second.ok ? '' : JSON.stringify(second.error))
+  assert.equal(second.board.parts[1].at[0], 425, '主动轮跟到 500，从动轮必须跟到 500-75')
+  assert.equal(second.board.parts[1].meshed.driver, 'g1')
+  assert.equal(inspectBoard(second.board).counts.fit, 0, '求解过就不该再报中心距不对')
+})
+
+test('回归：啮合结果与 links 的书写顺序无关', () => {
+  // 旧实现按 links 顺序逐个求解，同一根轴系换个写法 g3 就从 150 跳到 123。
+  const parts = [
+    { id: 'g1', shape: 'gear', dims: [60, 14], teeth: 20, at: [0, 0, 7] },
+    { id: 'g2', shape: 'gear', dims: [90, 14], teeth: 30 },
+    { id: 'g3', shape: 'gear', dims: [60, 14], teeth: 20 },
+  ]
+  const forward = normalize({ parts, links: [{ a: 'g1', b: 'g2', kind: 'mesh' }, { a: 'g2', b: 'g3', kind: 'mesh' }] })
+  const backward = normalize({ parts, links: [{ a: 'g3', b: 'g2', kind: 'mesh' }, { a: 'g2', b: 'g1', kind: 'mesh' }] })
+  const xs = (result) => result.board.parts.map((part) => Math.round(part.at[0] * 1000) / 1000)
+  assert.deepEqual(xs(forward), xs(backward), '同一条链，反着写也该算出同一个位置')
+  assert.deepEqual(xs(forward), [0, 75, 150])
+})
+
+test('回归：贴着被啮合求解过的齿轮落位，拿到的是解完之后的坐标', () => {
+  // 旧实现先解落位再解啮合，盖板跟着齿轮的**旧**坐标走：齿轮从 133.8 挪到 108，盖板留在 133.8。
+  const result = normalize({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [400, 400, 10], at: [0, 0, 5] },
+      { id: 'g1', shape: 'gear', dims: [60, 14], teeth: 20 },
+      { id: 'g2', shape: 'gear', dims: [90, 14], teeth: 30 },
+      { id: 'cap', shape: 'plate', dims: [20, 20, 4], place: { on: 'g2/top' } },
+    ],
+    links: [{ a: 'g1', b: 'g2', kind: 'mesh' }],
+  })
+  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.error))
+  const g2 = result.board.parts.find((part) => part.id === 'g2')
+  const cap = result.board.parts.find((part) => part.id === 'cap')
+  assert.equal(cap.at[0], g2.at[0], '盖板要跟着齿轮解完的位置')
+  assert.equal(cap.at[2], g2.at[2] + 7 + 2, '贴在齿轮顶面（厚 14）上')
+  assert.equal(Math.hypot(g2.at[0] - result.board.parts[1].at[0], g2.at[1] - result.board.parts[1].at[1]), 75)
+})
+
+test('回归：用户亲手写死坐标的件，求解器不许悄悄搬走', () => {
+  // 手写 at 是明确的位置意图；该由检查报「中心距 200 ≠ 60」，而不是让求解器自己挪。
+  const both = normalize({
+    parts: [
+      { id: 'g1', shape: 'gear', dims: [60, 14], teeth: 20, at: [0, 0, 7] },
+      { id: 'g2', shape: 'gear', dims: [60, 14], teeth: 20, at: [200, 0, 7] },
+    ],
+    links: [{ a: 'g1', b: 'g2', kind: 'mesh' }],
+  })
+  assert.deepEqual(both.board.parts[1].at, [200, 0, 7])
+  const fit = inspectBoard(both.board).issues.find((issue) => issue.code === 'fit')
+  assert.ok(fit, '摆错了要报出来，不能默默掰正')
+  assert.match(fit.message, /中心距 200/)
+
+  // 锥齿是相交轴，另一套算法，别按同轴啮合挪它。
+  const bevel = normalize({
+    parts: [
+      { id: 'b1', shape: 'bevel', dims: [60, 20], teeth: 20, at: [0, 0, 0] },
+      { id: 'b2', shape: 'bevel', dims: [60, 20], teeth: 20, at: [0, 0, 60], rot: [90, 0, 0] },
+    ],
+    links: [{ a: 'b1', b: 'b2', kind: 'mesh' }],
+  })
+  assert.deepEqual(bevel.board.parts[1].at, [0, 0, 60])
+})
+
 test('回归：.draftboard 存盘再读回，落位不能丢', () => {
   const source = build({
     params: { m: 2 },
