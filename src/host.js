@@ -793,10 +793,11 @@ export function digestText(board, paths) {
   // 模型不用专门调一次 draft_check 才知道自己画歪了。
   const checked = inspectBoard(board)
   const tally = checked.counts
-  const total = tally.clash + tally.tilt + tally.axis + tally.fit
+  const total = tally.clash + tally.tilt + tally.axis + tally.fit + tally.bore
   if (total > 0) {
     const bits = []
     if (tally.clash) bits.push(`穿模 ${tally.clash}`)
+    if (tally.bore) bits.push(`缺内孔 ${tally.bore}`)
     if (tally.tilt) bits.push(`角度 ${tally.tilt}`)
     if (tally.axis) bits.push(`轴不平行 ${tally.axis}`)
     if (tally.fit) bits.push(`没贴住 ${tally.fit}`)
@@ -900,11 +901,14 @@ export function boardState(board, paths, revisions) {
       teeth: part.teeth,
       starts: part.starts,
       slots: part.slots,
+      // 螺旋角决定斜齿/人字齿画出来什么样：漏了它，右栏预览和模型看到的图就不是一回事。
+      helix: part.helix,
       dims: part.dims,
       extent: part.extent,
       hole: part.hole,
       at: part.at,
       rot: part.rot,
+      oblique: part.oblique === true,
       color: part.color,
       confidence: part.confidence,
       alpha: part.alpha,
@@ -912,6 +916,7 @@ export function boardState(board, paths, revisions) {
       features: Array.isArray(part.features) ? part.features : [],
       ports: Array.isArray(part.ports) ? part.ports : [],
       insert: part.insert || null,
+      place: part.place || null,
     })),
     revs: revisions || [],
     digest: digestText(board, paths),

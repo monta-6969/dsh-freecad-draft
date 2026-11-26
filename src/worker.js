@@ -790,7 +790,11 @@ function normalize(input, options) {
   // 参数表先算出来：零件里的 dims/teeth/at 都可以写成引用它的算式。
   const params = resolveParams(input.params, warnings)
 
-  /** 上一版存下来的算式：存盘的是数字，但 expr 记着它原本是「m*z」这种写法。 */
+  /**
+   * 上一版存下来的算式：存盘的是数字，但 expr 记着它原本是「m*z」这种写法。
+   * 只重算**这一版没有亲手指定的**字段——用户明确写了 dims:[999,12]，那就是他要 999，
+   * 让旧算式把它顶回去等于「改不动」。
+   */
   const reapply = (raw) => {
     const expr = raw && typeof raw === 'object' && raw.expr && typeof raw.expr === 'object' ? raw.expr : null
     if (!expr || Object.keys(params).length === 0) return raw
@@ -1106,10 +1110,19 @@ function normalize(input, options) {
       if (typeof raw.place !== 'object' || Array.isArray(raw.place)) {
         return invalid(`${field}.place`, 'place 需要 { on:"p1/top" }（也可以写 on:"p1", face:"top"）')
       }
+      // 上一版存下来的是**归一化后的** place（{on:"top", face:"bottom", hostId:"p1"}），
+      // 这一版要能原样吃回去——否则增量编辑第二次就会把 "top" 当成宿主 id，整块板直接失败。
+      // 注意：state 里 on 是宿主的那个面、face 是自己的那个面，两个都不能丢。
+      const storedOn = typeof raw.place.on === 'string' ? faceKey(raw.place.on) : ''
+      const fromState =
+        typeof raw.place.hostId === 'string' && raw.place.hostId && storedOn ? { host: raw.place.hostId, onFace: storedOn } : null
       // 目标面可以写成 "p1/top"、"p1@top"，也可以拆成 on + face 两个字段。
       let host = ''
       let onFace = ''
-      if (typeof raw.place.on === 'string') {
+      if (fromState) {
+        host = fromState.host
+        onFace = fromState.onFace
+      } else if (typeof raw.place.on === 'string') {
         const ref = readPlaceRef(raw.place.on)
         if (!ref) {
           return invalid(
@@ -1121,10 +1134,13 @@ function normalize(input, options) {
         onFace = ref.face
       } else if (typeof raw.place.host === 'string') {
         host = sanitizeId(raw.place.host)
-        onFace = ''
+        // 只给 host 不给面：默认顶面。留空会让 FACE_DEFS[''] 变成 undefined 一路崩到 orientTo。
+        onFace = 'top'
       }
       if (!host) return invalid(`${field}.place.host`, 'place 需要宿主零件 id，如 "p1"')
-      if (typeof raw.place.face === 'string' && raw.place.face.trim()) {
+      // 裸输入里 face 是「宿主的面」（配 host 用）；归一化后的 state 里 face 是「自己的面」，
+      // 两种语义同名不同义——只有 not fromState 时才拿它当宿主面。
+      if (!fromState && typeof raw.place.face === 'string' && raw.place.face.trim()) {
         const explicit = faceKey(raw.place.face)
         if (!explicit) {
           return invalid(`${field}.place.face`, `面只能是 ${Object.keys(FACE_DEFS).join(' / ')}，收到 ${JSON.stringify(raw.place.face)}`)
@@ -1137,8 +1153,23 @@ function normalize(input, options) {
       if (typeof ownRaw === 'string' && ownRaw.trim() && !ownFace) {
         return invalid(`${field}.place.mine`, `面只能是 ${Object.keys(FACE_DEFS).join(' / ')}，收到 ${JSON.stringify(ownRaw)}`)
       }
-      if (!ownFace) ownFace = OPPOSITE_FACE[onFace] || 'bottom'
-      const offset = readPair(raw.place.at) || [0, 0]
+      if (!ownFace) {
+        // 归一化后的 state 里 face 已经是键名，能直接认；裸输入才退到「宿主对面」。
+        const stored = faceKey(raw.place.face)
+        ownFace = stored || OPPOSITE_FACE[onFace] || 'bottom'
+      }
+      // 偏移也可以参数化：place.at:["off",0]。
+      const rawOffset = raw.place.at
+      const offset = Array.isArray(rawOffset)
+        ? rawOffset.slice(0, 2).map((item) => {
+            if (typeof item !== 'string') return finiteNumber(item) ? item : 0
+            const value = evalExpr(item, params)
+            if (isFinite(value)) return value
+            warnings.push(`${field}.place.at 算不出来（"${item}"）：引用了不存在的参数`)
+            return 0
+          })
+        : [0, 0]
+      while (offset.length < 2) offset.push(0)
       placeSpec = {
         on: onFace,
         face: ownFace,
@@ -1471,6 +1502,8 @@ function applyEdits(previous, request) {
           return invalid(`${field}.id`, `id=${id} 已存在；想改它用 op:"patch"，想整件换掉用 op:"replace"`)
         }
         body.id = id
+        // 整件换掉：上一版的算式不再适用（新写法里没算式就该没有）。
+        delete body.expr
         base.parts[indexOf(id)] = body
         continue
       }
@@ -1509,8 +1542,17 @@ function applyEdits(previous, request) {
         target.insert = value
         continue
       }
+      // patch 到了曾经参数化的字段：用户这次给了数字，就不该再被上一版的算式顶回去。
+      // 只清掉这一个键的算式，其它字段继续跟着 params 走。
+      if (target.expr && typeof target.expr === 'object' && key in target.expr) {
+        const expr = { ...target.expr }
+        delete expr[key]
+        if (Object.keys(expr).length) target.expr = expr
+        else delete target.expr
+      }
       target[key] = value
     }
+    // 整件替换：新写的 expr 由 normalize 那边补，旧的不要留。
     target.id = id
   }
 
@@ -1713,7 +1755,9 @@ function placePart(part, host, spec) {
   const hostFace = faceWorld(host, spec.on)
   const ownFace = faceWorld(part, spec.face)
   if (!hostFace || !ownFace) return false
-  const offset = spec.at || [0, 0]
+  // 上一版存下来的是「算完的」state（on/face 已是键名），这一版重新解析时可能只拿到
+  // 归一化前的字段。对不上就直接按位置算，别拿 NaN 去污染 at。
+  const offset = Array.isArray(spec.at) ? spec.at : [0, 0]
   const gap = finiteNumber(spec.gap) ? spec.gap : 0
   const target = [
     hostFace.c[0] + hostFace.u[0] * offset[0] + hostFace.v[0] * offset[1] + hostFace.n[0] * gap,
@@ -1730,9 +1774,10 @@ function placePart(part, host, spec) {
 /** 落位需要的旋转：让这件的 face 法线朝宿主的面（反平行），绕面内法向不转。 */
 function orientTo(part, host, spec) {
   const hostFace = faceWorld(host, spec.on)
-  const localNormal = FACE_DEFS[spec.face].n
+  const ownDef = FACE_DEFS[spec.face]
+  if (!hostFace || !ownDef) return part.rot || [0, 0, 0]
   const want = [-hostFace.n[0], -hostFace.n[1], -hostFace.n[2]]
-  const matrix = rotationBetween(localNormal, want)
+  const matrix = rotationBetween(ownDef.n, want)
   part.rot = eulerOf(matrix)
   return part.rot
 }
@@ -1771,7 +1816,7 @@ function projectRadius(box, axis) {
  * 返回 null 表示分开；否则返回最小重叠量（越小越是「刚好贴上」）。
  * 比纯 AABB 强得多——转 45° 的零件不会因为包围盒变化就误报。
  */
-function obbPenetration(A, B) {
+function obbBoxPenetration(A, B) {
   const axes = []
   for (const axis of A.a) axes.push(axis)
   for (const axis of B.a) axes.push(axis)
@@ -1795,9 +1840,190 @@ const TILT_TOL = 1.5
 const CLASH_TOL = 0.6
 const MESH_GAP_TOL = 0.12
 
+/**
+ * 圆盘类零件的「圆柱」真身：轴心、轴向、半径、半长。
+ * 齿轮、带轮、链轮、轴承这些其实是圆的，用外接方块去判穿模会把「轴穿过盘心」
+ * 这类正常配合报成几十毫米深的重叠——所以圆柱要按圆柱算。
+ */
+const DISC_SHAPES = ['gear', 'helical', 'herringbone', 'bevel', 'sprocket', 'pulley', 'ratchet', 'geneva', 'bearing', 'cylinder', 'rod', 'sleeve', 'cam', 'cone', 'capsule', 'spring', 'worm', 'screw']
+
 /** 零件的轴：本地 +Z 旋转到世界，归一化。 */
 function axisOfPart(part) {
   return applyMatrix(rotationMatrix(part.rot || [0, 0, 0]), [0, 0, 1])
+}
+
+/**
+ * 这件零件上「能穿过东西的孔」：世界坐标下的轴心线 + 半径。
+ *
+ * 轴穿孔是机械里最普遍的配合，而 OBB / 圆柱判定都把零件当实心的，于是
+ * 「⌀20 的轴穿过 ⌀22 的孔」会被算成 60 mm 的重叠。有了这份孔表，检查器
+ * 就能认出「这根轴是从孔里穿过去的」，而不是报一场不存在的穿模。
+ *
+ * 只收**通孔**（through）与轴向零件的中心孔（part.hole）。
+ */
+function holesOf(part) {
+  const out = []
+  if (!part || !Array.isArray(part.extent)) return out
+  const rotation = rotationMatrix(part.rot || [0, 0, 0])
+  const at = part.at || [0, 0, 0]
+  const axis = applyMatrix(rotation, [0, 0, 1])
+  // 轴向零件（齿轮/带轮/轴承/衬套…）：part.hole 就是那圈中心孔。
+  if (part.hole && part.hole > 0) {
+    out.push({ c: at.slice(), axis, radius: part.hole / 2 })
+  }
+  // 平板类：顶面上每个通孔都是一条沿本地 +Z 的通道。
+  for (const feature of part.features || []) {
+    if (feature.derived) continue
+    if (feature.kind !== 'bore' && feature.kind !== 'tap') continue
+    if (feature.through === false) continue
+    // 轴向零件的「中心孔」已经在上面记过了（sleeve 会补一条 bore 特征），别记两次。
+    if (part.hole && Math.abs((feature.dia || 0) - part.hole) < 1e-6 && Math.hypot(feature.at[0], feature.at[1]) < 1e-6) continue
+    const offset = applyMatrix(rotation, [feature.at[0], feature.at[1], 0])
+    out.push({
+      c: [at[0] + offset[0], at[1] + offset[1], at[2] + offset[2]],
+      axis,
+      radius: feature.dia / 2,
+    })
+  }
+  return out
+}
+
+/** 这件零件像不像「一根轴」：能穿进孔里的那种细长件。 */
+const SHAFT_SHAPES = ['cylinder', 'rod', 'screw', 'worm']
+
+/**
+ * Q 是不是从 P 的某个孔里穿过去的？
+ * 要求：两轴平行、Q 的轴心线落在孔口以内、Q 比孔细。
+ */
+function fitsThroughHole(Q, P) {
+  if (!SHAFT_SHAPES.includes(Q.shape)) return null
+  const qAxis = axisOfPart(Q)
+  const qRadius = Q.extent[0] / 2
+  for (const hole of holesOf(P)) {
+    const dot = Math.abs(dot3(qAxis, hole.axis))
+    if (dot < 0.995) continue
+    // Q 的轴心线到孔轴心线的垂直距离
+    const d = [Q.at[0] - hole.c[0], Q.at[1] - hole.c[1], Q.at[2] - hole.c[2]]
+    const along = dot3(d, hole.axis)
+    const perp = [d[0] - along * hole.axis[0], d[1] - along * hole.axis[1], d[2] - along * hole.axis[2]]
+    const off = Math.hypot(perp[0], perp[1], perp[2])
+    // 轴要真的穿过去：偏移 + 自身半径不能顶到孔壁。
+    if (off + qRadius > hole.radius + 0.5) continue
+    return { hole, radius: hole.radius }
+  }
+  return null
+}
+
+function discOf(part) {
+  if (!DISC_SHAPES.includes(part.shape)) return null
+  const axis = axisOfPart(part)
+  // 半径取包围盒在轴向上的两个分量（轴向 = extent[2]）。
+  const radius = Math.max(part.extent[0], part.extent[1]) / 2
+  return { c: part.at || [0, 0, 0], axis, radius, half: part.extent[2] / 2 }
+}
+
+/**
+ * 圆柱 vs OBB 的穿透深度。
+ *
+ * 思路：把 OBB 投影到「垂直于轴」的平面上看成一个凸多边形，圆柱在那个平面上是个圆。
+ * 圆和凸多边形分离 ⟺ 圆心到某条边的距离 > 半径，或者圆心在某条边的外侧投影之外。
+ * 轴向则单独比一次区间。两者都不分离才算相交，深度取两个方向里较小的那个。
+ */
+function cylinderObbPenetration(cyl, box) {
+  const axis = cyl.axis
+  // 建一组垂直于轴的正交基 (u, v)
+  const seed = Math.abs(axis[2]) > 0.9 ? [1, 0, 0] : [0, 0, 1]
+  const u = normalize3(cross3(axis, seed))
+  const v = cross3(axis, u)
+  const flat = (point) => [dot3(point, u), dot3(point, v)]
+  const c2 = flat(cyl.c)
+  const b2 = flat(box.c)
+
+  // OBB 在 (u,v) 平面上的四个角（取三条盒子轴在平面上的投影长度）
+  const halfU = box.h[0] * Math.abs(dot3(u, box.a[0])) + box.h[1] * Math.abs(dot3(u, box.a[1])) + box.h[2] * Math.abs(dot3(u, box.a[2]))
+  const halfV = box.h[0] * Math.abs(dot3(v, box.a[0])) + box.h[1] * Math.abs(dot3(v, box.a[1])) + box.h[2] * Math.abs(dot3(v, box.a[2]))
+  const corners = [
+    [b2[0] - halfU, b2[1] - halfV],
+    [b2[0] + halfU, b2[1] - halfV],
+    [b2[0] + halfU, b2[1] + halfV],
+    [b2[0] - halfU, b2[1] + halfV],
+  ]
+  // 平面内：点到多边形的最近距离（不分离则返回「穿进去多深」）
+  let planar = Infinity
+  const inside = (point) => {
+    for (let index = 0; index < 4; index += 1) {
+      const a = corners[index]
+      const b = corners[(index + 1) % 4]
+      // 逆时针的边，左侧为内
+      if ((b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0]) < 0) return false
+    }
+    return true
+  }
+  if (inside(c2)) {
+    // 圆心在多边形里：深度 = 圆到最近边的距离 + 半径
+    for (let index = 0; index < 4; index += 1) {
+      const a = corners[index]
+      const b = corners[(index + 1) % 4]
+      const ex = b[0] - a[0]
+      const ey = b[1] - a[1]
+      const length = Math.hypot(ex, ey) || 1
+      const distance = Math.abs(ex * (c2[1] - a[1]) - ey * (c2[0] - a[0])) / length
+      planar = Math.min(planar, distance + cyl.radius)
+    }
+  } else {
+    // 圆心在外面：最近边距离 vs 半径
+    let nearest = Infinity
+    for (let index = 0; index < 4; index += 1) {
+      const a = corners[index]
+      const b = corners[(index + 1) % 4]
+      const ex = b[0] - a[0]
+      const ey = b[1] - a[1]
+      const lengthSq = ex * ex + ey * ey || 1
+      let t = ((c2[0] - a[0]) * ex + (c2[1] - a[1]) * ey) / lengthSq
+      t = t < 0 ? 0 : t > 1 ? 1 : t
+      nearest = Math.min(nearest, Math.hypot(c2[0] - (a[0] + t * ex), c2[1] - (a[1] + t * ey)))
+    }
+    planar = cyl.radius - nearest
+    if (planar <= 0) return null
+  }
+
+  // 轴向：圆柱区间与盒子在该轴上的投影区间
+  const alongCyl = dot3(box.c, axis) - dot3(cyl.c, axis)
+  const alongBox = projectRadius(box, axis)
+  const axial = cyl.half + alongBox - Math.abs(alongCyl)
+  if (axial <= 0) return null
+  return Math.min(planar, axial)
+}
+
+/**
+ * 两件之间的穿透深度。圆盘按圆柱算，其它按 OBB。
+ * 返回 null 表示分开；否则返回最小重叠量（越小越是「刚好贴上」）。
+ * 比纯 AABB 强得多——转 45° 的零件不会因为包围盒变化就误报。
+ */
+function obbPenetration(A, B) {
+  // A/B 可能是 obbOf() 的结果，也可能是零件本身（带 shape）。调用方传零件更自然。
+  const discA = A && A.shape ? discOf(A) : null
+  const discB = B && B.shape ? discOf(B) : null
+  const boxA = A && A.shape ? obbOf(A) : A
+  const boxB = B && B.shape ? obbOf(B) : B
+  if (discA && discB) {
+    // 两个圆盘：按两段圆柱算（轴平行时区间法，不平行就用包围球兜底）
+    const dot = Math.abs(dot3(discA.axis, discB.axis))
+    if (dot > 0.999) {
+      const d = [discB.c[0] - discA.c[0], discB.c[1] - discA.c[1], discB.c[2] - discA.c[2]]
+      const along = dot3(d, discA.axis)
+      const perp = [d[0] - along * discA.axis[0], d[1] - along * discA.axis[1], d[2] - along * discA.axis[2]]
+      const gap = Math.hypot(perp[0], perp[1], perp[2])
+      const radial = discA.radius + discB.radius - gap
+      const axial = discA.half + discB.half - Math.abs(along)
+      if (radial <= 0 || axial <= 0) return null
+      return Math.min(radial, axial)
+    }
+    return obbBoxPenetration(boxA, boxB)
+  }
+  if (discA) return cylinderObbPenetration(discA, boxB)
+  if (discB) return cylinderObbPenetration(discB, boxA)
+  return obbBoxPenetration(boxA, boxB)
 }
 
 /**
@@ -1834,9 +2060,34 @@ function inspectBoard(board, options) {
     if (a && b) allied.add(pairKey(a, b))
   }
 
+  /**
+   * 回转件套在轴上：齿轮 / 带轮 / 轴承没写内孔时，几何上确实是「实心盘被轴贯穿」，
+   * 但那句台词在装配里几乎必然是「这轮子该有个孔」。所以这种情况不报穿模，
+   * 改报一条更具体、更可改的提示——让模型补 features 而不是挪位置。
+   */
+  const ROTARY = ['gear', 'helical', 'herringbone', 'bevel', 'sprocket', 'pulley', 'ratchet', 'geneva', 'bearing']
+  const isShaftLike = (part) => part.shape === 'cylinder' || part.shape === 'rod' || part.shape === 'screw' || part.shape === 'worm'
+  function coaxialPair(a, b) {
+    const disc = ROTARY.includes(a.shape) ? a : ROTARY.includes(b.shape) ? b : null
+    const shaft = disc === a ? b : a
+    if (!disc || !isShaftLike(shaft)) return null
+    if (disc.hole) return null
+    const A = axisOfPart(disc)
+    const B = axisOfPart(shaft)
+    const dot = Math.abs(dot3(A, B))
+    if (dot < 0.995) return null
+    const d = [shaft.at[0] - disc.at[0], shaft.at[1] - disc.at[1], shaft.at[2] - disc.at[2]]
+    const along = dot3(d, A)
+    const perp = [d[0] - along * A[0], d[1] - along * A[1], d[2] - along * A[2]]
+    // 轴的半径范围内就算「套在轴上」。
+    if (Math.hypot(perp[0], perp[1], perp[2]) > shaft.extent[0] / 2 + 1) return null
+    return { disc, shaft }
+  }
+
   const boxes = parts.map((part) => ({ part, box: obbOf(part) })).filter((entry) => !entry.part.hidden)
 
   // ---- 穿模 ---------------------------------------------------------------
+  const missingBore = []
   for (let i = 0; i < boxes.length; i += 1) {
     for (let j = i + 1; j < boxes.length; j += 1) {
       const a = boxes[i]
@@ -1845,8 +2096,23 @@ function inspectBoard(board, options) {
       // 先粗筛：中心距大于两个外接球半径之和就一定分开。
       const reach = Math.hypot(...a.box.h) + Math.hypot(...b.box.h)
       if (distance(a.box.c, b.box.c) > reach) continue
-      const depth = obbPenetration(a.box, b.box)
+      // 传零件（不是盒子）：圆盘类要按圆柱判，否则「轴穿过齿轮中心」会报成几十毫米的重叠。
+      const depth = obbPenetration(a.part, b.part)
       if (depth === null || depth <= clashTol) continue
+      // 轴穿孔：这是机械里最普遍的配合，不是穿模。两个方向都试（谁穿谁都可能）。
+      if (fitsThroughHole(a.part, b.part) || fitsThroughHole(b.part, a.part)) continue
+      const pair = coaxialPair(a.part, b.part)
+      if (pair) {
+        // 机械上它就是「轮子套在轴上」，缺的是那圈内孔。这比「挪开」更接近真问题。
+        missingBore.push({
+          code: 'bore',
+          level: 'warn',
+          parts: [pair.disc.id, pair.shaft.id],
+          message: `${labelOf(pair.disc)} 套在 ${labelOf(pair.shaft)} 上，但这件没有内孔`,
+          hint: `给 ${pair.disc.id} 加 features:[{kind:"bore", dia:轴径}]（建议 ⌀${Math.round(pair.shaft.extent[0])}），或用 insert 声明压配`,
+        })
+        continue
+      }
       issues.push({
         code: 'clash',
         level: 'error',
@@ -1973,15 +2239,18 @@ function inspectBoard(board, options) {
     }
   }
 
-  const tally = (code) => issues.filter((issue) => issue.code === code).length
+  // 缺内孔那条排在最前面：它比「挪开」更接近真问题，也最容易改。
+  const all = missingBore.concat(issues)
+  const tally = (code) => all.filter((issue) => issue.code === code).length
   const counts = {
     parts: parts.length,
+    bore: tally('bore'),
     clash: tally('clash'),
     tilt: tally('tilt'),
     axis: tally('axis'),
     fit: tally('fit'),
   }
-  return { ok: true, counts, issues }
+  return { ok: true, counts, issues: all }
 }
 
 /**

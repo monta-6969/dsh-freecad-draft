@@ -890,8 +890,9 @@ export function apply(ctx, rawConfig) {
     name: 'draft_check',
     description: [
       '检查这块板装得对不对，只读不改板：穿模（两件没声明关系的零件撞在一起）、',
-      '摆放角度（轴类零件的轴偏了）、传动的两根轴不平行（带/链要求平行）、该贴的没贴住。',
-      '摘要里那一行「检查：」是它的简版；要逐条原因和改法就调它。',
+      '缺内孔（齿轮/轴承套在轴上却没给中心孔）、摆放角度（轴类零件的轴偏了）、',
+      '传动的两根轴不平行（带/链要求平行）、该贴的没贴住。',
+      '轴穿过孔、镶套压配、齿轮啮合这些正常配合不会被报成穿模。摘要里那一行「检查：」是简版。',
     ].join(''),
     parameters: {
       type: 'object',
@@ -900,8 +901,8 @@ export function apply(ctx, rawConfig) {
         rev: { type: 'number', description: '检查哪一版；不给就是最新一版。' },
         code: {
           type: 'string',
-          enum: ['all', 'clash', 'tilt', 'axis', 'fit'],
-          description: '只看某一类：穿模 / 角度 / 轴 / 贴合。默认全看。',
+          enum: ['all', 'clash', 'bore', 'tilt', 'axis', 'fit'],
+          description: '只看某一类：穿模 / 缺内孔 / 角度 / 轴 / 贴合。默认全看。',
         },
       },
     },
@@ -942,7 +943,8 @@ export function apply(ctx, rawConfig) {
         } else {
           lines.push(`查出 ${issues.length} 处：`)
           for (const issue of issues) {
-            const tag = { clash: '穿模', tilt: '角度', axis: '轴', fit: '贴合' }[issue.code] || issue.code
+            const tag =
+              { clash: '穿模', bore: '缺内孔', tilt: '角度', axis: '轴', fit: '贴合' }[issue.code] || issue.code
             lines.push(` ${tag} · ${issue.message}`)
             if (issue.hint) lines.push(`   改法：${issue.hint}`)
           }

@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
 import { applyEdits, compileBoard, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard } from './core.js'
-import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor } from './host.js'
+import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText } from './host.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
@@ -1335,6 +1335,184 @@ test('检查结果会出现在摘要里，模型不用专门调一次才知道',
   // 干净的板不该多出这一行。
   const clean = build({ parts: [{ id: 'a', shape: 'box', dims: [40, 40, 40], at: [0, 0, 20] }] })
   assert.doesNotMatch(digestText(clean.board), /检查：/)
+})
+
+// ---------------------------------------------------------------------------
+// 回归：这一轮查出来的六个真 bug
+// ---------------------------------------------------------------------------
+
+test('回归：落位过的板能再吃回去（增量编辑第二版不会把面名当宿主）', () => {
+  // 旧版把归一化后的 {on:"top", hostId:"base"} 当成裸输入再解析一遍，
+  // 于是 "top" 被当成宿主 id，整块板直接失败——最普通的「再改一版」都走不通。
+  const first = build({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [100, 100, 10], at: [0, 0, 5] },
+      { id: 'post', shape: 'cylinder', dims: [20, 40], place: { on: 'base/top' } },
+    ],
+  })
+  const edited = applyEdits(first.board, { parts: [{ id: 'cap', shape: 'plate', dims: [60, 60, 6], place: { on: 'post/top' } }] })
+  assert.equal(edited.ok, true)
+  const second = normalize(edited.spec)
+  assert.equal(second.ok, true, second.ok ? '' : JSON.stringify(second.error))
+  // 位置要重新算一遍，不能带着上一版的旧坐标。
+  assert.equal(second.board.parts[1].at[2], 30)
+  assert.equal(second.board.parts[1].place.on, 'top', '宿主那个面不能被自己的面顶掉')
+  assert.equal(second.board.parts[1].place.face, 'bottom')
+  assert.equal(second.board.parts[2].at[2], 50 + 3, '盖板贴在立柱顶面（z=50）上')
+  // 只改标题这种最轻的编辑也必须能过。
+  const retitled = normalize(applyEdits(first.board, { title: '改个名' }).spec)
+  assert.equal(retitled.ok, true, retitled.ok ? '' : JSON.stringify(retitled.error))
+})
+
+test('回归：.draftboard 存盘再读回，落位不能丢', () => {
+  const source = build({
+    params: { m: 2 },
+    parts: [
+      { id: 'base', shape: 'plate', dims: [100, 100, 10], at: [0, 0, 5] },
+      { id: 'p', shape: 'cylinder', dims: [20, 30], place: { on: 'base/top' } },
+    ],
+  }).board
+  const reread = normalize(JSON.parse(draftFileText(source)), { maxParts: 0 })
+  assert.equal(reread.ok, true, reread.ok ? '' : JSON.stringify(reread.error))
+  // 底板顶面 z=10，圆柱高 30 → 中心 10+15。
+  assert.equal(reread.board.parts[1].at[2], 25)
+})
+
+test('回归：显式给了尺寸就不再被上一版的算式顶掉', () => {
+  const first = build({ params: { m: 2, z: 20 }, parts: [{ id: 'g', shape: 'gear', dims: ['m*z', 12], teeth: 'z' }] })
+  assert.equal(first.board.parts[0].dims[0], 40)
+  // 用户明确要 999：这就是他要的，旧的 "m*z" 不该把它顶回 40。
+  const edited = applyEdits(first.board, { parts: [{ id: 'g', dims: [999, 12] }] })
+  const board = normalize(edited.spec).board
+  assert.equal(board.parts[0].dims[0], 999)
+  // 但齿数没被碰过，仍然跟着参数走。
+  const tweaked = normalize(applyEdits(board, { params: { z: 30 } }).spec).board
+  assert.equal(tweaked.parts[0].teeth, 30, '没被显式改过的字段继续跟参数')
+  assert.equal(tweaked.parts[0].dims[0], 999, '显式给过的尺寸不回头')
+})
+
+test('回归：place.at 也能参数化', () => {
+  const { board } = build({
+    params: { off: 30 },
+    parts: [
+      { id: 'base', shape: 'plate', dims: [100, 100, 10], at: [0, 0, 5] },
+      { id: 'a', shape: 'cylinder', dims: [20, 30], place: { on: 'base/top', at: ['off', 0] } },
+    ],
+  })
+  assert.equal(board.parts[1].at[0], 30)
+})
+
+test('回归：place 只给 host 不给 face 不该崩', () => {
+  // 面名留空会让 FACE_DEFS[''] 变成 undefined 一路崩进 orientTo。
+  const { board } = build({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [100, 100, 10], at: [0, 0, 5] },
+      { id: 'a', shape: 'cylinder', dims: [20, 30], place: { host: 'base' } },
+    ],
+  })
+  assert.equal(board.parts[1].place.on, 'top', '只给 host 时默认顶面')
+  assert.equal(board.parts[1].at[2], 25)
+})
+
+test('回归：右栏预览的 state 带全了新字段，渲染结果与服务端一致', () => {
+  const board = build({
+    parts: [
+      { id: 'h', shape: 'helical', dims: [120, 40], teeth: 20, helix: 35, at: [0, 0, 0] },
+      { id: 'base', shape: 'plate', dims: [100, 100, 10], at: [0, 0, 60] },
+      { id: 'p', shape: 'cylinder', dims: [20, 30], place: { on: 'base/top' } },
+    ],
+  }).board
+  const state = boardState(board, { dir: '', digest: '', render: '', current: '', history: '' }, [])
+  assert.equal(state.parts[0].helix, 35, '螺旋角必须透传，否则预览画的是直齿')
+  assert.ok(state.parts[2].place, '落位信息要透传')
+  assert.equal(state.parts[1].oblique, false)
+  // 浏览器就是拿 state.parts 重建几何的，两边必须完全一致。
+  const rebuilt = compileBoard({ parts: state.parts, links: state.links })
+
+  const phaseOf = (compiled, index) => {
+    const verts = compiled.parts[index].verts
+    const zs = Array.from(new Set(verts.map((v) => Math.round(v[2] * 1e6) / 1e6))).sort((a, b) => a - b)
+    const ring = (z) => verts.filter((v) => Math.abs(v[2] - z) < 1e-6).sort((a, b) => Math.hypot(b[0], b[1]) - Math.hypot(a[0], a[1]))
+    const a = ring(zs[0])[0]
+    const b = ring(zs[zs.length - 1])[0]
+    return Math.atan2(b[1], b[0]) - Math.atan2(a[1], a[0])
+  }
+  const want = phaseOf(compileBoard(board), 0)
+  const got = phaseOf(rebuilt, 0)
+  assert.ok(Math.abs(want - got) < 1e-6, `服务端 ${want.toFixed(4)} vs 预览 ${got.toFixed(4)}：预览和模型看到的图必须一样`)
+})
+
+test('回归：轴穿过孔是正常配合，不是穿模', () => {
+  // 最普遍的装配。旧版按实心圆盘算，⌀20 的轴穿 ⌀22 的孔报成 60mm 重叠。
+  for (const shape of ['gear', 'pulley', 'sprocket', 'bearing']) {
+    const { board } = build({
+      parts: [
+        { id: 'shaft', shape: 'rod', dims: [20, 200], at: [0, 0, 0] },
+        { id: 'p', shape, dims: [100, 26], at: [0, 0, 0], features: [{ kind: 'bore', dia: 22 }] },
+      ],
+    })
+    assert.equal(inspectBoard(board).counts.clash, 0, `${shape} 套在轴上不该报穿模`)
+  }
+  // 平板上的通孔也是。
+  const plate = build({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [120, 80, 20], at: [0, 0, 10], features: [{ kind: 'bore', dia: 26 }] },
+      { id: 'pin', shape: 'rod', dims: [20, 200], at: [0, 0, 10] },
+    ],
+  })
+  assert.equal(inspectBoard(plate.board).counts.clash, 0)
+
+  // 但轴比孔粗就该报——那不是配合，是撞。
+  const tooThick = build({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [120, 80, 20], at: [0, 0, 10], features: [{ kind: 'bore', dia: 10 }] },
+      { id: 'pin', shape: 'rod', dims: [26, 200], at: [0, 0, 10] },
+    ],
+  })
+  assert.equal(inspectBoard(tooThick.board).counts.clash, 1, '⌀26 的轴穿 ⌀10 的孔必须报')
+
+  // 轴心线歪出孔口：轴没穿进孔里，而是戳在实心板上 → 该报。
+  const offAxis = build({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [120, 80, 20], at: [0, 0, 10], features: [{ kind: 'bore', dia: 26 }] },
+      { id: 'pin', shape: 'rod', dims: [20, 200], at: [40, 0, 10] },
+    ],
+  })
+  assert.equal(inspectBoard(offAxis.board).counts.clash, 1, '轴偏出孔口就是戳在板里，必须报')
+})
+
+test('回归：齿轮套在轴上却没给内孔，提示补孔而不是让挪位置', () => {
+  const { board } = build({
+    parts: [
+      { id: 'shaft', shape: 'rod', dims: [20, 200], at: [0, 0, 0] },
+      { id: 'g', shape: 'gear', dims: [100, 14], teeth: 20, at: [0, 0, 0] },
+    ],
+  })
+  const report = inspectBoard(board)
+  assert.equal(report.counts.bore, 1, '这是「缺内孔」，该单独归类')
+  assert.equal(report.counts.clash, 0, '不要同时报成穿模')
+  assert.match(report.issues[0].message, /没有内孔/)
+  assert.match(report.issues[0].hint, /bore/)
+})
+
+test('回归：圆盘类按圆柱判，不按外接方块', () => {
+  // 两个齿轮并排但不接触：外接方块会算出重叠，圆柱不会。
+  const { board } = build({
+    parts: [
+      { id: 'g1', shape: 'gear', dims: [100, 14], teeth: 20, at: [0, 0, 0], features: [{ kind: 'bore', dia: 10 }] },
+      { id: 'g2', shape: 'gear', dims: [100, 14], teeth: 20, at: [110, 0, 0], features: [{ kind: 'bore', dia: 10 }] },
+    ],
+  })
+  // 半径各 50，中心距 110 > 100，本来就不该有接触。
+  assert.equal(inspectBoard(board).counts.clash, 0)
+  // 挪近到真的重合：露出的齿会互相插进去。
+  const meshing = build({
+    parts: [
+      { id: 'g1', shape: 'gear', dims: [100, 14], teeth: 20, at: [0, 0, 0], features: [{ kind: 'bore', dia: 10 }] },
+      { id: 'g2', shape: 'gear', dims: [100, 14], teeth: 20, at: [50, 0, 0], features: [{ kind: 'bore', dia: 10 }] },
+    ],
+  })
+  assert.equal(inspectBoard(meshing.board).counts.clash, 1, '重叠一半必须报')
 })
 
 test('隐藏一层：几何被跳过，但零件下标不变', () => {
