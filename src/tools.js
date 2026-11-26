@@ -12,7 +12,10 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import {
   adoptLegacyBoard,
+  authorshipText,
   boardDirFor,
+  cameraOf,
+  describeView,
   digestText,
   draftFileText,
   draftSlug,
@@ -21,7 +24,9 @@ import {
   readBoard,
   readRevision,
   renderPng,
+  renderView,
   resolveBoardDir,
+  withBoardLock,
   writeBoard,
   writeDigest,
   writeDraftFile,
@@ -32,12 +37,17 @@ import {
   LEVEL_LABEL,
   MECH_KINDS,
   normalize,
+  roleFilterOf,
+  ROLE_KEYS,
+  ROLES,
   SHAPE_HINT,
   SHAPE_NAMES,
   summarize,
 } from './core.js'
 
 export const name = 'draft-tools'
+// 只硬依赖 tools。subagents 用 ctx.get 按需取：没有它照样画草稿，只是没法把子代理
+// 归到树根那块板上（退回「一个会话一块板」的老行为）。
 export const inject = ['tools']
 
 const DEFAULTS = {
@@ -237,9 +247,15 @@ const DRAFT_DESCRIPTION = [
   '不确定某个机构该怎么写，先调 draft_mech（常用机构目录：画法、参数、传动比）。',
   '要整块重画（换方案）必须 reset:true，否则新零件会追加到旧板后面。',
   '改完的摘要里会列出「传动」「未接」：前者说明这版传得动不动，后者是下一版该补的连接点。画板在右下角实时更新；同样的图另存为 PNG 与 Markdown，没有这个工具的代理也能读到。',
+  '多智能体协作时，子代理画的每一笔都落到**这棵子代理树的根会话**那块板上（不是子代理自己名下），摘要里「作者：」标出是谁画的——所以主代理 draft_peek 就能回读整队人的进度，用户右栏看到的也是同一块板。',
 ].join('')
 
-const PEEK_DESCRIPTION = '读回草稿板的摘要（默认最新一版；给 rev 看历史版本）。show_image=true 时附一张渲染图。不改变板。'
+const PEEK_DESCRIPTION = [
+  '读回草稿板的摘要（默认最新一版；给 rev 看历史版本）。不改变板。',
+  'show_image=true 附一张渲染图；用 view 换个视角（iso/front/side/top，或 custom + yaw/pitch），',
+  '用 hide/show 指定这一张图上要藏起哪些分层（shell 壳 / fix 固定 / drive 传动 / act 执行）——',
+  '适合核查「传动链是不是真的接上了」「只看执行机构长什么样」。',
+].join('')
 
 const FEATURE_SCHEMA = {
   type: 'object',
@@ -271,14 +287,90 @@ export function apply(ctx, rawConfig) {
   const options = optionsOf(rawConfig)
   const root = resolveBoardDir(options)
 
+  const subagents = () => {
+    try {
+      return typeof ctx.get === 'function' ? ctx.get('subagents') : undefined
+    } catch {
+      return undefined
+    }
+  }
+
   /**
-   * 一个对话一块板：工具只写自己这个会话的文件夹。
+   * 这块板属于谁：**子代理树的根**，不是调用者自己。
+   *
+   * 一个会话可能派出一堆子代理并行画图。以前 `exec.agent.id` 直接用调用者的会话号做板名，
+   * 于是子代理画的板落进自己的文件夹里——主代理的 `draft_peek` 读不到，用户在右栏也
+   * 等不来那条 SSE。现在统一落到树根那块板上，子代理的每一笔都算进同一个对话，谁画的
+   * 记在 contributors 里。
+   *
+   * 取不到树根（没装 subagents、调用者不是活代理、普通 fork 出来的独立树）就退回调用者自己，
+   * 行为和以前一样。
+   */
+  const ownerOf = (exec) => {
+    const agent = exec && exec.agent
+    const selfId = agent && agent.id ? String(agent.id) : ''
+    const service = subagents()
+    if (service && agent && typeof service.rootOf === 'function') {
+      try {
+        const treeRoot = service.rootOf(agent)
+        const rootId = treeRoot && treeRoot.id ? String(treeRoot.id) : ''
+        if (rootId) return { sessionId: rootId, selfId, isRoot: rootId === selfId, agent, service }
+      } catch {
+        /* 不是被管理的子代理树（或已不在世）：退回调用者自己 */
+      }
+    }
+    return { sessionId: selfId, selfId, isRoot: true, agent, service: undefined }
+  }
+
+  /** 子代理的模型名（如 reviewer/checker）；取不到就退回会话号。 */
+  const nameOf = (owner) => {
+    if (!owner || !owner.agent || owner.isRoot) return ''
+    const service = owner.service
+    if (service && typeof service.namesOf === 'function') {
+      try {
+        const names = service.namesOf(owner.agent)
+        if (names && typeof names.self === 'string' && names.self.trim()) return names.self.trim()
+      } catch {
+        /* 名字只是锦上添花，拿不到就算了 */
+      }
+    }
+    return ''
+  }
+
+  /**
+   * 一个对话一块板：工具只写自己这棵会话树的文件夹。
    * 没有会话身份（比如测试或脚本直接调）就落到 local 那间房。
    */
   const boardOf = async (exec) => {
     await adoptLegacyBoard(root)
-    const id = exec && exec.agent && exec.agent.id ? String(exec.agent.id) : ''
-    return boardDirFor(root, id)
+    const owner = ownerOf(exec)
+    return { dir: boardDirFor(root, owner.sessionId), owner }
+  }
+
+  /**
+   * 把这一笔记进 contributors：同一个子代理只留一条，名字/会话号都写上。
+   * 主代理自己画的不记——否则每块板都会多一行「作者：lead」，白占摘要。
+   *
+   * 名单要接着**上一版**往下记：normalize() 每次给的都是干净的新板，不从 previous 抄一遍
+   * 就会把先前那些子代理的署名全丢掉。
+   */
+  const noteContributor = (board, owner, previous) => {
+    const before = previous && Array.isArray(previous.contributors) ? previous.contributors : []
+    const existing = before.filter((item) => item && typeof item === 'object')
+    const selfId = owner && owner.selfId ? owner.selfId : ''
+    const isRoot = !owner || owner.isRoot
+    if (isRoot || !selfId) {
+      board.contributors = existing
+      delete board.author
+      return board
+    }
+    const name = nameOf(owner)
+    const entry = { sessionId: selfId, name: name || selfId }
+    const kept = existing.filter((item) => item.sessionId !== selfId)
+    kept.push(entry)
+    board.contributors = kept
+    board.author = entry
+    return board
   }
 
   const draftOutput = {
@@ -417,7 +509,10 @@ export function apply(ctx, rawConfig) {
     timeoutMs: 20000,
     async execute(args, exec) {
       try {
-        const dir = await boardOf(exec)
+        const target = await boardOf(exec)
+        const dir = target.dir
+        // 同一块板可能被主代理和几个子代理同时改：读—算—写整段串起来，别互相抹掉。
+        return await withBoardLock(dir, async () => {
         const previous = await readBoard(dir)
         const edited = applyEdits(previous, args)
         if (!edited.ok) return errorValue(edited.error)
@@ -436,7 +531,9 @@ export function apply(ctx, rawConfig) {
         const board = normalized.board
         board.rev = (previous && Number.isInteger(previous.rev) ? previous.rev : 0) + 1
         board.updatedAt = new Date().toISOString()
-        board.sessionId = exec && exec.agent ? String(exec.agent.id) : undefined
+        // 板属于树根那个对话；作者单独记，主代理能看出这一笔是谁加的。
+        board.sessionId = target.owner.sessionId || undefined
+        noteContributor(board, target.owner, previous)
         board.warnings = edited.warnings.concat(normalized.warnings)
 
         // 私有格式文件（.draftboard）：写进用户工作区的 drafts/，之后每一版原地覆盖。
@@ -502,6 +599,7 @@ export function apply(ctx, rawConfig) {
         if (image) value.image = image
         if (draftFile) value.file = draftFile
         return value
+        })
       } catch (error) {
         return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
       }
@@ -516,7 +614,24 @@ export function apply(ctx, rawConfig) {
       additionalProperties: false,
       properties: {
         rev: { type: 'number', description: '要回看的版本号；不给就是最新一版。' },
-        show_image: { type: 'boolean', description: '同时给一张渲染图。' },
+        show_image: { type: 'boolean', description: '同时给一张渲染图（按下面 view/hide 的条件现算）。' },
+        view: {
+          type: 'string',
+          enum: ['iso', 'front', 'side', 'top', 'custom'],
+          description: '要看的视角：iso 等轴 / front 正视 / side 侧视 / top 俯视；custom 配 yaw+pitch。默认板自己存的视角。',
+        },
+        yaw: { type: 'number', description: 'view:"custom" 时的偏航角（度），0 = 正对 +X。' },
+        pitch: { type: 'number', description: 'view:"custom" 时的俯仰角（度），+90 = 自顶向下。' },
+        hide: {
+          type: 'array',
+          items: { type: 'string', enum: ROLE_KEYS },
+          description: '出图时藏起这几层（shell/fix/drive/act），看剩下的。只影响这张图，不改板。',
+        },
+        show: {
+          type: 'array',
+          items: { type: 'string', enum: ROLE_KEYS },
+          description: '反过来：只画这几层。和 hide 一起给时先 hide 再按 show 收窄。',
+        },
       },
     },
     output: {
@@ -526,7 +641,11 @@ export function apply(ctx, rawConfig) {
           ok: { type: 'boolean' },
           rev: { type: 'number' },
           level: { type: 'number' },
+          count: { type: 'number' },
           digest: { type: 'string' },
+          view: { type: 'string' },
+          hidden: { type: 'array', items: { type: 'string' } },
+          author: { type: 'string' },
           empty: { type: 'boolean' },
           error: { type: 'object' },
         },
@@ -534,7 +653,14 @@ export function apply(ctx, rawConfig) {
       render(args, value) {
         if (!value || value.ok === false) return textValue(value)
         const text = value.empty ? '草稿板还是空的。' : String(value.digest || '')
-        const blocks = [{ type: 'text', text }]
+        const lines = [text]
+        // 说清「这张图是哪来的」：不看这些字，模型会以为自己看到的是整块板。
+        if (value.image && value.attachmentId) {
+          const bits = [`视角：${value.view}`]
+          bits.push(value.hidden && value.hidden.length ? `已藏：${value.hidden.join('、')}` : '全部层可见')
+          lines.push(`（这张图：${bits.join(' · ')}）`)
+        }
+        const blocks = [{ type: 'text', text: lines.join('\n') }]
         if (value.image && value.image.attachmentId) blocks.push({ type: 'image', attachment: value.image })
         return blocks
       },
@@ -543,7 +669,8 @@ export function apply(ctx, rawConfig) {
     timeoutMs: 15000,
     async execute(args, exec) {
       try {
-        const dir = await boardOf(exec)
+        const target = await boardOf(exec)
+        const dir = target.dir
         const wanted = args && Number.isInteger(args.rev) && args.rev > 0 ? args.rev : 0
         const board = wanted ? await readRevision(dir, wanted) : await readBoard(dir)
         if (!board) {
@@ -556,15 +683,35 @@ export function apply(ctx, rawConfig) {
         const paths = boardPaths(dir)
         const digest = digestText(board, paths)
         const summary = summarize(board)
+        const hidden = roleFilterOf({ hide: args && args.hide, show: args && args.show })
+        const camera = cameraOf({ view: args && args.view, yaw: args && args.yaw, pitch: args && args.pitch })
         let image
+        const storedCamera = board.view ? cameraOf({ view: board.view }) : undefined
+        let viewLabel = describeView(camera || storedCamera)
         if (args && args.show_image) {
           const attachments = ctx.get('attachments')
           if (attachments) {
+            // 只有「默认视角 + 不藏层」才配复用磁盘上那张现成的 rev 图；
+            // 只要动过视角或分层，就必须按条件现算——缓存里那张是另一回事。
+            const canReuse = !camera && hidden.size === 0
             let png
-            try {
-              png = await fs.readFile(`${paths.render}/rev-${board.rev}.png`)
-            } catch {
-              png = renderPng(board, { width: options.imageWidth, height: Math.round(options.imageWidth * 0.75) })
+            if (canReuse) {
+              try {
+                png = await fs.readFile(`${paths.render}/rev-${board.rev}.png`)
+              } catch {
+                png = undefined
+              }
+            }
+            if (!png) {
+              const rendered = renderView(board, {
+                view: args && args.view,
+                yaw: args && args.yaw,
+                pitch: args && args.pitch,
+                hidden,
+                width: options.imageWidth,
+              })
+              png = rendered.png
+              viewLabel = describeView(rendered.camera || storedCamera)
             }
             try {
               image = await attachments.saveImage({ data: png, mediaType: 'image/png', name: `draft-peek-${board.rev}.png` })
@@ -574,7 +721,13 @@ export function apply(ctx, rawConfig) {
           }
         }
         const value = { ok: true, rev: board.rev, level: summary.level, count: board.parts.length, digest }
-        if (image) value.image = image
+        if (image) {
+          value.image = image
+          value.view = viewLabel
+          value.hidden = [...hidden].map((key) => (ROLES[key] ? ROLES[key].label : key))
+        }
+        const author = authorshipText(board)
+        if (author) value.author = author
         return value
       } catch (error) {
         return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })

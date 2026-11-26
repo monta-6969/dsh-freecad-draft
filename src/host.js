@@ -257,6 +257,7 @@ import {
   fitTransform,
   hexToRgb,
   featuresText,
+  hideRoles,
   LEVEL_LABEL,
   linkReport,
   mechText,
@@ -389,6 +390,9 @@ export async function listBoards(root) {
       rev: Number.isInteger(board.rev) ? board.rev : 0,
       count: board.parts.length,
       updatedAt: board.updatedAt || '',
+      // 归属：子代理写的板记着作者，右栏据此把「谁画的」标出来。
+      author: board.author && typeof board.author === 'object' ? board.author : null,
+      contributors: Array.isArray(board.contributors) ? board.contributors : [],
     })
   }
   out.sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)))
@@ -406,6 +410,34 @@ export async function ensureDirs(dir) {
   await fs.mkdir(paths.history, { recursive: true })
   await fs.mkdir(paths.render, { recursive: true })
   return paths
+}
+
+/**
+ * 一块板同一时刻只让一个「读—改—写」进来。
+ *
+ * 一个对话一块板之后，这块板可能同时被主代理和几个子代理改（子代理的草稿会落到
+ * 树根那张板上）。工具本身是 in-process 的，所以一把进程内的串行锁就够了；
+ * 它挡的是「两个都读到 rev N、各自写成 rev N+1、后者把前者抹掉」这种丢更新。
+ */
+const boardLocks = new Map()
+
+export async function withBoardLock(dir, task) {
+  const key = path.resolve(dir)
+  const tail = boardLocks.get(key) || Promise.resolve()
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  const queued = tail.then(() => gate)
+  boardLocks.set(key, queued)
+  await tail
+  try {
+    return await task()
+  } finally {
+    release()
+    // 只有自己还是队尾时才清理，否则会把后面排队的链整条摘掉。
+    if (boardLocks.get(key) === queued) boardLocks.delete(key)
+  }
 }
 
 export async function readBoard(dir) {
@@ -523,6 +555,60 @@ export async function listRevisions(dir, limit) {
 
 const VIEW_LABEL = { iso: '等轴', front: '正视', side: '侧视', top: '俯视' }
 
+/**
+ * 服务端出图：按视角 + 藏起若干层渲染一块板。
+ *
+ * 分层隐藏复用内核的 `hideRoles`（给零件打 hidden 标记），所以「模型看到的图」和
+ * 「人在画板上点掉一层看到的图」走的是同一套几何代码——不会出现两套隐藏语义。
+ * 相机可以给预设视角名，也可以给 yaw/pitch 数字。
+ */
+export function renderView(board, options) {
+  const opts = options || {}
+  const camera = cameraOf(opts)
+  const hidden = opts.hidden instanceof Set ? opts.hidden : new Set(Array.isArray(opts.hidden) ? opts.hidden : [])
+  const source = hidden.size ? { ...board, parts: hideRoles(board.parts, hidden) } : board
+  const width = Math.max(64, Math.floor(opts.width || 720))
+  const height = Math.max(48, Math.floor(opts.height || Math.round(width * 0.75)))
+  const png = renderPng(source, { width, height, camera, background: opts.background, padding: opts.padding })
+  return { png, width, height, camera, hidden: [...hidden] }
+}
+
+/** 视角：先认预设名（iso/front/side/top），再认自定义 yaw/pitch。 */
+export function cameraOf(options) {
+  const opts = options || {}
+  const named = typeof opts.view === 'string' ? opts.view.trim().toLowerCase() : ''
+  if (named && VIEWS[named]) return VIEWS[named]
+  if (named === 'custom' || opts.yaw !== undefined || opts.pitch !== undefined) {
+    return {
+      yaw: Number.isFinite(opts.yaw) ? opts.yaw : 0,
+      pitch: Number.isFinite(opts.pitch) ? opts.pitch : 0,
+    }
+  }
+  return undefined
+}
+
+/** 「等轴 yaw−35 pitch32」这种人话，摘要和工具返回都用它。 */
+export function describeView(camera) {
+  if (!camera) return '默认视角'
+  const name = Object.keys(VIEWS).find((key) => VIEWS[key].yaw === camera.yaw && VIEWS[key].pitch === camera.pitch)
+  if (name) return `${VIEW_LABEL[name]}（${name}）`
+  return `yaw ${Math.round(camera.yaw)}° pitch ${Math.round(camera.pitch)}°`
+}
+
+/** 板是谁画的：主代理自己写的不提，子代理写的才标出来。 */
+export function authorshipText(board) {
+  const list = Array.isArray(board && board.contributors) ? board.contributors : []
+  if (list.length === 0) return ''
+  const names = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue
+    const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : ''
+    if (name && !names.includes(name)) names.push(name)
+  }
+  if (names.length === 0) return ''
+  return `${names.join('、')}（子代理）`
+}
+
 function pointText(at) {
   if (!Array.isArray(at)) return ''
   return `(${at.map((value) => Math.round(value * 10) / 10).join(',')})`
@@ -603,6 +689,9 @@ export function digestText(board, paths) {
     lines.push(`未定：${summary.low.map((item) => `${item.label} ${Math.round(item.confidence * 100)}%`).join('、')}`)
   }
   if (board.note) lines.push(`备注：${board.note}`)
+  // 子代理画的板：主代理回读到的是「谁画的」，不然它会以为是自己画的。
+  const authored = authorshipText(board)
+  if (authored) lines.push(`作者：${authored}`)
   if (board.workspaceFile) lines.push(`文件：${board.workspaceFile}`)
   if (Array.isArray(board.warnings) && board.warnings.length) {
     lines.push(`注意：${board.warnings.slice(0, 3).join('；')}${board.warnings.length > 3 ? ' …' : ''}`)

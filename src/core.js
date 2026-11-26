@@ -135,6 +135,38 @@ export function roleCounts(parts) {
   return counts
 }
 
+/**
+ * 「只看这几层」：把不要的层打上 hidden，不删零件——下标不变，摘要和图例仍然对得上。
+ * 服务端渲染（出图给模型看）和画板（人在右栏看）用的是同一套几何代码，所以隐藏语义也只有一份。
+ */
+export function hideRoles(parts, hidden) {
+  const set = hidden instanceof Set ? hidden : new Set(Array.isArray(hidden) ? hidden : [])
+  const list = parts || []
+  if (set.size === 0) return list
+  return list.map((part) => (set.has(partRole(part)) ? { ...part, hidden: true } : part))
+}
+
+/** 把 hide/show 两种写法并成一份「藏起来」的层集合：hide 里有的藏，show 只留下那几层。 */
+export function roleFilterOf(spec) {
+  const raw = spec && typeof spec === 'object' ? spec : {}
+  const hide = new Set()
+  const wanted = Array.isArray(raw.hide) ? raw.hide : []
+  for (const value of wanted) {
+    const key = roleKey(value)
+    if (key) hide.add(key)
+  }
+  const show = Array.isArray(raw.show) ? raw.show : []
+  if (show.length) {
+    const keep = new Set()
+    for (const value of show) {
+      const key = roleKey(value)
+      if (key) keep.add(key)
+    }
+    if (keep.size) for (const key of ROLE_KEYS) if (!keep.has(key)) hide.add(key)
+  }
+  return hide
+}
+
 /** 几何注释色（接头 / 端口），刻意不用材料色，免得和零件混淆。 */
 export const ANNOTATION = { color: '#475569', light: '#a3b1c2' }
 export const OPEN_PORT = { color: '#b45309', light: '#f0a94a' }
@@ -2288,14 +2320,20 @@ export function compileBoard(board) {
         id: part.id,
         label: part.label,
         color: part.color,
+        stroke: scaleColor(part.color, 0.5),
+        light: scaleColor(part.color, 1.45),
         role: part.role,
         roleLabel: part.roleLabel,
         hidden: true,
         alpha: 0,
+        confidence: part.confidence,
+        dashed: false,
         verts: [],
         faces: [],
-        edgeList: [],
+        // 投影按 part.edges 走：占位件也必须给一个空表，否则「把四层全藏起来」会当场抛。
+        edges: [],
         ports: [],
+        center: part.at || [0, 0, 0],
         at: part.at || [0, 0, 0],
       })
       continue

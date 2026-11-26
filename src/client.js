@@ -156,6 +156,38 @@ window.__ModuleLoader__.load({
       return counts
     }
 
+    /**
+     * 「只看这几层」：把不要的层打上 hidden，不删零件——下标不变，摘要和图例仍然对得上。
+     * 服务端渲染（出图给模型看）和画板（人在右栏看）用的是同一套几何代码，所以隐藏语义也只有一份。
+     */
+    function hideRoles(parts, hidden) {
+      const set = hidden instanceof Set ? hidden : new Set(Array.isArray(hidden) ? hidden : [])
+      const list = parts || []
+      if (set.size === 0) return list
+      return list.map((part) => (set.has(partRole(part)) ? { ...part, hidden: true } : part))
+    }
+
+    /** 把 hide/show 两种写法并成一份「藏起来」的层集合：hide 里有的藏，show 只留下那几层。 */
+    function roleFilterOf(spec) {
+      const raw = spec && typeof spec === 'object' ? spec : {}
+      const hide = new Set()
+      const wanted = Array.isArray(raw.hide) ? raw.hide : []
+      for (const value of wanted) {
+        const key = roleKey(value)
+        if (key) hide.add(key)
+      }
+      const show = Array.isArray(raw.show) ? raw.show : []
+      if (show.length) {
+        const keep = new Set()
+        for (const value of show) {
+          const key = roleKey(value)
+          if (key) keep.add(key)
+        }
+        if (keep.size) for (const key of ROLE_KEYS) if (!keep.has(key)) hide.add(key)
+      }
+      return hide
+    }
+
     /** 几何注释色（接头 / 端口），刻意不用材料色，免得和零件混淆。 */
     const ANNOTATION = { color: '#475569', light: '#a3b1c2' }
     const OPEN_PORT = { color: '#b45309', light: '#f0a94a' }
@@ -2309,14 +2341,20 @@ window.__ModuleLoader__.load({
             id: part.id,
             label: part.label,
             color: part.color,
+            stroke: scaleColor(part.color, 0.5),
+            light: scaleColor(part.color, 1.45),
             role: part.role,
             roleLabel: part.roleLabel,
             hidden: true,
             alpha: 0,
+            confidence: part.confidence,
+            dashed: false,
             verts: [],
             faces: [],
-            edgeList: [],
+            // 投影按 part.edges 走：占位件也必须给一个空表，否则「把四层全藏起来」会当场抛。
+            edges: [],
             ports: [],
+            center: part.at || [0, 0, 0],
             at: part.at || [0, 0, 0],
           })
           continue
@@ -3505,9 +3543,26 @@ window.__ModuleLoader__.load({
       const head = entry.conversation || entry.title || '未命名草稿'
       const bits = []
       if (entry.conversation && entry.title && entry.conversation !== entry.title) bits.push(entry.title)
+      // 子代理画的那块板：标出是谁画进去的，不然看不出跟别的对话有什么不同。
+      const makers = contributorNames(entry)
+      if (makers) bits.push(makers)
       if (entry.count) bits.push(`${entry.count} 件`)
       if (entry.updatedAt) bits.push(ago(entry.updatedAt))
       return bits.length ? `${head} · ${bits.join(' · ')}` : head
+    }
+
+    /** 「子代理 reviewer」这种人话；没有子代理署名就是空串。 */
+    function contributorNames(entry) {
+      const list = entry && Array.isArray(entry.contributors) ? entry.contributors : []
+      const names = []
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue
+        const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : ''
+        if (name && !names.includes(name)) names.push(name)
+      }
+      if (names.length === 0) return ''
+      if (names.length > 3) return `子代理 ${names.slice(0, 2).join('、')} 等 ${names.length} 个`
+      return `子代理 ${names.join('、')}`
     }
 
     function cameraOf(view) {

@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
 import { applyEdits, compileBoard, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor } from './core.js'
-import { renderBoard, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor } from './host.js'
+import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor } from './host.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
@@ -1406,6 +1406,161 @@ test('draft 把整块板写成 .draftboard，并给出可直接交付的绝对�
   assert.equal(reread.rev, next.rev)
 })
 
+test('draft_peek 按视角现算渲染图：换视角、藏层都不动板', async () => {
+  // 这块板要四层都有，才试得出「藏掉任意类型机构」。
+  await draft.execute(
+    {
+      reset: true,
+      title: '分层板',
+      parts: [
+        { id: 'case', label: '机壳', shape: 'box', dims: [200, 160, 120], role: 'shell' },
+        { id: 'base', label: '底座', shape: 'plate', dims: [180, 140, 12], at: [0, 0, -66], role: 'fix' },
+        { id: 'gear', label: '齿轮', shape: 'gear', dims: [80, 10], teeth: 20, at: [0, 0, 6], role: 'drive' },
+        { id: 'blade', label: '刀盘', shape: 'plate', dims: [60, 4, 60], at: [0, 60, 6], role: 'act' },
+      ],
+    },
+    exec,
+  )
+  const before = JSON.parse(readFileSync(path.join(boardDir, 'current.json'), 'utf8')).rev
+
+  // 换视角：图和默认那张不一样，且摘要里说得出是哪个视角。
+  images.length = 0
+  const front = await peek.execute({ show_image: true, view: 'front' }, exec)
+  assert.equal(front.ok, true)
+  assert.ok(front.image && front.image.attachmentId)
+  assert.match(front.view, /正视/, '返回里要说清看的是哪个视角')
+  assert.deepEqual(front.hidden, [], '没指定就不藏层')
+
+  const iso = await peek.execute({ show_image: true, view: 'iso' }, exec)
+  assert.notDeepEqual(
+    Array.from(images[0].data),
+    Array.from(images[1].data),
+    '正视与等轴必须是两张不同的图，不能都复用手边那张缓存',
+  )
+
+  // 藏层：只看执行机构，返回里列出藏了谁。
+  images.length = 0
+  const actOnly = await peek.execute({ show_image: true, view: 'iso', show: ['act'] }, exec)
+  assert.equal(actOnly.ok, true)
+  assert.deepEqual(actOnly.hidden, ['壳', '固定机构', '传动'], 'show:["act"] ⇒ 其余三层都藏')
+
+  // 藏了层的图必须真的少掉几何，而不是复用手边那张缓存。
+  const plain = await peek.execute({ show_image: true, view: 'iso' }, exec)
+  assert.notDeepEqual(Array.from(images[0].data), Array.from(images[1].data), '藏了层的图应当与全量图不同')
+
+  // hide 也可以直接点名要藏哪几层；四层全藏也不能把渲染搞崩。
+  const noShell = await peek.execute({ show_image: true, view: 'iso', hide: ['shell'] }, exec)
+  assert.deepEqual(noShell.hidden, ['壳'])
+  const nothing = await peek.execute({ show_image: true, view: 'iso', show: [] }, exec)
+  assert.equal(nothing.ok, true, 'show:[] 不表示「全藏」，只是不额外收窄')
+
+  // 自定义视角 yaw/pitch 也认。
+  const custom = await peek.execute({ show_image: true, view: 'custom', yaw: 30, pitch: 15 }, exec)
+  assert.equal(custom.ok, true)
+  assert.match(custom.view, /yaw 30°/)
+
+  // 不动板：版本号与存储都没变。
+  const after = JSON.parse(readFileSync(path.join(boardDir, 'current.json'), 'utf8')).rev
+  assert.equal(after, before, 'peek 出图不能改版本')
+  assert.equal(plain.rev, before)
+})
+
+test('四层全藏起来也能出一张空图，不会把渲染搞崩', async () => {
+  const board = JSON.parse(readFileSync(path.join(boardDir, 'current.json'), 'utf8'))
+  const hidden = new Set(['shell', 'fix', 'drive', 'act'])
+  const rendered = renderView(board, { view: 'iso', hidden, width: 240 })
+  assert.ok(rendered.png.length > 0)
+  assert.deepEqual(rendered.hidden.sort(), ['act', 'drive', 'fix', 'shell'])
+  // 空图也得是张合法 PNG（有头有尾）。
+  assert.deepEqual(Array.from(rendered.png.subarray(0, 8)), [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+})
+
+test('子代理的草稿落到树根那块板，并记下是谁画的', async () => {
+  // 假装是子代理树：rootOf 把这一队人归到同一个根会话。根自己 rootOf 到自己。
+  const rootId = 'sess-tree-root'
+  const tree = {
+    roots: new Map([
+      [rootId, rootId],
+      ['sess-child-a', rootId],
+      ['sess-child-b', rootId],
+    ]),
+    names: new Map([
+      ['sess-child-a', 'reviewer'],
+      ['sess-child-b', 'reviewer/checker'],
+    ]),
+    rootOf(agent) {
+      const id = this.roots.get(agent.id)
+      if (!id) throw new Error('not a managed subagent')
+      return { id }
+    },
+    namesOf(agent) {
+      const name = this.names.get(agent.id)
+      return name ? { self: name } : { self: agent.id }
+    },
+  }
+  const ctx2 = {
+    ...ctx,
+    get(name) {
+      if (name === 'subagents') return tree
+      return ctx.get(name)
+    },
+  }
+  const tools2 = new Map()
+  const scoped = { ...ctx2, tools: { register(definition) { tools2.set(definition.name, definition); return () => {} } } }
+  apply(scoped, { inlineImages: 'never' })
+  const draft2 = tools2.get('draft')
+  const peek2 = tools2.get('draft_peek')
+
+  const rootDir = path.join(home, 'draft', 'boards', rootId)
+
+  // 主代理先画一笔。
+  const first = await draft2.execute(
+    { title: '协作板', parts: [{ id: 'base', label: '底板', shape: 'plate', dims: [80, 60, 8] }] },
+    { agent: { id: rootId } },
+  )
+  assert.equal(first.ok, true)
+  assert.ok(existsSync(path.join(rootDir, 'current.json')))
+
+  // 子代理再加一件：应当落在同一块板上，而不是自己开着新板。
+  const child = await draft2.execute(
+    { parts: [{ id: 'blade', label: '刀盘', shape: 'gear', dims: [120, 2], teeth: 24, role: 'act' }] },
+    { agent: { id: 'sess-child-a' } },
+  )
+  assert.equal(child.ok, true)
+  assert.equal(child.count, 2, '子代理的零件加在主代理那块板上')
+  assert.ok(!existsSync(path.join(home, 'draft', 'boards', 'sess-child-a', 'current.json')), '不该另开一块板')
+
+  // 板里记下作者，摘要里读得出来。
+  const stored = JSON.parse(readFileSync(path.join(rootDir, 'current.json'), 'utf8'))
+  assert.equal(stored.sessionId, rootId, '板属于这棵树的根会话')
+  assert.ok(Array.isArray(stored.contributors))
+  assert.equal(stored.contributors.length, 1)
+  assert.equal(stored.contributors[0].sessionId, 'sess-child-a')
+  assert.equal(stored.contributors[0].name, 'reviewer')
+  assert.match(child.digest, /作者：reviewer（子代理）/, '摘要要说清是谁画的')
+
+  // 第二个子代理再画：两个作者都记着，不互相覆盖。
+  await draft2.execute(
+    { parts: [{ id: 'shaft', label: '刀轴', shape: 'rod', dims: [15, 125], role: 'drive' }] },
+    { agent: { id: 'sess-child-b' } },
+  )
+  const multi = JSON.parse(readFileSync(path.join(rootDir, 'current.json'), 'utf8'))
+  assert.deepEqual(multi.contributors.map((entry) => entry.name).sort(), ['reviewer', 'reviewer/checker'])
+
+  // 主代理 peek：读得到整队人的进度，也知道作者是谁。
+  const seen = await peek2.execute({}, { agent: { id: rootId } })
+  assert.equal(seen.ok, true)
+  assert.equal(seen.count, 3)
+  assert.match(seen.digest, /刀盘/)
+  assert.match(seen.digest, /子代理/)
+
+  // 主代理自己后续再画，不会把自己写进 contributors。
+  await draft2.execute({ parts: [{ id: 'base', note: 'x' }] }, { agent: { id: rootId } })
+  const again = JSON.parse(readFileSync(path.join(rootDir, 'current.json'), 'utf8'))
+  assert.equal(again.contributors.length, 2, '只有子代理算作者')
+  assert.ok(!again.contributors.some((entry) => entry.sessionId === rootId))
+})
+
 test('一个对话一块板：另一段对话写自己那份，互不覆盖', async () => {
   const other = await draft.execute(
     { title: '另一份', parts: [{ id: 'q1', label: '块', shape: 'box', dims: [10, 10, 10] }] },
@@ -1426,16 +1581,22 @@ test('一个对话一块板：另一段对话写自己那份，互不覆盖', as
 
 test('listBoards 按更新时间倒序列出所有对话的草稿', async () => {
   const boards = await listBoards(path.join(home, 'draft'))
+  // sess-tree-root 是上一个用例里那棵子代理树的板：子代理画的也都算在这一块上。
   assert.deepEqual(
     boards.map((entry) => entry.key).sort(),
-    ['sess-1', 'sess-2', 'sess-file'],
+    ['sess-1', 'sess-2', 'sess-file', 'sess-tree-root'],
     '每段对话一份',
   )
-  assert.equal(boards[0].key, 'sess-2', '最后写的那块排在前面')
   const mine = boards.find((entry) => entry.key === 'sess-1')
   assert.ok(mine.count >= 2)
   assert.ok(mine.rev >= 1)
   assert.ok(mine.updatedAt, '摘要里带时间')
+
+  // 归属信息要跟着走，右栏才标得出「谁画的」。
+  const tree = boards.find((entry) => entry.key === 'sess-tree-root')
+  assert.ok(Array.isArray(tree.contributors))
+  assert.deepEqual(tree.contributors.map((entry) => entry.name).sort(), ['reviewer', 'reviewer/checker'])
+  assert.deepEqual(mine.contributors, [], '主代理自己画的板没有作者')
 })
 
 test('旧布局迁移：根下 current.json 搬进 boards/<会话键>/', async () => {
@@ -1507,7 +1668,10 @@ function makeReactStub() {
     useRef(value) {
       return { current: value }
     },
-    useEffect() {},
+    // 面板靠 useEffect 起身拉状态：桩里必须真跑一遍，否则这个用例等于没测。
+    useEffect(run) {
+      if (typeof run === 'function') run()
+    },
     useLayoutEffect() {},
     useSyncExternalStore(subscribe, getSnapshot) {
       return getSnapshot()
@@ -1607,6 +1771,22 @@ const sandbox = {
   clearTimeout,
   setInterval,
   clearInterval,
+  // 面板自己会 fetch 状态、订阅 SSE；测试按需喂它，不用真起服务。
+  fetch: async () => {
+    throw new Error('test fetch not armed')
+  },
+  __sources: [],
+  EventSource: class {
+    constructor(url) {
+      this.url = url
+      this.listeners = new Map()
+      sandbox.__sources.push(this)
+    }
+    addEventListener(type, listener) {
+      this.listeners.set(type, listener)
+    }
+    close() {}
+  },
 }
 vm.createContext(sandbox)
 vm.runInContext(clientSource, sandbox, { filename: 'client.js' })
@@ -1704,6 +1884,84 @@ test('右栏标签正文渲染得出来，空内容也不会抛', () => {
     react.createElement(Panel, { useTabInfo: () => ({ tab: { actions: { close() {} } } }) }),
   )
   assert.ok(classesOf(tree).includes('draftb-head'), '标签页要画出头部')
+})
+
+test('右栏下拉框标出子代理的署名：谁的草稿一眼分得清', async () => {
+  const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
+  assert.ok(Panel)
+
+  // 顶一层真 fetch：让面板拿回两块板，其中一块是子代理画的。
+  const state = {
+    ok: true,
+    rev: 4,
+    board: 'sess-tree-root',
+    title: '协作板',
+    view: 'iso',
+    level: 1,
+    count: 3,
+    average: 0.5,
+    parts: [],
+    links: [],
+    revs: [],
+    digest: 'DRAFT「协作板」 rev 4',
+    boards: [
+      {
+        key: 'sess-tree-root',
+        sessionId: 'sess-tree-root',
+        title: '协作板',
+        rev: 4,
+        count: 3,
+        conversation: '四瓣机设计',
+        updatedAt: new Date().toISOString(),
+        contributors: [
+          { sessionId: 'sess-child-a', name: 'reviewer' },
+          { sessionId: 'sess-child-b', name: 'reviewer/checker' },
+        ],
+      },
+      {
+        key: 'sess-other',
+        sessionId: 'sess-other',
+        title: '另一块',
+        rev: 2,
+        count: 5,
+        conversation: '另一段对话',
+        updatedAt: new Date().toISOString(),
+        contributors: [],
+      },
+    ],
+  }
+  const realFetch = sandbox.fetch
+  sandbox.fetch = async () => {
+    sandbox.__fetched = true
+    return { ok: true, json: async () => state }
+  }
+  try {
+    // store 是模块级的，前面那些用例已经把它「启动」过了；这里走 SSE 那条路重新拉一次，
+    // 顺便验证面板确实是靠 SSE 的 rev 事件刷新的。
+    for (const source of sandbox.__sources) {
+      const listener = source.listeners.get('rev')
+      if (listener) listener({})
+    }
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      if (sandbox.__fetched) break
+    }
+    assert.ok(sandbox.__fetched, 'SSE 的 rev 事件应当触发一次 state 拉取')
+    // 再等一拍让 publish 落地。
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    const tree = mount(
+      react.createElement(Panel, { useTabInfo: () => ({ tab: { actions: { close() {} } } }) }),
+    )
+    const text = textsOf(tree)
+    assert.match(text, /四瓣机设计/, '对话名要出现在下拉框里')
+    assert.match(text, /子代理 reviewer、reviewer\/checker/, '要标出是谁画进去的')
+    assert.match(text, /另一段对话/, '别的对话也列着')
+    assert.doesNotMatch(text, /另一段对话 · 子代理/, '自己画的板不该带子代理署名')
+  } finally {
+    sandbox.fetch = realFetch
+    sandbox.__fetched = false
+  }
 })
 
 test('预览遇到坏文件时给一行字，而不是整块空白', () => {

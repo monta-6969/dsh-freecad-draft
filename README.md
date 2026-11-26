@@ -12,12 +12,16 @@
 | 工具 | 干什么 |
 |---|---|
 | `draft` | 摆零件 / 改零件：`shape` + `dims` + `color` + `confidence` + `role`，可带 `features`（孔 / 凸台 / 槽）、`ports`、`insert`（镶套）、`links`（传动副）。带已有 id 就是增量改。 |
-| `draft_peek` | 只读看一眼当前这版：摘要 + 预览图，不改版本号。 |
+| `draft_peek` | 只读看一眼当前这版：摘要 + 预览图，不改版本号。给 `view`（iso/front/side/top 或 custom + yaw/pitch）换视角，给 `hide` / `show` 指定这张图上藏起哪几层。 |
 | `draft_mech` | 机构目录：怎么写齿轮、带、链、凸轮、槽轮、丝杠、轴承……以及传动比公式。 |
 
 零件分四层：`shell` 壳 / `fix` 固定机构 / `drive` 传动 / `act` 执行机构。画板底部按层分组，点一下就能隐藏某一层。
 
 一个对话一块板：右栏那行下拉框列出所有画过草稿的对话，挑一个就看那一块；默认跟着最新一版走，挑了之后钉住，点「跟随」回到最新。
+
+多智能体协作时，子代理画的每一笔都落到**这棵子代理树的根会话**那块板上，摘要里
+「作者：」标出是谁画的，下拉框里也会标「子代理 reviewer」——主代理 `draft_peek` 读得到
+整队人的进度，用户右栏看到的也是同一块板。
 
 ## 装上
 
@@ -58,7 +62,7 @@ icon.svg · locale/  插件列表里的图标、名字和一句话介绍
 ```sh
 node src/build.mjs           # 改了 src/core.js 之后必须跑：重写 client.js 与 worker.js
 node src/build.mjs --check   # 只校验，不一致退出码 1
-node --test src/test.mjs     # 94 个测试
+node --test src/test.mjs     # 98 个测试
 ```
 
 `src/client.js` 和 `src/worker.js` 是产物，不要手改——手改会在下次 `build.mjs` 时被覆盖。

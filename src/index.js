@@ -118,7 +118,12 @@ export function apply(ctx, rawConfig) {
   const decorate = async (boards) => {
     const out = []
     for (const entry of boards) {
-      out.push({ ...entry, conversation: await conversationTitle(entry.sessionId) })
+      out.push({
+        ...entry,
+        conversation: await conversationTitle(entry.sessionId),
+        // 子代理的署名：右栏下拉框据此标「子代理 reviewer」，一眼分得出是谁画的。
+        contributors: Array.isArray(entry.contributors) ? entry.contributors : [],
+      })
     }
     return out
   }
