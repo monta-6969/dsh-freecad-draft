@@ -58,7 +58,7 @@ icon.svg · locale/  插件列表里的图标、名字和一句话介绍
 ```sh
 node src/build.mjs           # 改了 src/core.js 之后必须跑：重写 client.js 与 worker.js
 node src/build.mjs --check   # 只校验，不一致退出码 1
-node --test src/test.mjs     # 90 个测试
+node --test src/test.mjs     # 94 个测试
 ```
 
 `src/client.js` 和 `src/worker.js` 是产物，不要手改——手改会在下次 `build.mjs` 时被覆盖。
