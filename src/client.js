@@ -1121,6 +1121,9 @@ window.__ModuleLoader__.load({
           if (!host) return invalid(`${field}.insert.host`, 'insert.host 需要宿主零件的 id，如 "p1"')
           const feature = sanitizeId(raw.insert.feature) || 'f0'
           insert = { host, feature, note: typeof raw.insert.note === 'string' ? raw.insert.note.slice(0, 40) : '' }
+          // 上一版存下来的「用户原本要的长度」：镶套长度每版按宿主厚度重算，但重算的
+          // 下界是用户的意图，丢了这个数就会一路被撑长。
+          if (finiteNumber(raw.insert.wantLength)) insert.wantLength = raw.insert.wantLength
         }
 
         // ---- 落位引用：让这一件的某个面贴到宿主某一面的中心 -------------------
@@ -1251,27 +1254,43 @@ window.__ModuleLoader__.load({
         cursor = part.at[0] + halfX + gap
       }
 
-      // ---- 镶套落位：与宿主同心同轴，长度至少盖过宿主厚度 ---------------------
+      // ---- 依赖宿主的两种关系：镶套（同心同轴）与落位（面贴面）----------------
+      // 这两个都是**约束**，不是坐标：坐标每版由几何算出来，只写约束不写数。
+      //
+      // 所以这里必须先把上一版算出来的位置清掉。留着它，下一版就会拿「旧坐标」去解新约束：
+      // 宿主挪了它不挪、转了它不转、改薄了它还那么长；链式落位更糟——反序遍历时上层先解，
+      // 读到的是下层还没更新的位置，整条链错一层。
+      //
+      // 清空之后「宿主有没有 at」正好就是「宿主解出来了没有」，顺序问题自然消失：
+      // 一轮只解宿主已就位的，解不动就下一轮，多少次都能量到底。
       const byId = new Map(parts.map((part) => [part.id, part]))
-      if (parts.some((part) => part.insert)) {
-        const pending = parts.filter((part) => part.insert)
-        for (let pass = 0; pass < 4 && pending.length; pass += 1) {
-          for (let index = pending.length - 1; index >= 0; index -= 1) {
-            const part = pending[index]
+      const pending = parts.filter((part) => part.insert || part.place)
+      for (const part of pending) {
+        delete part.at
+        delete part.buriedIn
+        delete part.placedOn
+        if (part.rotGiven !== true) delete part.rot
+      }
+      for (let pass = 0; pass < parts.length + 2 && pending.length; pass += 1) {
+        let done = 0
+        for (let index = pending.length - 1; index >= 0; index -= 1) {
+          const part = pending[index]
+          const at = parts.indexOf(part)
+          if (part.insert) {
             const host = byId.get(part.insert.host)
             if (!host) {
-              return invalid(`parts[${index}].insert.host`, `板上没有宿主零件 id=${part.insert.host}，先用 id 声明它`)
+              return invalid(
+                `parts[${at}].insert.host`,
+                `${labelOf(part)} 要镶进 ${part.insert.host}，但这块板上没有它；删宿主时把镶在它里面的件一起删掉，或者先改掉 insert`,
+              )
             }
+            // 宿主自己还没落地：这一轮先跳过。
             if (!host.at) continue
-            if (host.insert) {
-              // 宿主自己也是镶件：它的位置先要定下来，下一轮再来。
-              if (!host.at) continue
-            }
             const bore = host.features.find((feature) => feature.id === part.insert.feature)
             if (!bore || bore.kind !== 'bore') {
-              const known = host.features.filter((f) => f.kind === 'bore').map((f) => f.id)
+              const known = host.features.filter((feature) => feature.kind === 'bore').map((feature) => feature.id)
               return invalid(
-                `parts[${index}].insert.feature`,
+                `parts[${at}].insert.feature`,
                 known.length
                   ? `${host.id} 上没有 id=${part.insert.feature} 的孔；现有：${known.join(' / ')}`
                   : `${host.id} 上还没有孔，先给宿主加 features:[{kind:"bore", dia:…}]`,
@@ -1281,42 +1300,38 @@ window.__ModuleLoader__.load({
             part.insert.hostPart = host.id
             part.at = host.at.slice()
             part.rot = host.rot.slice()
-            part.dims[1] = Math.max(part.dims[1], axisSizeOf(host) + 1.5)
+            // 记下用户要的长度（只记第一次），长度本身每版按宿主厚度重算——
+            // 只增不减地 max 下去，宿主改薄了它还是一根长钉。
+            if (!finiteNumber(part.insert.wantLength)) part.insert.wantLength = part.dims[1]
+            part.dims[1] = Math.max(part.insert.wantLength, axisSizeOf(host) + 1.5)
             part.extent = extentOf(part.shape, part.dims, { teeth: part.teeth })
             part.buriedIn = host.id
             pending.splice(index, 1)
+            done += 1
+            continue
           }
+          const host = byId.get(part.place.hostId)
+          if (!host) {
+            return invalid(
+              'place',
+              `${labelOf(part)} 要落在 ${part.place.hostId || '?'} 上，但这块板上没有它；删宿主时把贴在它上面的件一起删掉，或者先改掉 place`,
+            )
+          }
+          if (!host.at) continue
+          if (part.place.turn !== false && part.rotGiven !== true) orientTo(part, host, part.place)
+          if (!placePart(part, host, part.place)) continue
+          part.extent = extentOf(part.shape, part.dims, { teeth: part.teeth })
+          pending.splice(index, 1)
+          done += 1
         }
-        if (pending.length) {
-          return invalid('insert', '镶套关系出现环，或者宿主没有坐标；给宿主显式 at 或拆掉一环')
-        }
+        if (!done) break
       }
-
-      // ---- 落位：这一件的某个面贴到宿主某一面的中心 -------------------------
-      // 和镶套一样要按依赖顺序算（宿主可能自己也是被贴上去的），所以也轮着来。
-      if (parts.some((part) => part.place)) {
-        const pending = parts.filter((part) => part.place)
-        for (let pass = 0; pass < 6 && pending.length; pass += 1) {
-          let placed = 0
-          for (let index = pending.length - 1; index >= 0; index -= 1) {
-            const part = pending[index]
-            const target = byId.get(part.place.hostId)
-            if (!target) {
-              return invalid('place', `板上没有落位宿主 id=${part.place.hostId || '?'}，先用 id 声明它`)
-            }
-            // 宿主自己还没落地（也等着别人）：这一轮先跳过。
-            if (!target.at) continue
-            if (part.place.turn !== false && part.rotGiven !== true) orientTo(part, target, part.place)
-            if (!placePart(part, target, part.place)) continue
-            part.extent = extentOf(part.shape, part.dims, { teeth: part.teeth })
-            pending.splice(index, 1)
-            placed += 1
-          }
-          if (!placed) break
-        }
-        if (pending.length) {
-          return invalid('place', '落位关系出现环，或者宿主没有坐标；给宿主显式 at 或拆掉一环')
-        }
+      if (pending.length) {
+        const stuck = pending[0]
+        return invalid(
+          pending.some((part) => part.insert) ? 'insert' : 'place',
+          `${labelOf(stuck)} 的依赖解不出来：宿主既没有 at，也等着别人给它位置——多半是互相引用成了环，拆掉一环`,
+        )
       }
 
       // ---- 接头 ---------------------------------------------------------------
@@ -1457,6 +1472,19 @@ window.__ModuleLoader__.load({
         base.params = previous.params && typeof previous.params === 'object' ? cloneJson(previous.params) : {}
         base.parts = cloneJson(previous.parts).map((part, index) => {
           if (!sanitizeId(part.id)) part.id = `p${index + 1}`
+          // 落位/镶套件存下来的是**算出来的**坐标。原样喂回下一版，就等于让上一版的空间位置
+          // 顶掉这一版的逻辑约束：宿主挪了它不挪、转了它不转、改薄了它还那么长。
+          // 所以约束件的 at 一律清掉，交给这一轮重算（place 会自己写回来）。
+          if (part.place || part.insert) {
+            delete part.at
+            if (part.rotGiven !== true) delete part.rot
+          }
+          // 自动排布也是算出来的：留着它，这一版新加的件又从 x=0 起排，直接撞上老的那几个。
+          // 清掉让它们按数组顺序重新排——老件本来就在前面，位置不变，新件接在后面。
+          if (part.auto === true) {
+            delete part.at
+            delete part.auto
+          }
           return part
         })
         base.links = Array.isArray(previous.links) ? cloneJson(previous.links) : []
@@ -1569,6 +1597,8 @@ window.__ModuleLoader__.load({
             if (Object.keys(expr).length) target.expr = expr
             else delete target.expr
           }
+          // 手写了 at 就不再是「自动排布」的件了：不清这个标记，下一版会把它算回原位。
+          if (key === 'at') delete target.auto
           target[key] = value
         }
         // 整件替换：新写的 expr 由 normalize 那边补，旧的不要留。

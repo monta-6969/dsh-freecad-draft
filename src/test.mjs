@@ -1224,6 +1224,108 @@ test('落位：自己写了 rot 就不再自动转向；认不出的面名是字
 })
 
 // ---------------------------------------------------------------------------
+// 位置是约束还是坐标：上一版算出来的 at 不能顶掉这一版的依赖关系
+// ---------------------------------------------------------------------------
+
+/** 拿上一版板子跑一次增量编辑，返回新板；失败就抛出，别让断言在 undefined 上滚。 */
+const revise = (previous, patch) => {
+  const edited = applyEdits(previous, patch)
+  assert.equal(edited.ok, true, edited.error && edited.error.message)
+  const next = normalize(edited.spec)
+  assert.equal(next.ok, true, next.error && next.error.message)
+  return next.board
+}
+
+const placeBoard = () =>
+  build({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [200, 200, 10], at: [0, 0, 5] },
+      { id: 'post', shape: 'cylinder', dims: [20, 60], place: { on: 'base/top' } },
+    ],
+  }).board
+
+test('落位跟着宿主走：宿主平移/旋转，贴在它上面的件下一版自动重算', () => {
+  const first = placeBoard()
+  assert.deepEqual(first.parts[1].at, [0, 0, 40], '底板顶面 z=10，柱高 60')
+
+  const moved = revise(first, { parts: [{ id: 'base', op: 'patch', at: [300, 0, 5] }] })
+  assert.deepEqual(moved.parts[1].at, [300, 0, 40], '宿主挪到 x=300，柱心也要跟到 300 而不是留在 0')
+
+  // 宿主歪 90°（绕 Y，不是绕 Z——正方形板绕 Z 转 90° 跟自己重合，位置本来就不该变）：
+  // 贴上去的件得跟着挪过去，不能还立在原来的地方。
+  const turned = revise(first, { parts: [{ id: 'base', op: 'patch', rot: [0, 90, 0] }] })
+  assert.notDeepEqual(turned.parts[1].at, first.parts[1].at, '宿主转了，落在它面上的件位置也得变')
+  assert.ok(Math.abs(turned.parts[1].at[0] - first.parts[1].at[0]) > 1, '宿主歪了，立柱该跟着离开原来的轴心')
+})
+
+test('落位链：上层跟着下层走，中间件加厚会把整串顶上去', () => {
+  const stack = build({
+    parts: [
+      { id: 's', shape: 'box', dims: [200, 200, 10], at: [0, 0, 5] },
+      { id: 'm', shape: 'box', dims: [100, 100, 20], place: { on: 's/top' } },
+      { id: 't', shape: 'box', dims: [40, 40, 10], place: { on: 'm/top' } },
+    ],
+  }).board
+  assert.deepEqual(stack.parts.map((part) => part.at), [[0, 0, 5], [0, 0, 20], [0, 0, 35]], '三级一路算出来')
+
+  const thicker = revise(stack, { parts: [{ id: 's', op: 'patch', dims: [200, 200, 30] }] })
+  assert.deepEqual(thicker.parts.map((part) => part.at), [[0, 0, 5], [0, 0, 30], [0, 0, 45]], '底板加厚 20，上面两级整体抬 10')
+})
+
+test('镶套跟着宿主厚度走：宿主改薄，轴不会还留着一根长钉', () => {
+  const first = build({
+    parts: [
+      { id: 'plate', shape: 'plate', dims: [200, 200, 40], features: [{ kind: 'bore', id: 'h1', dia: 20 }] },
+      { id: 'pin', shape: 'cylinder', dims: [19.5, 10], insert: { host: 'plate', feature: 'h1' } },
+    ],
+  }).board
+  assert.equal(first.parts[1].dims[1], 41.5, '至少要盖过宿主 40 的厚度')
+
+  const thinner = revise(first, { parts: [{ id: 'plate', op: 'patch', dims: [200, 200, 10] }] })
+  assert.equal(thinner.parts[1].dims[1], 11.5, '宿主改成 10 厚，长度要收回来——不是只增不减')
+})
+
+test('自动排布不跨版本累积：新加的件接在后面，不会撞上老的', () => {
+  const first = build({
+    parts: [
+      { id: 'a', shape: 'box', dims: [40, 20, 10] },
+      { id: 'b', shape: 'box', dims: [40, 20, 10] },
+    ],
+  }).board
+  assert.equal(first.parts.every((part) => part.auto === true), true)
+
+  const grown = revise(first, { parts: [{ id: 'c', shape: 'box', dims: [40, 20, 10] }] })
+  assert.equal(inspectBoard(grown).counts.clash, 0, '自动排布的件不许互相压在一起')
+  const xs = grown.parts.map((part) => part.at[0])
+  assert.deepEqual(xs.slice().sort((x, y) => x - y), xs, '按数组顺序从左到右')
+
+  // 手写了 at 就不再是自动件，下一版不许把它算回去。
+  const moved = revise(grown, { parts: [{ id: 'c', op: 'patch', at: [400, 0, 5] }] })
+  assert.equal(moved.parts[2].auto, undefined)
+  const later = revise(moved, { parts: [{ id: 'a', op: 'patch', label: '甲' }] })
+  assert.deepEqual(later.parts[2].at, [400, 0, 5], '手动摆的位置要留住')
+})
+
+test('依赖断了要说清楚是哪一件、断在哪，而不是「出现环」', () => {
+  const first = placeBoard()
+  const removed = applyEdits(first, { parts: [{ id: 'base', op: 'remove' }] })
+  assert.equal(removed.ok, true, '删宿主本身允许')
+  const after = normalize(removed.spec)
+  assert.equal(after.ok, false, '贴在它上面的件不能凭空算坐标')
+  assert.equal(after.error.field, 'place')
+  assert.match(after.error.message, /post/, '得点名是哪一件')
+
+  const cycle = normalize({
+    parts: [
+      { id: 'a', shape: 'box', dims: [10, 10, 10], place: { on: 'b/top' } },
+      { id: 'b', shape: 'box', dims: [10, 10, 10], place: { on: 'a/top' } },
+    ],
+  })
+  assert.equal(cycle.ok, false)
+  assert.match(cycle.error.message, /环/, '互相引用要认成环')
+})
+
+// ---------------------------------------------------------------------------
 // 检查：穿模 / 角度 / 传动的轴 / 贴合
 // ---------------------------------------------------------------------------
 

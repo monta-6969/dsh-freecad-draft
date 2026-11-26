@@ -38,6 +38,10 @@
 朝向也自动转成互相贴住（自己给了 `rot` 就不转）。面内挪用 `place.at: [u, v]`，留缝用 `place.gap`。
 「装进孔里」是 `insert`，「垫在面上」是 `place`——两件事，别混。
 
+写的是**约束，不是坐标**：存盘里那个 `at` 只是这一版算出来的结果，下一版会按约束重算。
+所以宿主挪了、转了、加厚了，贴在它上面的件自己跟过去；中间件加厚，上面整串一起抬。
+镶套的长度也是算的——宿主改薄，轴不会还留着一根长钉。
+
 ## 尺寸可以参数化
 
 ```js
@@ -117,7 +121,7 @@ icon.svg · locale/  插件列表里的图标、名字和一句话介绍
 ```sh
 node src/build.mjs           # 改了 src/core.js 之后必须跑：重写 client.js 与 worker.js
 node src/build.mjs --check   # 只校验，不一致退出码 1
-node --test src/test.mjs     # 118 个测试
+node --test src/test.mjs     # 132 个测试
 ```
 
 `src/client.js` 和 `src/worker.js` 是产物，不要手改——手改会在下次 `build.mjs` 时被覆盖。
