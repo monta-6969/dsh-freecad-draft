@@ -3688,6 +3688,32 @@ test('右栏「开始」罗盘上有一张草稿卡片，不然用户根本找�
   assert.ok(card.description, '卡片要有一句说明')
 })
 
+// 这条是 2026-11-28 那次「整个窗口空白」的回归测试。
+// DSH 的 GuideBody 是直接调 entry.title() / entry.description?.() 的，
+// 给字符串就是 TypeError；而它抛在右栏的 renderSlot 里，会把整棵 React 树掀掉。
+// 上面那条测试只断言「有 title」，字符串也能过——所以必须单独钉住类型。
+test('guide 卡片的 title 和 description 必须是函数，不能是字符串', () => {
+  const spec = tabTypes.find((entry) => entry.kind === 'freecad-draft')
+  for (const card of spec.guide) {
+    assert.equal(typeof card.title, 'function', `卡片 ${card.id} 的 title 必须是函数`)
+    assert.equal(typeof card.description, 'function', `卡片 ${card.id} 的 description 必须是函数`)
+    // 真的调一下：DSH 渲染时就是这么取的，调用时不能炸。
+    assert.equal(typeof card.title(), 'string')
+    assert.ok(card.title().length > 0, '标题不能是空字符串')
+    assert.equal(typeof card.description(), 'string')
+    assert.ok(card.description().length > 0, '说明不能是空字符串')
+  }
+})
+
+test('guide 卡片带 order，排在内置那三张后面', () => {
+  const spec = tabTypes.find((entry) => entry.kind === 'freecad-draft')
+  for (const card of spec.guide) {
+    assert.equal(typeof card.order, 'number', `卡片 ${card.id} 要有数字 order`)
+    // 内置：files=10、terminal=20、browser=30。
+    assert.ok(card.order > 30, `卡片 ${card.id} 的 order 该排在内置项后面，实际 ${card.order}`)
+  }
+})
+
 test('标签文字跟着钉住的板走，没板时退回泛称', () => {
   const spec = tabTypes.find((entry) => entry.kind === 'freecad-draft')
   assert.equal(typeof spec.title, 'function', 'title 要是个函数，重开时才会重新取')

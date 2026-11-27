@@ -8796,11 +8796,23 @@ window.__ModuleLoader__.load({
               // 右栏空着的时候画的是那张「开始」罗盘（guide 页）。不往它上面放一个卡片，
               // 用户在这张图上就找不到草稿入口——只能等一版草稿画完自动弹出。
               // 卡片是「我想看的时候自己点进去」，和自动弹是两条路，都要有。
+              //
+              // title/description 必须是**函数**，不能是字符串。DSH 那边是直接
+              // `entry.title()` / `entry.description?.()` 调用的，给了字符串就是
+              // TypeError: entry.title is not a function。
+              //
+              // 症状是「右栏空白」而不是「少一张卡片」：GuideBody 自己就是
+              // sidebar.right.pane.tab 里 guide 类型的正文，它抛错会被
+              // SlotErrorBoundary 兜住（普通 TypeError 它接），然后渲染成一个空的
+              // <div data-slot-error>。于是 tab 条上的「开始」还在，正文整片空白。
+              // 不是整棵树崩掉——是这一格被换成了空 div。2026-11-28 踩过。
               guide: [
                 {
                   id: 'board',
-                  title: '设计草稿',
-                  description: '看一眼当前对话画的装配，可转可缩',
+                  // 内置那三张卡片是 10/20/30，排在它们后面。
+                  order: 40,
+                  title: () => '设计草稿',
+                  description: () => '看一眼当前对话画的装配，可转可缩',
                 },
               ],
             }),
