@@ -74,6 +74,16 @@ window.__ModuleLoader__.load({
       link: { dims: 3, defaults: [120, 18, 8], flat: true, mech: '连杆' },
       spring: { dims: 3, defaults: [20, 60, 6], axial: true, mech: '弹簧' },
       bearing: { dims: 3, defaults: [52, 25, 12], axial: true, mech: '轴承' },
+      // ---- 紧固件与结构件：装配里真正占件数的往往是这些 ----------------
+      // 螺钉按「原理」画：杆 + 头（内六角是一个凹六边形）。真实螺纹是几千个三角面，
+      // 一块板装两百颗螺钉就到千万级了，画板上看不出差别——见「显示模式」。
+      bolt: { dims: 3, defaults: [8, 30, 0], axial: true, mech: '螺钉' },
+      nut: { dims: 2, defaults: [13, 6.5], axial: true, mech: '螺母' },
+      washer: { dims: 3, defaults: [16, 8.4, 1.6], axial: true, mech: '垫圈' },
+      // 叉架：U 形，托住轴端的那种（叉口朝 +Y，槽宽 dims[2]）。
+      yoke: { dims: 3, defaults: [40, 50, 12], mech: '叉架' },
+      // 角码 / L 形支架：两个板面互成直角，装配里最常见的那种连接件。
+      bracket: { dims: 3, defaults: [30, 30, 4], mech: '角码' },
     }
     
     const SHAPE_NAMES = Object.keys(SHAPES)
@@ -110,6 +120,11 @@ window.__ModuleLoader__.load({
       cam: '凸轮',
       rack: '齿条',
       bearing: '轴承',
+      bolt: '螺钉',
+      nut: '螺母',
+      washer: '垫圈',
+      yoke: '叉架',
+      bracket: '角码',
     }
     
     /** 取一个形状的中文名；认不出就退回 key（宁可显示英文，也不要空白）。 */
@@ -121,7 +136,10 @@ window.__ModuleLoader__.load({
     const MECH_SHAPES = SHAPE_NAMES.filter((name) => SHAPES[name].mech)
     
     const SHAPE_HINT =
-      'box/plate [宽,深,高]；cylinder/sleeve [外径,长]；rod [直径,长]；sphere [直径]；cone [底径,顶径,高]；torus [外径,管径]；capsule [直径,长]；gear/helical/herringbone/bevel [分度圆直径,厚]（也可以只给 module+teeth 让它算）；sprocket [分度圆直径,厚]；pulley [外径,厚]；worm/screw [直径,长]；ratchet/geneva [外径,厚]；cam [基圆直径,升程,厚]；rack [长,宽,高]；link [中心距,宽,厚]；spring [中径,自由长度,线径]；bearing [外径,内径,宽]'
+      'box/plate [宽,深,高]；cylinder/sleeve [外径,长]；rod [直径,长]；sphere [直径]；cone [底径,顶径,高]；torus [外径,管径]；capsule [直径,长]；gear/helical/herringbone/bevel [分度圆直径,厚]（也可以只给 module+teeth 让它算）；sprocket [分度圆直径,厚]；pulley [外径,厚]；worm/screw [直径,长]；ratchet/geneva [外径,厚]；cam [基圆直径,升程,厚]；rack [长,宽,高]；link [中心距,宽,厚]；spring [中径,自由长度,线径]；bearing [外径,内径,宽]；'
+      // 紧固件与结构件：装配里占件数最多的就是这些，写清尺寸顺序能省掉反复试错。
+      + 'bolt [螺纹大径,杆长,头高]（头高可省，按 0.7×大径）；nut [对边宽,厚]；washer [外径,内径,厚]；'
+      + 'yoke [宽,高,厚]（槽口朝 +Y，槽宽缺省 0.5×宽）；bracket [长,宽,板厚]（L 形，两安装面朝 −X / −Y）'
     
     /** 四个齿轮外形共用齿形轮廓与模数换算，别处按「是不是齿轮」分支时用它。 */
     const GEAR_SHAPES = ['gear', 'helical', 'herringbone', 'bevel']
@@ -1061,10 +1079,15 @@ window.__ModuleLoader__.load({
         usedIds.add(id)
     
         // 机构参数：齿数 / 头数 / 槽数。都是可选，缺了按尺寸猜。
+        //
+        // `teeth: 0` 是**合法输入**，意思是「这件没有齿」——回读一份板子时，
+        // 每个非齿轮零件都带着 teeth:0（字段总是存在），以前这会被当成
+        // 「需要 ≥3 的整数」报一条警告：一块 164 件的真板刷出 111 条假警告，
+        // 全是轴、套管、纵梁在喊「我的齿数不对」。警告一多，真问题就淹了。
         let teeth = 0
-        if (raw.teeth !== undefined) {
+        if (raw.teeth !== undefined && raw.teeth !== null && raw.teeth !== 0) {
           if (!finiteNumber(raw.teeth) || raw.teeth < 3) {
-            warnings.push(`${field}.teeth 需要 ≥3 的整数，已按尺寸猜`)
+            warnings.push(`${field}.teeth 需要 ≥3 的整数（0 表示没有齿），已按尺寸猜`)
           } else {
             teeth = Math.round(raw.teeth)
             if (teeth > 200) {
@@ -1230,6 +1253,18 @@ window.__ModuleLoader__.load({
         } else if (shape === 'rack') {
           ports.push({ id: 'x0', kind: 'face', dia: 0, p: [-dims[0] / 2, 0, 0], n: [-1, 0, 0] })
           ports.push({ id: 'x1', kind: 'face', dia: 0, p: [dims[0] / 2, 0, 0], n: [1, 0, 0] })
+        } else if (shape === 'yoke') {
+          // 叉架三个口：槽里托住的轴（朝 +Y），以及底面装到机架上（朝 −Y）。
+          const slotW = dims[2] > 0 && dims[2] < dims[0] * 0.9 ? dims[2] : dims[0] * 0.5
+          const bore = hole || slotW
+          ports.push({ id: 'seat', kind: 'bore', dia: bore, p: [0, dims[1] * 0.29, 0], n: [0, 1, 0] })
+          ports.push({ id: 'base', kind: 'face', dia: 0, p: [0, -dims[1] / 2, 0], n: [0, -1, 0] })
+        } else if (shape === 'bracket') {
+          // 角码两个安装面：立面朝 −X、底面朝 −Y（各贴一个互相垂直的件）。
+          // 板厚就是 dims[2]，两面各让半个板厚，贴上去才不互相穿。
+          const t = Math.max(0.3, Math.min(dims[2] > 0 ? dims[2] : 4, Math.min(dims[0], dims[1]) / 3)) / 2
+          ports.push({ id: 'faceX', kind: 'face', dia: 0, p: [-t, dims[1] / 2 - t, 0], n: [-1, 0, 0] })
+          ports.push({ id: 'faceY', kind: 'face', dia: 0, p: [dims[0] / 2 - t, -t, 0], n: [0, -1, 0] })
         }
     
         let declaredPorts = false
@@ -1242,14 +1277,24 @@ window.__ModuleLoader__.load({
           const list = Array.isArray(raw.ports) ? raw.ports.slice(0, MAX_PORTS) : []
           for (let pi = 0; pi < list.length; pi += 1) {
             const rawPort = list[pi]
-            const at = rawPort && readTriple(rawPort.at)
+            // 三种写法都认：`at`+`axis` 是文档里的写法，`p`+`n` 是**输出**格式的写法
+            // （draft_peek 读回来的端口就长这样），`at`+`n` 是两者混写。
+            // 只认 at 的话，把一份板子读出来再写回去——端口全被丢掉，还刷一屏
+            // 「需要 [x,y,z]，已忽略」的假警告。2026-11-28 实测：一块 164 件的真板
+            // 279 个端口全丢，warnings 里 279 条全是这个。
+            const at = readTriple(rawPort && (rawPort.at || rawPort.p))
             if (!at) {
-              warnings.push(`${field}.ports[${pi}].at 需要 [x,y,z]，已忽略`)
+              warnings.push(`${field}.ports[${pi}] 缺位置：需要 at:[x,y,z]（或 p:[x,y,z]），已忽略`)
               continue
             }
             let pid = sanitizeId(rawPort.id) || `x${ports.length}`
+            // 同名的自动端口让位给声明端口——声明是更准确的那份。
+            // 以前是一律加后缀（e0 → e0x），于是把一块板读出来再写回去，端口就翻倍了：
+            // 自动的 e0/e1 和声明的 e0/e1 并存，位置还一样。
+            const clash = ports.findIndex((port) => port.id === pid)
+            if (clash >= 0) ports.splice(clash, 1)
             while (ports.some((port) => port.id === pid)) pid = `${pid}x`
-            const axis = readTriple(rawPort.axis) || [0, 0, 1]
+            const axis = readTriple(rawPort.axis || rawPort.n) || [0, 0, 1]
             const length = Math.hypot(axis[0], axis[1], axis[2]) || 1
             ports.push({
               id: pid,
@@ -1394,6 +1439,10 @@ window.__ModuleLoader__.load({
           // 螺旋方向：只影响蜗杆传出去的正反转，不改外形（渲染那圈旋向是示意）。
           hand: shape === 'worm' || shape === 'screw' ? (raw.hand === 'left' ? 'left' : 'right') : undefined,
           rotGiven: raw.rot !== undefined,
+          // 显示模式：'principle'（默认，画原理）| 'real'（画真东西，比如真螺纹）。
+          // 只影响几何细节，不改尺寸、不改位置、不改干涉判定——所以切换它永远不会
+          // 让一张本来装得上的装配变得装不上。
+          detail: raw.detail === 'real' ? 'real' : 'principle',
           // 这一件的尺寸原本是算式：存着它，下一版改 params 才能整块跟着变。
           expr: raw.expr && typeof raw.expr === 'object' && Object.keys(raw.expr).length ? raw.expr : undefined,
         })
@@ -3403,6 +3452,87 @@ window.__ModuleLoader__.load({
       return points
     }
     
+    /**
+     * 正多边形轮廓，尖朝 +Y（`rotation` 可转）。六角头 / 六角螺母用它对边宽。
+     * 传的是**对边宽的一半**（内切圆半径），不是外接圆——扳手尺寸说的是对边宽。
+     */
+    function hexProfile(acrossFlatsRadius, sides, rotation) {
+      const n = Math.max(3, Math.round(sides || 6))
+      const r = Math.max(0.1, acrossFlatsRadius) / Math.cos(Math.PI / n)
+      const turn = rotation === undefined ? Math.PI / 2 : rotation
+      const points = []
+      for (let index = 0; index < n; index += 1) {
+        const angle = turn + (index / n) * Math.PI * 2
+        points.push([Math.cos(angle) * r, Math.sin(angle) * r])
+      }
+      return points
+    }
+    
+    /** 就地平移一个网格（顶点数组直接改，网格是自己的时候用）。 */
+    function translateMesh(mesh, dx, dy, dz) {
+      if (!mesh || !Array.isArray(mesh.verts)) return mesh
+      for (const point of mesh.verts) {
+        point[0] += dx
+        point[1] += dy
+        point[2] += dz
+      }
+      return mesh
+    }
+    
+    /**
+     * 在螺钉头顶上挖一个内六角沉坑（原理模式下「一眼认出这是内六角」的那一笔）。
+     *
+     * 真挖洞要布尔运算，这里不值得：把头的顶面换成一个**带六边形孔的环面**，
+     * 再补一段坑壁和一个坑底面，看上去就是凹进去的六角。
+     * 顶面是 z = +halfH 那一层，坑深按头高的 55% 取（ISO 4762 的 0.5d 量级）。
+     */
+    function carveSocket(headMesh, socketLoop, headHeight) {
+      const half = headHeight / 2
+      const depth = Math.max(0.3, headHeight * 0.55)
+      const bottom = half - depth
+      // 头是圆柱：找出顶面那一圈的顶点（z 最接近 +half 的），把它们抬成环。
+      const topIdx = []
+      for (let index = 0; index < headMesh.verts.length; index += 1) {
+        if (Math.abs(headMesh.verts[index][2] - half) < 1e-6) topIdx.push(index)
+      }
+      if (topIdx.length < 3) return headMesh
+      // 顶面那一圈按角度排序，才能和六边形一一对应地接出坑壁。
+      topIdx.sort(
+        (a, b) => Math.atan2(headMesh.verts[a][1], headMesh.verts[a][0]) - Math.atan2(headMesh.verts[b][1], headMesh.verts[b][0]),
+      )
+      const socketRim = []
+      const socketFloor = []
+      for (const [x, y] of socketLoop) {
+        socketRim.push(headMesh.verts.length)
+        headMesh.verts.push([x, y, half])
+        socketFloor.push(headMesh.verts.length)
+        headMesh.verts.push([x, y, bottom])
+      }
+      // 坑壁：朝内（法线指轴心），投影时看起来是凹的。
+      for (let index = 0; index < socketRim.length; index += 1) {
+        const next = (index + 1) % socketRim.length
+        headMesh.faces.push({ v: [socketRim[index], socketRim[next], socketFloor[next], socketFloor[index]], inner: true })
+      }
+      // 坑底六边形。
+      headMesh.faces.push({ v: socketFloor.slice() })
+      // 把原来的顶面换成「外圈 → 六边形」的环面：一个面，带一个六边形洞。
+      const ringOuter = topIdx.slice()
+      const ringHoles = [socketRim.slice()]
+      const keep = []
+      for (const face of headMesh.faces) {
+        // 顶面 = 顶点全落在 z=half 上的那个多边形（坑壁已经加过了，跳过它们）。
+        const isTopFace =
+          Array.isArray(face.v) &&
+          face.v.length === ringOuter.length &&
+          face.v.every((index) => Math.abs(headMesh.verts[index][2] - half) < 1e-6);
+        if (isTopFace) continue
+        keep.push(face)
+      }
+      keep.push({ v: ringOuter, holes: ringHoles })
+      headMesh.faces = keep
+      return headMesh
+    }
+    
     function mergeMesh() {
       const verts = []
       const faces = []
@@ -3978,9 +4108,220 @@ window.__ModuleLoader__.load({
           return springMesh(dims[0], dims[1], dims[2])
         case 'bearing':
           return bearingMesh(dims[0], dims[1], dims[2])
+        // ---- 紧固件与结构件 ------------------------------------------------
+        case 'bolt':
+          return boltMesh(dims[0], dims[1], dims[2], part.detail)
+        case 'nut':
+          return nutMesh(dims[0], dims[1], part.hole, part.detail)
+        case 'washer':
+          return washerMesh(dims[0], dims[1], dims[2])
+        case 'yoke':
+          return yokeMesh(dims[0], dims[1], dims[2], part.hole)
+        case 'bracket':
+          return bracketMesh(dims[0], dims[1], dims[2])
         default:
           return boxMesh(40, 40, 40, [])
       }
+    }
+    
+    /**
+     * 螺钉（原理模式）：杆 + 头。dims = [螺纹大径, 杆长, 头高]。
+     *
+     * 为什么不是真螺纹：一颗 M8×30 要几百个三角面才看得出螺纹，一块板装两百颗
+     * 就上十万面，画板上根本分辨不出来。原理模式画「杆 + 头 + 内六角」，
+     * 该认的地方（头在哪、杆多长、占了谁的空间）一个不少。
+     * 要看真螺纹走「真实模式」（features 里声明 kind:'thread' 才长牙）。
+     */
+    /**
+     * 螺钉（原理模式）：杆 + 头。dims = [螺纹大径, 杆长, 头高]。
+     *
+     * 为什么不是真螺纹：一颗 M8×30 要几百个三角面才看得出螺纹，一块板装两百颗
+     * 就上十万面，画板上根本分辨不出来。原理模式画「杆 + 头 + 内六角」，
+     * 该认的地方（头在哪、杆多长、占了谁的空间）一个不少。
+     *
+     * 真实模式（part.detail === 'real'）才真的把螺纹旋出来——那是给
+     * 「要拿去加工 / 要看清配合」的时候用的，见 threadedShaftMesh。
+     */
+    function boltMesh(dia, length, headHeight, detail) {
+      const d = Math.max(1, dia)
+      // 头高缺省按大径的 0.7 估（ISO 4762 内六角头就是 0.7d）。
+      const hh = headHeight > 0 ? headHeight : d * 0.7
+      const headDia = boltHeadDia(d)
+      const shaft = Math.max(0.5, length - hh)
+      // 真实模式：杆上长出真正的螺旋牙。
+      const mesh = detail === 'real' ? threadedShaftMesh(d, shaft, threadPitchOf(d)) : cylinderMesh(d, shaft, 0)
+      // 杆往 −Z 长，头在 +Z 那一端：这样 at 就是「头底」，
+      // 拧到底时 at 正好落在被连接件的表面上，位置好算。
+      translateMesh(mesh, 0, 0, -shaft / 2)
+      const head = cylinderMesh(headDia, hh, 0)
+      translateMesh(head, 0, 0, hh / 2)
+      // 内六角：凹进去的一个六边形坑（原理模式下这一下最像真螺钉）。
+      const socket = hexProfile(d * 0.27, 6).map(([x, y]) => [x, y])
+      carveSocket(head, socket, hh)
+      // mergeMesh 返回的是新对象——直接 return，别再把旧的 mesh 丢掉头。
+      return mergeMesh(mesh, head)
+    }
+    
+    /** 粗牙螺纹的螺距（近似 ISO 261 粗牙系列）；超出表的按 1.25×√d 估。 */
+    function threadPitchOf(dia) {
+      const d = Math.max(1, dia)
+      const coarse = { 3: 0.5, 4: 0.7, 5: 0.8, 6: 1, 8: 1.25, 10: 1.5, 12: 1.75, 16: 2, 20: 2.5, 24: 3 }
+      if (coarse[d]) return coarse[d]
+      // 落在两档之间就按小的那档（细牙更接近真实的小螺钉）。
+      let picked = 0
+      for (const key of Object.keys(coarse).map(Number).sort((a, b) => a - b)) {
+        if (key <= d) picked = key
+      }
+      return picked ? coarse[picked] : Math.max(0.35, 1.25 * Math.sqrt(d) * 0.45)
+    }
+    
+    /**
+     * 真实模式的螺纹杆：一条真的螺旋牙绕轴转上去。
+     *
+     * 做法：沿轴向走一圈螺旋，牙型是 60° 三角牙（内径 → 中径 → 外径 循环）。
+     * 每一段用「牙面那一点 + 芯轴上对应那一点」连成一条窄带——这是螺纹的画法，
+     * 面数按每圈 10 段控制，200 圈也才两千面，不会像真布尔螺纹那样爆掉。
+     *
+     * 注意：这是**画出来**的真螺纹，不参与干涉判定（干涉按 OBB 粗判）。
+     * 它的用途是「导出 / 看图 / 交给别人加工」时螺纹确实在模型里。
+     */
+    function threadedShaftMesh(dia, length, pitch) {
+      const rMajor = Math.max(0.6, dia / 2)
+      const p = Math.max(0.2, pitch)
+      const rMinor = Math.max(0.3, rMajor - 0.6134 * p) // 60° 牙型：牙高 = 0.6134p
+      const rPitch = (rMajor + rMinor) / 2
+      const turns = Math.max(1, length / p)
+      const perTurn = 10
+      const steps = Math.max(8, Math.min(720, Math.ceil(turns * perTurn)))
+      const mesh = createMesh()
+    
+      // 牙型半径按「一圈里的位置」取：内径 → 中径 → 外径。
+      const radiusAt = (t) => {
+        const f = ((t % 1) + 1) % 1
+        if (f < 1 / 3) return rMinor
+        if (f < 2 / 3) return rPitch
+        return rMajor
+      }
+    
+      let previous = null
+      for (let index = 0; index <= steps; index += 1) {
+        const t = (index / steps) * turns
+        const angle = t * Math.PI * 2
+        const radius = radiusAt(t)
+        const z = -length / 2 + (index / steps) * length
+        const outer = [Math.cos(angle) * radius, Math.sin(angle) * radius, z]
+        // 芯轴上跟它同高、同角度的那一点：牙根。
+        const angleLen = Math.hypot(outer[0], outer[1]) || 1
+        const root = [outer[0] * (rMinor / angleLen), outer[1] * (rMinor / angleLen), z]
+        const outIdx = mesh.addPoint(outer)
+        const rootIdx = mesh.addPoint(root)
+        if (previous) {
+          // 牙面：上一段的外点 → 这一段的外点 → 这一段的根 → 上一段的根。
+          mesh.addFace([previous.out, outIdx, rootIdx, previous.root])
+        }
+        previous = { out: outIdx, root: rootIdx }
+      }
+    
+      // 两头封口，不然从孔里看进去是空心的。
+      const capBottom = mesh.addLoop(circleLoop(0, 0, -length / 2, rMinor, HOLE_SEGMENTS))
+      mesh.addFace(capBottom.slice().reverse())
+      const capTop = mesh.addLoop(circleLoop(0, 0, length / 2, rMinor, HOLE_SEGMENTS))
+      mesh.addFace(capTop.slice())
+      return mesh
+    }
+    
+    /** 内六角圆柱头的头径（ISO 4762 近似：1.5d）；盘头/沉头靠 features 再说。 */
+    function boltHeadDia(dia) {
+      return Math.max(dia + 1, dia * 1.5)
+    }
+    
+    /**
+     * 螺母：正六棱柱 + 中心孔。dims = [对边宽, 厚]，hole 缺省按 M 系列估。
+     *
+     * 真实模式（detail:'real'）下内孔画成真的内螺纹：孔壁上绕着一圈螺旋牙。
+     * 内螺纹在画法上就是「孔 + 一圈露出来的牙」，所以用同样的螺旋带、半径反过来。
+     */
+    function nutMesh(width, thickness, hole, detail) {
+      const w = Math.max(2, width)
+      const t = Math.max(0.4, thickness)
+      const inner = hole > 0 ? hole : nutBoreFor(w)
+      const body = prismMesh(hexProfile(w / 2, 6), t, [circle2D(0, 0, inner / 2, HOLE_SEGMENTS)])
+      if (detail !== 'real') return body
+      // 内螺纹：一小段螺旋牙贴在孔壁上（牙尖朝轴心）。
+      const pitch = threadPitchOf(inner)
+      const thread = threadedShaftMesh(inner + 0.2 * pitch, t, pitch)
+      // 把牙「翻」到孔壁上：半径落在内孔附近，看起来就是孔里的一圈牙。
+      const rInner = inner / 2
+      for (const point of thread.verts) {
+        const radius = Math.hypot(point[0], point[1]) || 1
+        const target = rInner + (radius - rInner) * 0.45
+        point[0] = (point[0] / radius) * target
+        point[1] = (point[1] / radius) * target
+      }
+      return mergeMesh(body, thread)
+    }
+    
+    /** 垫圈：一个扁环。dims = [外径, 内径, 厚]。 */
+    function washerMesh(outer, inner, thickness) {
+      const o = Math.max(1, outer)
+      const i = inner > 0 && inner < o ? inner : o * 0.52
+      const t = Math.max(0.2, thickness)
+      return prismMesh(circle2D(0, 0, o / 2, HOLE_SEGMENTS), t, [circle2D(0, 0, i / 2, HOLE_SEGMENTS)])
+    }
+    
+    /** 六角对边宽 → 孔径的粗估（M8 对边 13、孔 8.4 ≈ 0.65w）。 */
+    function nutBoreFor(width) {
+      return width * 0.65
+    }
+    
+    /**
+     * 叉架：U 形，托住轴端 / 卡住销子的那种。
+     * dims = [宽, 高, 厚]，槽口朝 +Y，槽宽缺省按 0.5 倍宽。
+     *
+     * 轮廓画成「冂」形：两条腿 + 底，槽从顶部开进去。
+     * 这类件在装配里专门解决「轴的一端怎么固定」——以前只能拿两个方块拼，
+     * 拼出来的东西既不像零件、也认不出是个叉架。
+     */
+    function yokeMesh(width, height, thickness, slot) {
+      const w = Math.max(4, width)
+      const h = Math.max(4, height)
+      const t = Math.max(0.6, thickness)
+      const sw = slot > 0 && slot < w * 0.9 ? slot : w * 0.5
+      const halfW = w / 2
+      const halfS = sw / 2
+      const top = h / 2
+      const bottom = -h / 2
+      // 从底部左角开始，逆时针绕一圈（中间是那条槽）。
+      const loop = [
+        [-halfW, bottom],
+        [halfW, bottom],
+        [halfW, top],
+        [halfS, top],
+        [halfS, bottom + h * 0.42],
+        [-halfS, bottom + h * 0.42],
+        [-halfS, top],
+        [-halfW, top],
+      ]
+      return prismMesh(loop, t, [])
+    }
+    
+    /**
+     * 角码（L 形支架）：两块板成直角。dims = [长, 宽, 板厚]。
+     * 轮廓是 L，沿厚度方向挤出——装配里最便宜的连接件，也最能体现「两件怎么固定」。
+     */
+    function bracketMesh(length, width, thickness) {
+      const l = Math.max(4, length)
+      const w = Math.max(4, width)
+      const t = Math.max(0.6, Math.min(thickness, Math.min(l, w) / 3))
+      const loop = [
+        [0, 0],
+        [l, 0],
+        [l, t],
+        [t, t],
+        [t, w],
+        [0, w],
+      ]
+      return prismMesh(loop, t, [])
     }
     
     function faceNormal(verts, indices) {

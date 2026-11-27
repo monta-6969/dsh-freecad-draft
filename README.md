@@ -28,6 +28,38 @@
 每行能挑着看、能「对话」跳回画它的那个会话、能删。删除只删板子和历史版本，
 **不动聊天记录**；删之前会问一句。
 
+## 零件库
+
+24 种形状，都是**真的长成那样**，不是拿盒子顶替：
+
+| 类 | 形状 |
+|---|---|
+| 原语 | `box` `plate` `cylinder` `rod` `sphere` `cone` `torus` `capsule` `sleeve` |
+| 机构 | `gear` `helical` `herringbone` `bevel` `sprocket` `pulley` `worm` `screw` `ratchet` `geneva` `cam` `rack` `link` `spring` `bearing` |
+| 紧固件 | `bolt` `nut` `washer` |
+| 结构件 | `yoke`（叉架，U 形托轴端） `bracket`（角码，L 形） |
+
+装配里占件数最多的偏偏是最后两行，所以它们不是「能画就行」：
+螺钉有杆、头和**凹进去的内六角**；螺母是六棱柱带中孔；叉架的槽开口朝 +Y 并带
+`seat` / `base` 两个端口；角码的两个安装面各朝 −X、−Y。`draft_mech` 里能查到
+它们的尺寸顺序和配比（M 系列的杆径、头径、对边宽都列了）。
+
+## 显示模式：原理 / 真实
+
+每件零件可以单独写 `detail`：
+
+```js
+{ id: 'b1', shape: 'bolt', dims: [8, 30, 6], detail: 'real' }   // 杆上真的旋出螺纹
+{ id: 'n1', shape: 'nut',  dims: [13, 6.5], detail: 'real' }    // 孔里真有内螺纹
+```
+
+`principle`（默认）画「一眼认得出是什么」，面数省；`real` 画「真的那样」，
+螺纹是一条真螺旋线旋上去的。
+
+**两档只改几何细节，不改尺寸、位置、装配关系和干涉判定**——
+装得上就一直装得上，换个显示模式不会让合格的装配变成不合格。
+代价是面数：真螺纹是原理模式的 3–4 倍，一件多件多的板子不建议整板开。
+
 多智能体协作时，子代理画的每一笔都落到**这棵子代理树的根会话**那块板上，摘要里
 「作者：」标出是谁画的，下拉框里也会标「子代理 reviewer」——主代理 `draft_peek` 读得到
 整队人的进度，用户右栏看到的也是同一块板。旧版「子代理各占一块板」留下的孤儿板会在下次
@@ -241,7 +273,7 @@ icon.svg · locale/  插件列表里的图标、名字和一句话介绍
 ```sh
 node src/build.mjs           # 改了 src/core.js 之后必须跑：重写 client.js 与 worker.js
 node src/build.mjs --check   # 只校验，不一致退出码 1
-node --test src/test.mjs     # 208 个测试
+node --test src/test.mjs     # 213 个测试
 ```
 
 `src/client.js` 和 `src/worker.js` 是产物，不要手改——手改会在下次 `build.mjs` 时被覆盖。

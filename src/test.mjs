@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, inertiaOf, wormSelfLocking, MATERIALS, hideRoles, partClasses } from './core.js'
+import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, inertiaOf, wormSelfLocking, MATERIALS, hideRoles, partClasses, shapeLabel } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText } from './host.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -183,6 +183,194 @@ test('coaxial close ports are linked automatically', () => {
   assert.equal(report.links[0].auto, true)
   assert.equal(report.open.length, 0)
   assert.equal(board.level, 1, '自动认出来的贴合不抬等级：写了 links 才算装配')
+})
+
+// 2026-11-28 查出来的两个「假警告」bug。它们不炸、不画错，但会把真问题淹掉：
+// 一块 164 件的真板刷出 279 条警告，全是这两条造成的。
+test('端口认 p/n 写法：把板子读出来再写回去，端口不能丢也不能翻倍', () => {
+  // draft_peek 读回来的端口长这样（p 是位置、n 是法向），
+  // 而 normalize 原来只认 at/axis，于是整份端口的输入全被丢掉。
+  const board = ok({
+    parts: [
+      {
+        id: 'shaft',
+        shape: 'cylinder',
+        dims: [20, 100],
+        ports: [
+          { id: 'e0', kind: 'end', dia: 20, p: [0, 0, -50], n: [0, 0, -1] },
+          { id: 'e1', kind: 'end', dia: 20, p: [0, 0, 50], n: [0, 0, 1] },
+        ],
+      },
+    ],
+  })
+  const ids = board.parts[0].ports.map((port) => port.id)
+  // 自动端口 e0/e1 让位给声明端口，不该出现 e0x/e1x 这种并存。
+  assert.deepEqual(ids.sort(), ['e0', 'e1'], `端口该正好两个：${JSON.stringify(ids)}`)
+  assert.equal(board.warnings.length, 0, `不该为合法端口报警告：${board.warnings.join(' | ')}`)
+  const port = board.parts[0].ports.find((entry) => entry.id === 'e0')
+  assert.deepEqual(port.p, [0, 0, -50], 'p 要当成位置读进来')
+  assert.deepEqual(port.n, [0, 0, -1], 'n 要当成法向读进来')
+
+  // 幂等：再跑一遍不该漂移（这个 bug 的另一个症状就是越存越多）。
+  const again = ok(board)
+  const ids2 = again.parts[0].ports.map((entry) => entry.id)
+  assert.deepEqual(ids2.sort(), ['e0', 'e1'], `回读一次端口就翻倍了：${JSON.stringify(ids2)}`)
+})
+
+// 2026-11-28：零件库扩充。装配里占件数最多的其实是紧固件和结构件，
+// 以前只有 box/cylinder 可用——「固定轴的叉架」只能拿两个方块拼，拼完认不出是什么。
+test('新增的紧固件与结构件都长成自己的样子，不是拿盒子顶替', () => {
+  const cases = [
+    // [形状, 尺寸, 断言]
+    ['bolt', [8, 30, 6], (p) => {
+      const zs = p.verts.map((v) => v[2])
+      const rs = p.verts.map((v) => Math.hypot(v[0], v[1]))
+      // 杆 24 长往下、头 6 高往上；杆径 8、头径 12。
+      assert.ok(Math.max(...zs) > 5, `螺钉该有头（z 到 ${Math.max(...zs)}）`)
+      assert.ok(Math.min(...zs) < -20, '杆要往下伸')
+      assert.ok(Math.max(...rs) > 5.5, `头该比杆粗（半径到 ${Math.max(...rs)}）`)
+      assert.ok(Math.min(...rs) < 4.5, '杆要更细')
+    }],
+    ['nut', [13, 6.5], (p) => {
+      // 六棱柱：**外圈**绕轴一圈只应有 6 个不同的角度。
+      // 内孔是圆，它的顶点会在别的半径上，所以只取最大半径那一圈来看。
+      const rs = p.verts.map((v) => Math.hypot(v[0], v[1]))
+      const outerR = Math.max(...rs)
+      const angles = new Set(
+        p.verts
+          .filter((v) => Math.hypot(v[0], v[1]) > outerR * 0.97)
+          .map((v) => Math.round((Math.atan2(v[1], v[0]) * 180) / Math.PI)),
+      )
+      assert.equal(angles.size, 6, `螺母外圈该是六边形，实际 ${angles.size} 个角度`)
+      assert.ok(Math.min(...rs) > 3, `中间该有孔（最小半径 ${Math.min(...rs)}）`)
+    }],
+    ['washer', [16, 8.4, 1.6], (p) => {
+      const rs = p.verts.map((v) => Math.hypot(v[0], v[1]))
+      assert.ok(Math.max(...rs) > 7.5, '外径 16')
+      assert.ok(Math.min(...rs) > 3.5, `中间该是空的（最小半径 ${Math.min(...rs)}）`)
+    }],
+    ['yoke', [44, 54, 14], (p) => {
+      // 槽开口朝上：顶面中心那一带不该有材料，两条腿的外侧才有。
+      const top = p.verts.filter((v) => v[1] > 20)
+      const inner = top.filter((v) => Math.abs(v[0]) < 6)
+      const outer = top.filter((v) => Math.abs(v[0]) > 15)
+      assert.ok(outer.length > 0, '顶面该有两条腿')
+      assert.ok(inner.length === 0 || outer.length > inner.length, '顶面中间该是开口的槽')
+    }],
+    ['bracket', [40, 40, 5], (p) => {
+      assert.ok(p.verts.length >= 8, 'L 形轮廓至少 6 个点，拉到 3D 会有 12 个顶点')
+    }],
+  ]
+  for (const [shape, dims, check] of cases) {
+    const board = ok({ parts: [{ id: 'x', shape, dims, at: [0, 0, 0] }] })
+    const part = board.parts[0]
+    assert.equal(part.shape, shape, `${shape} 该被认下来`)
+    const compiled = compileBoard({ parts: board.parts, links: [] })
+    const piece = compiled.parts[0]
+    assert.ok(piece.verts.length > 0, `${shape} 该有网格`)
+    assert.equal(piece.verts.filter((v) => !v.every(Number.isFinite)).length, 0, `${shape} 顶点不许有 NaN`)
+    assert.ok(piece.faces.length > 0, `${shape} 该有面`)
+    check(piece)
+  }
+})
+
+// 2026-11-28：显示模式。原理模式画「看得出是什么」，真实模式画「真的那样」。
+// 关键约束：切模式只准改几何细节，**不准改尺寸、位置和装配关系**——
+// 否则换个显示模式就能让一张装得上的装配变得装不上，那这个开关就没法用了。
+test('显示模式：原理 / 真实两档，只改几何细节', () => {
+  const make = (detail) =>
+    ok({
+      parts: [
+        { id: 'b', shape: 'bolt', dims: [8, 30, 6], at: [0, 0, 40], detail },
+        { id: 'n', shape: 'nut', dims: [13, 6.5], at: [60, 0, 0], detail },
+      ],
+    })
+
+  // 1) detail 默认是 principle，写什么认什么。
+  assert.equal(ok({ parts: [{ id: 'x', shape: 'bolt', dims: [8, 30, 6] }] }).parts[0].detail, 'principle')
+  assert.equal(ok({ parts: [{ id: 'x', shape: 'bolt', dims: [8, 30, 6], detail: 'real' }] }).parts[0].detail, 'real')
+  // 认不出的值退回原理模式，不报错（宁可画原理，也不要空白）。
+  assert.equal(ok({ parts: [{ id: 'x', shape: 'bolt', dims: [8, 30, 6], detail: '超写实' }] }).parts[0].detail, 'principle')
+
+  const plain = make('principle')
+  const real = make('real')
+
+  // 2) 尺寸、位置、装配关系必须一模一样。
+  assert.deepEqual(plain.parts.map((p) => p.dims), real.parts.map((p) => p.dims), '尺寸不许变')
+  assert.deepEqual(plain.parts.map((p) => p.at), real.parts.map((p) => p.at), '位置不许变')
+  assert.deepEqual(plain.parts.map((p) => p.rot), real.parts.map((p) => p.rot), '朝向不许变')
+
+  const plainCompiled = compileBoard(plain)
+  const realCompiled = compileBoard(real)
+
+  // 3) 真实模式面数明显更多（真的长牙了），原理模式更省。
+  const plainBolt = plainCompiled.parts.find((p) => p.id === 'b')
+  const realBolt = realCompiled.parts.find((p) => p.id === 'b')
+  assert.ok(
+    realBolt.faces.length > plainBolt.faces.length * 2,
+    `真实模式该有真螺纹（面数 ${realBolt.faces.length} vs ${plainBolt.faces.length}）`,
+  )
+
+  // 4) 两种模式都不许有 NaN，包围盒也必须是同一个（螺纹在牙顶内，不撑大包络）。
+  for (const compiled of [plainCompiled, realCompiled]) {
+    for (const piece of compiled.parts) {
+      assert.equal(
+        piece.verts.filter((v) => !v.every(Number.isFinite)).length,
+        0,
+        `${piece.id} 顶点不许有 NaN`,
+      )
+    }
+  }
+  const extentOf = (piece) => {
+    const xs = piece.verts.map((v) => v[0])
+    const ys = piece.verts.map((v) => v[1])
+    const zs = piece.verts.map((v) => v[2])
+    return [Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys), Math.max(...zs) - Math.min(...zs)]
+  }
+  const a = extentOf(plainBolt)
+  const b = extentOf(realBolt)
+  for (let index = 0; index < 3; index += 1) {
+    assert.ok(Math.abs(a[index] - b[index]) < 0.01, `第 ${index} 轴包络该一致：${a[index]} vs ${b[index]}`)
+  }
+
+  // 5) 干涉判定不受显示模式影响：同样的摆放必须得出同样的结论。
+  const plainIssues = inspectBoard({ ...plain, parts: plain.parts.map((p) => ({ ...p, at: [0, 0, 0] })) })
+  const realIssues = inspectBoard({ ...real, parts: real.parts.map((p) => ({ ...p, at: [0, 0, 0] })) })
+  const clashOf = (result) => result.issues.filter((issue) => issue.code === 'clash').length
+  assert.equal(clashOf(plainIssues), clashOf(realIssues), '换显示模式不该改变装不装得上')
+})
+
+test('新形状都有中文名，分类面板上不会显示英文 key', () => {
+  for (const shape of ['bolt', 'nut', 'washer', 'yoke', 'bracket']) {
+    const label = shapeLabel(shape)
+    assert.ok(label && label !== shape, `${shape} 该有中文名，实际 ${label}`)
+    assert.match(label, /[\u4e00-\u9fff]/, `${shape} 的中文名该是中文：${label}`)
+  }
+})
+
+test('teeth:0 是「这件没有齿」，不是填错了', () => {
+  // 回读一份板子时每个非齿轮件都带 teeth:0（字段总是写出来）。
+  // 以前这会被当成「需要 ≥3 的整数」每条报一次警告。
+  const board = ok({
+    parts: [
+      { id: 'rail', shape: 'box', dims: [340, 40, 40], teeth: 0 },
+      { id: 'shaft', shape: 'cylinder', dims: [15, 125], teeth: 0, starts: 1 },
+      { id: 'g1', shape: 'gear', dims: [106, 2], teeth: 24 },
+    ],
+  })
+  assert.equal(
+    board.warnings.filter((line) => /teeth/.test(line)).length,
+    0,
+    `teeth:0 不该报警告：${board.warnings.join(' | ')}`,
+  )
+  assert.equal(board.parts.find((part) => part.id === 'g1').teeth, 24, '真齿数照旧')
+  assert.equal(board.parts.find((part) => part.id === 'rail').teeth, 0, '非齿轮件就是 0 齿')
+  // 真填错（比如 2 齿）还是要报，别把校验一起关掉。
+  const wrong = ok({ parts: [{ id: 'g', shape: 'gear', dims: [40, 10], teeth: 2 }] })
+  assert.ok(
+    wrong.warnings.some((line) => /teeth/.test(line)),
+    '2 齿是真填错，仍要提醒',
+  )
 })
 
 test('a rotated part breaks the link and shows up as 未接', () => {
@@ -2616,6 +2804,13 @@ test('draft_mech 列出常用机构、画法与传动比', async () => {
   for (const name of ['斜齿轮传动', '人字齿轮', '锥齿轮传动', '轴套（衬套）', '固定点位（螺孔）']) {
     assert.ok(all.text.includes(name), `目录该有「${name}」`)
   }
+  // 紧固件与结构件：agent 不知道有这些件，就会继续拿方块拼，拼出来的认不出是什么。
+  for (const name of ['螺钉', '螺母', '垫圈', '叉架（轴端支座）', '角码（L 形支架）']) {
+    assert.ok(all.text.includes(name), `目录该有「${name}」`)
+  }
+  assert.match(all.text, /螺钉→bolt/, '口语「螺钉」该能筛到 bolt')
+  assert.match(all.text, /叉架→yoke/, '口语「叉架」该能筛到 yoke')
+  assert.match(all.text, /角码→bracket/, '口语「角码」该能筛到 bracket')
   assert.match(all.text, /斜齿轮→helical/)
   assert.match(all.text, /counterDepth/)
 

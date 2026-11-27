@@ -218,6 +218,46 @@ const MECH_CATALOG = [
     note: 'spec 认 M3–M24，底孔 = 公称 − 粗牙螺距，自动算；也可以直接给 dia。沉孔写 counter:14（埋头孔直径）、counterDepth:4。每个螺孔都会变成可对接的端口。',
     ratio: '底孔 ≈ 公称直径 − 螺距',
   },
+  {
+    name: '螺钉',
+    shape: 'bolt',
+    desc: '把两件拧在一起的那颗钉。原理模式下画成「杆 + 头 + 内六角」，该认的都认得出。',
+    how: '{shape:"bolt", dims:[螺纹大径, 杆长, 头高]}  // 如 M8×30：{dims:[8,30,6]}',
+    note: 'at 落在**头底面**上，所以拧到底时 at 正好是被连接件的表面位置，不用自己加头高。头高省略按 0.7×大径。杆朝 −Z 伸、头在 +Z。',
+    ratio: 'M 系列：M3/4/5/6/8/10/12 的头径分别是 5.5/7/8.5/10/13/16/18',
+  },
+  {
+    name: '螺母',
+    shape: 'nut',
+    desc: '和螺钉配的六角螺母。',
+    how: '{shape:"nut", dims:[对边宽, 厚]}  // M8：{dims:[13, 6.5]}',
+    note: '对边宽是扳手尺寸（不是对角）。中孔按 0.65×对边宽自动开；要指定就加 features:[{kind:"bore",dia:8.4}]。',
+    ratio: '对边宽 ≈ 1.6×螺纹公称',
+  },
+  {
+    name: '垫圈',
+    shape: 'washer',
+    desc: '压在螺钉头/螺母下面的扁环：分散压力、防松、保护软材料表面。',
+    how: '{shape:"washer", dims:[外径, 内径, 厚]}  // M8：{dims:[16, 8.4, 1.6]}',
+    note: '内径默认按外径的 52% 开；和螺钉同心摆放即可，不用特意对齐。',
+    ratio: '外径 ≈ 2×螺纹公称',
+  },
+  {
+    name: '叉架（轴端支座）',
+    shape: 'yoke',
+    desc: 'U 形叉口：托住轴端、卡住销子的那种支座。装配里专门解决「轴的一端怎么固定」。',
+    how: '{shape:"yoke", dims:[宽, 高, 厚]}  // 槽口朝 +Y',
+    note: '槽宽缺省 0.5×宽，要卡具体轴径就写 features:[{kind:"bore",dia:轴径}] 或 dims 里第三个数以后再说。端口两个：seat（槽里托的轴，朝 +Y）、base（底面装机架，朝 −Y）。',
+    ratio: '槽宽 ≈ 轴径 + 0.2（间隙配合）',
+  },
+  {
+    name: '角码（L 形支架）',
+    shape: 'bracket',
+    desc: '两块板成直角的连接件。最便宜的固定方式，也最容易看清「这两件是怎么连上的」。',
+    how: '{shape:"bracket", dims:[长, 宽, 板厚]}',
+    note: '轮廓是 L：立面朝 −X、底面朝 −Y，两个端口 faceX / faceY 各贴一个互相垂直的件。板厚超过短边三分之一会自动夹住，别写太厚。',
+    ratio: '板厚 2–5 mm 覆盖大多数钣金/型材',
+  },
 ]
 
 const DESC_WORDS = [
@@ -225,6 +265,7 @@ const DESC_WORDS = [
   ['齿条', 'rack'], ['带轮', 'pulley'], ['链轮', 'sprocket'],
   ['凸轮', 'cam'], ['棘轮', 'ratchet'], ['槽轮', 'geneva'], ['蜗杆', 'worm'],
   ['丝杠', 'screw'], ['弹簧', 'spring'], ['轴承', 'bearing'], ['轴套', 'sleeve'], ['连杆', 'link'],
+  ['螺钉', 'bolt'], ['螺栓', 'bolt'], ['螺母', 'nut'], ['垫圈', 'washer'], ['叉架', 'yoke'], ['角码', 'bracket'],
 ]
 
 function catalogText(only) {
@@ -572,6 +613,14 @@ export function apply(ctx, rawConfig) {
               spin: { type: 'number', description: '转速 rpm（绕自身轴，右手定则，负数=反转）。给主动件写一个，下游每一件的转速与转向都由齿数/直径比算出来，摘要里有一行「转速：」。' },
               slots: { type: 'number', description: '槽数（geneva），默认 4。' },
               oblique: { type: 'boolean', description: 'true = 这一件是有意斜放的，角度检查不再提示它。' },
+              detail: {
+                type: 'string',
+                enum: ['principle', 'real'],
+                description:
+                  '显示模式，默认 principle。principle 画原理（螺钉是杆+头+内六角，快、面少）；real 画真的（螺钉杆上真的旋出螺纹、螺母孔里真有内螺纹）。'
+                  + '两档只改几何细节，**不改尺寸、位置、装配关系和干涉判定**——装得上就一直装得上。'
+                  + '件数多的时候别整板开 real：真螺纹的面数是原理模式的 3–4 倍。',
+              },
               dims: {
                 type: 'array',
                 items: { type: 'number' },
