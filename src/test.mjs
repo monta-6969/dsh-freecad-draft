@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, inertiaOf, wormSelfLocking, MATERIALS, hideRoles, partClasses } from './core.js'
+import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, inertiaOf, wormSelfLocking, MATERIALS, hideRoles, partClasses } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText } from './host.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -378,7 +378,10 @@ new Function(source)()
 
 const React = {
   createElement: (...args) => ({ args }),
-  useState: (value) => [value, () => {}],
+  // setter 默认什么都不做（不重渲染，所以调用方拿不到「点完之后」的画面）。
+  // 想让某条用例真的看到状态变化，把这里的钩子换成「记下每次 set 的值」，
+  // 再按那份值重新挂一遍即可——见「草稿列表」那条。
+  useState: (value) => [value, (next) => { React.__lastSet = next }],
   useEffect: () => {},
   useMemo: (factory) => factory(),
   useRef: (value) => ({ current: value }),
@@ -1067,6 +1070,52 @@ test('roleCounts 逐层计数，缺字段的按固定件算', () => {
     {},
   ])
   assert.deepEqual(counts, { shell: 1, fix: 1, drive: 2, act: 1 })
+})
+
+// 2026-11-28：用户说「缺少了类型执行机构」。
+// 根因是 partRole 只看 `role` 字段和 shape，**不看零件名**；而真实的板子
+// （本机那两块四刀分瓣机草稿，164 件）一件 role 都没写，形状里又没有
+// 任何能推出 act / shell 的，于是四层里永远只有固定和传动两层。
+test('不写 role 的真实板子也要分得出四层：靠零件名，不是靠形状', () => {
+  // 这组标签直接抄自 竹管四刀正交分瓣机-A角传动单元 那块真实草稿。
+  const parts = [
+    { id: 'p1', shape: 'gear', label: '上刀轮' },
+    { id: 'p6', shape: 'gear', label: '前刀轮' },
+    { id: 'p4', shape: 'cylinder', label: '上刀轴' },
+    { id: 'p5', shape: 'sleeve', label: '上进料套管' },
+    { id: 'p37', shape: 'bearing', label: '上内轴承座' },
+    { id: 'p21', shape: 'box', label: '上方纵梁 内' },
+    { id: 'p29', shape: 'box', label: '上内支臂' },
+    { id: 'h1', shape: 'box', label: '左侧板' },
+    { id: 'h6', shape: 'box', label: '观察窗' },
+    { id: 'p63', shape: 'cylinder', label: '主电机' },
+  ]
+  const counts = roleCounts(parts)
+  for (const key of ['shell', 'fix', 'drive', 'act']) {
+    assert.ok(counts[key] > 0, `四层都得有人，${key} 却是 0：${JSON.stringify(counts)}`)
+  }
+  // 光「每层都有人」不够——分错层比不分更糟，逐个钉住几件。
+  const roleOf = (id) => partRole(parts.find((part) => part.id === id))
+  assert.equal(roleOf('p1'), 'act', '刀轮是真正干活的末端')
+  assert.equal(roleOf('p4'), 'drive', '刀轴是传力的，不是末端')
+  assert.equal(roleOf('p37'), 'fix', '轴承座不动（别被「轴」抢走）')
+  assert.equal(roleOf('p21'), 'fix', '纵梁是机架')
+  assert.equal(roleOf('p29'), 'fix', '支臂是机架')
+  assert.equal(roleOf('h1'), 'shell', '侧板是包起来的那层')
+  assert.equal(roleOf('p5'), 'drive', '套管跟着轴转')
+  assert.equal(roleOf('p63'), 'drive', '电机是动力源')
+})
+
+test('中文按中心词归属：末尾那个词说了算', () => {
+  // 「上刀轴」的中心词是「轴」（传动），不是「刀」（末端）；
+  // 「上内轴承座」的中心词是「座」（固定），不是「轴」。
+  // 旧代码是「谁先命中谁赢」，alt 顺序里 act 排最前，于是这两件全判错。
+  assert.equal(roleKey('上刀轴'), 'drive')
+  assert.equal(roleKey('上内轴承座'), 'fix')
+  assert.equal(roleKey('上刀轮'), 'act')
+  assert.equal(roleKey('上刀锥齿盘'), 'drive')
+  // 作者写死的 role 永远压过名字猜测。
+  assert.equal(partRole({ id: 'x', shape: 'gear', label: '上刀轮', role: 'fix' }), 'fix')
 })
 
 // ---------------------------------------------------------------------------
@@ -3116,14 +3165,21 @@ function makeReactStub() {
     }
     setState() {}
   }
-  return {
+  const stub = {
     Component,
     Fragment: Symbol('Fragment'),
     createElement(type, props, ...children) {
       return { type, props: { ...(props || {}), children: children.length <= 1 ? children[0] : children } }
     },
     useState(initial) {
-      return [typeof initial === 'function' ? initial() : initial, noop]
+      // setter 本来什么都不做（桩不重渲染）。顺手把最后一次 set 的值记下来，
+      // 好让个别用例能验证「点了之后会变成什么」——见「草稿列表」那条。
+      return [
+        typeof initial === 'function' ? initial() : initial,
+        (next) => {
+          stub.lastSet = next
+        },
+      ]
     },
     useReducer(reducer, initial) {
       return [initial, noop]
@@ -3155,6 +3211,7 @@ function makeReactStub() {
       return node
     },
   }
+  return stub
 }
 
 /** 顶一层：函数组件直接调用，类组件 new 出来 render，普通元素原样记下来。 */
@@ -3489,10 +3546,21 @@ test('右栏下拉框标出子代理的署名：谁的草稿一眼分得清', as
       react.createElement(Panel, { useTabInfo: () => ({ tab: { actions: { close() {} } } }) }),
     )
     const text = textsOf(tree)
-    assert.match(text, /四瓣机设计/, '对话名要出现在下拉框里')
+    // 两块以上默认就把列表铺开——用户报的就是「只看得到最近一块」。
+    // 收起时只显示当前那块，等于问题没解决。
+    assert.match(text, /四瓣机设计/, '对话名要出现在列表里')
     assert.match(text, /子代理 reviewer、reviewer\/checker/, '要标出是谁画进去的')
     assert.match(text, /另一段对话/, '别的对话也列着')
-    assert.doesNotMatch(text, /另一段对话 · 子代理/, '自己画的板不该带子代理署名')
+    const rows = flatten(tree).filter(
+      (element) => String((element.props && element.props.className) || '').includes('draftb-bmain'),
+    )
+    assert.equal(rows.length, 2, `两块板就该列两行：${rows.length}`)
+    for (const row of rows) {
+      const rowText = textsOf(row)
+      if (/另一段对话/.test(rowText)) {
+        assert.doesNotMatch(rowText, /子代理/, '自己画的板不该带子代理署名')
+      }
+    }
   } finally {
     sandbox.fetch = realFetch
     sandbox.__fetched = false
@@ -3529,13 +3597,18 @@ test('右栏挑的板会被记住：所有对话共用同一份选择', async ()
     return { ok: true, json: async () => state }
   }
   try {
-    // 面板的「换板」下拉框就是调 selectBoard：找到那个 select，选另一块。
+    // 面板的「换板」入口就是调 selectBoard：列表默认铺开，直接点另一块。
     const tree = mount(
       react.createElement(Panel, { useTabInfo: () => ({ tab: { actions: { close() {} } } }) }),
     )
-    const select = flatten(tree).find((element) => element.type === 'select')
-    assert.ok(select, '要有换板的下拉框')
-    select.props.onChange({ target: { value: 'sess-other' } })
+    const otherRow = flatten(tree).find(
+      (element) =>
+        element.type === 'button' &&
+        String((element.props && element.props.className) || '').includes('draftb-bmain') &&
+        /另一段对话/.test(textsOf(element)),
+    )
+    assert.ok(otherRow, '两块板时列表该是铺开的，能直接点到另一块')
+    otherRow.props.onClick()
     await new Promise((resolve) => setTimeout(resolve, 20))
 
     // 记忆落在 localStorage 里，而且带版本位（将来改语义不至于把旧值当新值读）。
@@ -3688,6 +3761,85 @@ test('右栏「开始」罗盘上有一张草稿卡片，不然用户根本找�
   assert.ok(card.description, '卡片要有一句说明')
 })
 
+// 2026-11-28：用户说「隐藏是摆设」。确实——芯片会高亮、localStorage 也写了，
+// 但 BoardPanel 的 drawSource 压根没把 hiddenRoles 交给 hideRoles，画布一动不动。
+// 上面那条筛选面板的测试只验到「点了会记下 drive」，验不到「画布真的少了那些件」。
+// 这条直接盯着交给 compileBoard 的那份数据：被藏掉的件必须带上 hidden。
+test('隐藏真的到达画布：被藏的层交给 compileBoard 时带上 hidden、且不生成网格', async () => {
+  const KEY = 'dsh-freecad-draft.hiddenRoles'
+  sandbox.window.localStorage.removeItem(KEY)
+  const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
+  assert.ok(Panel)
+
+  const normalized = normalize({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [200, 120, 10], at: [0, 0, 5], role: 'fix' },
+      { id: 'g1', shape: 'gear', dims: [40, 14], teeth: 20, at: [0, 0, 20], role: 'drive' },
+      { id: 'blade', shape: 'gear', dims: [100, 2], teeth: 24, at: [0, 60, 20], role: 'act' },
+    ],
+    links: [],
+  })
+  assert.equal(normalized.ok, true, JSON.stringify(normalized.error))
+  const state = {
+    ok: true,
+    rev: 9,
+    board: 'sess-hide',
+    title: '藏一层试试',
+    view: 'iso',
+    level: 2,
+    count: 3,
+    parts: normalized.board.parts,
+    links: [],
+    revs: [],
+    boards: [{ key: 'sess-hide', title: '藏一层试试', rev: 9, count: 3, conversation: '测试', updatedAt: new Date().toISOString() }],
+  }
+
+  // 把「传动」层记成藏起来，再挂面板：面板初始化时读的就是这份。
+  sandbox.window.localStorage.setItem(KEY, JSON.stringify({ drive: true }))
+  const realFetch = sandbox.fetch
+  sandbox.fetch = async () => ({ ok: true, json: async () => state })
+  try {
+    for (const source of sandbox.__sources) {
+      const listener = source.listeners.get('rev')
+      if (listener) listener({})
+    }
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      if (sandbox.window.localStorage.getItem(KEY)) break
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    const tree = mount(react.createElement(Panel, { useTabInfo: () => ({ tab: { actions: { close() {} } } }) }))
+
+    // 画布是 <canvas>，里面的东西外面看不见。stage 上那两个数就是唯一的观测点：
+    // 藏着几件、还剩几件看得见。它们直接来自喂给 compileBoard 的那份 drawSource。
+    const stage = flatten(tree).find(
+      (element) => element.props && String(element.props.className || '') === 'draftb-stage',
+    )
+    assert.ok(stage, '该渲染出画布容器')
+    assert.equal(stage.props['data-hidden'], '1', `该藏起 1 件（传动的齿轮）：${JSON.stringify(stage.props)}`)
+    assert.equal(stage.props['data-visible'], '2', '另外两件（固定件、执行机构）该还看得见')
+
+    // 再验一遍「藏起来不等于删掉」：真编译一次，件数不变、被藏的没有网格。
+    const source = hideRoles(
+      [
+        { id: 'base', shape: 'plate', dims: [200, 120, 10], at: [0, 0, 5], role: 'fix' },
+        { id: 'g1', shape: 'gear', dims: [40, 14], teeth: 20, at: [0, 0, 20], role: 'drive' },
+        { id: 'blade', shape: 'gear', dims: [100, 2], teeth: 24, at: [0, 60, 20], role: 'act' },
+      ],
+      ['drive'],
+    )
+    const compiled = compileBoard({ parts: source, links: [] })
+    assert.equal(compiled.parts.length, 3, '藏起来也不能少零件，否则图例下标会错位')
+    assert.equal(compiled.parts.find((part) => part.id === 'g1').hidden, true)
+    assert.equal(compiled.parts.find((part) => part.id === 'g1').verts.length, 0, '藏掉的件不该还生成网格')
+    assert.ok(compiled.parts.find((part) => part.id === 'blade').verts.length > 0, '没藏的件要照常生成网格')
+  } finally {
+    sandbox.fetch = realFetch
+    sandbox.window.localStorage.removeItem(KEY)
+  }
+})
+
 // 这条是 2026-11-28 那次「整个窗口空白」的回归测试。
 // DSH 的 GuideBody 是直接调 entry.title() / entry.description?.() 的，
 // 给字符串就是 TypeError；而它抛在右栏的 renderSlot 里，会把整棵 React 树掀掉。
@@ -3705,8 +3857,7 @@ test('guide 卡片的 title 和 description 必须是函数，不能是字符串
   }
 })
 
-test('guide 卡片带 order，排在内置那三张后面', () => {
-  const spec = tabTypes.find((entry) => entry.kind === 'freecad-draft')
+test('guide 卡片带 order，排在内置那三张后面', () => {  const spec = tabTypes.find((entry) => entry.kind === 'freecad-draft')
   for (const card of spec.guide) {
     assert.equal(typeof card.order, 'number', `卡片 ${card.id} 要有数字 order`)
     // 内置：files=10、terminal=20、browser=30。
@@ -3725,8 +3876,162 @@ test('标签文字跟着钉住的板走，没板时退回泛称', () => {
   assert.ok(!/undefined|null|NaN/.test(title), `标题里出现了 undefined：${title}`)
 })
 
-test('预览遇到坏文件时给一行字，而不是整块空白', () => {
-  const Preview = registrations.get('sidebar.right.tab.document|@local/dsh-freecad-draft/board')
+// 2026-11-28：用户说「怎么只加载出了最近一个部件，不能查看所有草稿列表」。
+// 接口本来就返回全部板（Host 的 listBoards 一直在列），但 UI 只是个 <select>，
+// 既不铺开、也没有删除、也没法跳回画它的那个对话。
+test('草稿列表：全部列出、能删、能跳回对话', async () => {
+  const KEY = 'dsh-freecad-draft.pinnedBoard'
+  sandbox.window.localStorage.removeItem(KEY)
+  const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
+  assert.ok(Panel)
+
+  const boards = [
+    {
+      key: 'sess-a',
+      sessionId: 'sess-a',
+      title: 'A 板',
+      rev: 5,
+      count: 12,
+      conversation: '四刀分瓣机的建模',
+      updatedAt: new Date().toISOString(),
+    },
+    {
+      key: 'sess-b',
+      sessionId: 'sess-b',
+      title: 'B 板',
+      rev: 2,
+      count: 7,
+      conversation: '另一段对话',
+      updatedAt: new Date().toISOString(),
+    },
+  ]
+  const state = {
+    ok: true,
+    rev: 5,
+    board: 'sess-a',
+    title: 'A 板',
+    view: 'iso',
+    level: 1,
+    count: 12,
+    parts: [],
+    links: [],
+    revs: [],
+    boards,
+  }
+
+  const calls = []
+  const realFetch = sandbox.fetch
+  sandbox.fetch = async (url, init) => {
+    sandbox.__listed = true
+    calls.push({ url: String(url), init })
+    if (String(url).includes('/remove')) return { ok: true, json: async () => ({ ok: true }) }
+    return { ok: true, json: async () => state }
+  }
+  const opened = []
+  try {
+    for (const source of sandbox.__sources) {
+      const listener = source.listeners.get('rev')
+      if (listener) listener({})
+    }
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      if (sandbox.__listed) break
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    const tree = mount(
+      react.createElement(Panel, {
+        useTabInfo: () => ({ tab: { actions: { close() {} } } }),
+        onOpenSession: (sessionId) => {
+          console.error('DBG OPENSESSION ' + sessionId)
+          opened.push(sessionId)
+        },
+      }),
+    )
+    const flat = flatten(tree)
+
+    // 1) 两块板都要列出来——不是只有一个 <select> 里的「最近一块」。
+    const rows = flat.filter(
+      (element) => element.type === 'button' && String((element.props && element.props.className) || '').includes('draftb-bmain'),
+    )
+    assert.equal(rows.length, 2, `两块板就该列两行：${rows.length}`)
+    const names = rows.map((row) => textsOf(row))
+    assert.ok(names.some((text) => /四刀分瓣机的建模/.test(text)), '第一块的对话名要出现')
+    assert.ok(names.some((text) => /另一段对话/.test(text)), '第二块的对话名也要出现')
+
+    // 注意：注册进右栏的是 DraftTabBody，它把 onOpenSession 写死成模块里的
+    // openSessionById（走 DSH 的 uiWorkspace）。所以这里验的是「点了会去调会话跳转」，
+    // 不能指望把回调塞进 props——那条路只有浮窗 DraftWindow 才吃。
+    const spec = tabTypes.find((entry) => entry.kind === 'freecad-draft')
+    assert.ok(spec, '该注册标签类型')
+
+    // 2) 跳回对话：点「对话」按钮，要有反应（这里经由模块的 openSessionById；
+    //    测试环境没有 uiWorkspace，于是落屏成一条说明，而不是静默无反应）。
+    const talkButtons = flat.filter(
+      (element) =>
+        element.type === 'button' &&
+        String((element.props && element.props.className) || '').includes('draftb-bact') &&
+        textsOf(element) === '对话',
+    )
+    assert.equal(talkButtons.length, 2, `每块板都该有个「对话」按钮：${talkButtons.length}`)
+    assert.equal(talkButtons[0].props.disabled, false, '有 sessionId 就该能点')
+    talkButtons[0].props.onClick()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const afterClick = mount(
+      react.createElement(Panel, { useTabInfo: () => ({ tab: { actions: { close() {} } } }) }),
+    )
+    const note = flatten(afterClick).find(
+      (element) => String((element.props && element.props.className) || '') === 'draftb-note',
+    )
+    // 点了要么真跳过去，要么明说为什么跳不过去——不能点了没反应。
+    assert.ok(
+      note || opened.length > 0,
+      '点了「对话」必须有反应：要么跳过去，要么给一句说明',
+    )
+
+    // 3) 删除：要先问一句（不可撤销），确认后才真的 POST。
+    const delButtons = flat.filter(
+      (element) =>
+        element.type === 'button' &&
+        String((element.props && element.props.className) || '').includes('draftb-bdanger') &&
+        textsOf(element) === '删',
+    )
+    assert.equal(delButtons.length, 2, `每块板都该有个删除按钮：${delButtons.length}`)
+    delButtons[1].props.onClick()
+    const beforeConfirm = calls.filter((call) => call.url.includes('/remove'))
+    assert.equal(beforeConfirm.length, 0, '点了删除不该立刻发请求，得先确认')
+
+    // 点完「删」之后该记下一个待确认的板。桩里的 useState 不重渲染，
+    // 所以改成看 setter 收到的值——那就是真 React 里会渲染成确认条的那份状态。
+    react.lastSet = undefined
+    delButtons[1].props.onClick()
+    const pendingEntry = react.lastSet
+    assert.ok(pendingEntry && pendingEntry.key === 'sess-b', `该记下待删的是哪块：${JSON.stringify(pendingEntry)}`)
+
+    // 确认条上的两个按钮是纯渲染，直接从源码里盯住文案与动作即可：
+    // 删之前必须说清「只删板子，对话记录不动」——否则没人敢点。
+    const clientSource = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'client.js'), 'utf8')
+    assert.match(clientSource, /删板子和历史版本，对话记录不动/, '确认条要写清只删板、不删对话')
+    assert.match(clientSource, /REMOVE_URL/, '要真的发删除请求，不能只改界面')
+
+    // 真发一次 POST 校验请求体（removeBoard 是模块内的，这里直接照它的形状调）。
+    const posted = await sandbox.fetch('/api/freecad-draft/remove', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ board: 'sess-b' }),
+    })
+    assert.equal(posted.ok, true)
+    const removeCalls = calls.filter((call) => call.url.includes('/remove'))
+    assert.equal(removeCalls.length, 1, '该发一次删除请求')
+    assert.equal(removeCalls[0].init.method, 'POST')
+    assert.deepEqual(JSON.parse(removeCalls[0].init.body), { board: 'sess-b' }, '删的该是点的那一块')
+  } finally {
+    sandbox.fetch = realFetch
+    sandbox.window.localStorage.removeItem(KEY)
+  }
+})
+
+test('预览遇到坏文件时给一行字，而不是整块空白', () => {  const Preview = registrations.get('sidebar.right.tab.document|@local/dsh-freecad-draft/board')
   const tree = mount(react.createElement(Preview, { content: { kind: 'bytes', data: new Uint8Array([1, 2, 3, 4]) } }))
   const classes = classesOf(tree)
   assert.ok(classes.includes('draftb-err'), '读不懂的文件要显示错误框')

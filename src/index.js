@@ -330,6 +330,48 @@ export function apply(ctx, rawConfig) {
     'freecad-draft: events route',
   )
 
+  // 删掉一块板：右栏那个列表要能删。删的是整个 boards/<会话键>/（current.json
+  // 和全部历史版本），不是只删最新一版——用户说「删除」指的是这块草稿没了。
+  // 会话本身不动：板子和对话是两件事，删板不该连带把聊天记录也删了。
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: `${ROUTES}/remove`,
+        handler: async (request, response) => {
+          if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
+          if (request.method !== 'POST') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
+          let body = ''
+          for await (const chunk of request) {
+            body += chunk
+            if (body.length > 8192) return writeJson(response, 413, { ok: false, message: 'body too large' })
+          }
+          let wanted = ''
+          try {
+            wanted = String((JSON.parse(body || '{}') || {}).board || '')
+          } catch {
+            wanted = ''
+          }
+          if (!wanted) return writeJson(response, 400, { ok: false, message: '没有指定是哪一块板' })
+          // 只允许删 boards/ 底下真实存在的那一间：key 是从目录名读回来的，
+          // 不让调用方用 ../ 之类的东西把删除指到别处去。
+          const boards = await listBoards(root)
+          const target = boards.find((entry) => entry.key === wanted)
+          if (!target) return writeJson(response, 404, { ok: false, message: '没有这块草稿' })
+          try {
+            await fs.rm(dirOf(target.key), { recursive: true, force: true })
+          } catch (error) {
+            return writeJson(response, 500, { ok: false, message: `删不掉：${error.message}` })
+          }
+          // 删的要是当前钉住的那块，客户端那边会自己退回最新一块
+          // （selectBoard 的注释说过：钉住的板没了不清记忆，宁可先退回）。
+          await reload(true)
+          return writeJson(response, 200, { ok: true, board: target.key })
+        },
+      }),
+    'freecad-draft: remove route',
+  )
+
   ctx.effect(
     () =>
       ctx.webServer.register({

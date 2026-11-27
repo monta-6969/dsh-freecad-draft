@@ -163,25 +163,54 @@ window.__ModuleLoader__.load({
     const DEFAULT_ROLE = 'fix'
     
     const ROLE_ALIASES = {
-      shell: ['壳', '机壳', '外壳', '壳体', '机罩', '护罩', '罩', '机架外壳', 'case', 'housing', 'cover', 'shell'],
-      fix: ['固定', '固定机构', '机架', '框架', '立柱', '支架', '支座', '底座', '轴承座', '床身', 'frame', 'mount', 'bracket', 'fixture'],
-      drive: ['传动', '传动机构', '驱动', '动力', '齿轮', '带', '链', '轴', '凸轮', '曲柄', '连杆', '电机', '马达', 'gear', 'belt', 'chain', 'shaft', 'cam', 'motor', 'drive'],
-      act: ['执行', '执行机构', '末端', '末端执行器', '刀', '刀具', '锯', '钻头', '夹爪', '爪', '推杆', '喷嘴', '吸盘', '抓手', 'blade', 'cutter', 'gripper', 'tool', 'actuator', 'nozzle'],
+      shell: ['壳', '机壳', '外壳', '壳体', '机罩', '护罩', '罩', '机架外壳', 'case', 'housing', 'cover', 'shell',
+        // 包起来的那层板子：罩、盖、窗。这些以前全落进固定件，四层里就永远只有两层有人。
+        '侧板', '顶盖', '底板', '盖板', '罩板', '观察窗', '窗体', '铰链', '搭扣', '面板', '包边'],
+      fix: ['固定', '固定机构', '机架', '框架', '立柱', '支架', '支座', '底座', '轴承座', '床身', 'frame', 'mount', 'bracket', 'fixture',
+        // 不动的那层：梁、臂、座、挡圈。位置判定见下面 roleKey——「轴承座」必须压过「轴」。
+        '纵梁', '横梁', '门架', '端框', '支臂', '肋板', '隔套', '卡簧', '平键', '安装座'],
+      drive: ['传动', '传动机构', '驱动', '动力', '齿轮', '带', '链', '轴', '凸轮', '曲柄', '连杆', '电机', '马达', 'gear', 'belt', 'chain', 'shaft', 'cam', 'motor', 'drive',
+        // 把力送出去的那层：蜗轮蜗杆、分动轮、联轴器、套管。
+        '蜗轮', '蜗杆', '齿盘', '带轮', '链轮', '分动轮', '进料盘', '减速箱', '联轴器', '套管', '套筒', '丝杠'],
+      // 真正干活的末端。'刀' 太宽（刀轴、刀锥齿盘都不是末端），所以更具体的整词必须一起给。
+      act: ['执行', '执行机构', '末端', '末端执行器', '刀', '刀具', '锯', '钻头', '夹爪', '爪', '推杆', '喷嘴', '吸盘', '抓手', 'blade', 'cutter', 'gripper', 'tool', 'actuator', 'nozzle',
+        '刀轮', '刀盘', '刀片', '刀刃', '铣刀', '切刀', '锯片', '切削'],
     }
     
-    /** 把用户写的 role 归一到四个键之一；认不出返回空串（由调用方决定怎么兜底）。 */
+    /**
+     * 把用户写的 role 归一到四个键之一；认不出返回空串（由调用方决定怎么兜底）。
+     *
+     * 同一个函数也拿来从**零件名**猜层，所以这里的中文判定要按构词来：
+     * 中文是「修饰语 + 中心词」，中心词在末尾。「上刀轴」的中心词是「轴」（传动件），
+     * 「上内轴承座」的中心词是「座」（固定件）——只按「谁先命中谁赢」会让「刀」「轴」
+     * 抢在「轴承座」前面，把轴判成刀子、把轴承座判成轴。
+     * 所以取**结束位置最靠后**的那个词：越靠末尾越接近中心词。
+     */
     function roleKey(value) {
       if (typeof value !== 'string') return ''
       const text = value.trim().toLowerCase()
       if (!text) return ''
       if (ROLE_KEYS.includes(text)) return text
       for (const key of ROLE_KEYS) if (ROLE_ALIASES[key].includes(text)) return key
-      // 口语描述（「固定支架」「四刀」）按包含关系兜底；执行 > 传动 > 壳 > 固定，末端优先。
-      // 单个汉字也算（「切刀」里的「刀」）——英文单词太短容易误伤，只认长度 ≥2 的。
+      let picked = ''
+      let pickedEnd = -1
+      let pickedLen = 0
       for (const key of ['act', 'drive', 'shell', 'fix']) {
-        if (ROLE_ALIASES[key].some((word) => (word.length > 1 || /[\u4e00-\u9fff]/.test(word)) && text.includes(word))) return key
+        for (const word of ROLE_ALIASES[key]) {
+          // 单个汉字也算（「切刀」里的「刀」）——英文单词太短容易误伤，只认长度 ≥2 的。
+          if (word.length < 2 && !/[\u4e00-\u9fff]/.test(word)) continue
+          const at = text.lastIndexOf(word)
+          if (at < 0) continue
+          const end = at + word.length
+          // 结束更靠后的赢；同一位置取更长（更具体）的；再同就按 act > drive > shell > fix。
+          if (end > pickedEnd || (end === pickedEnd && word.length > pickedLen)) {
+            picked = key
+            pickedEnd = end
+            pickedLen = word.length
+          }
+        }
       }
-      return ''
+      return picked
     }
     
     /** 按形状猜一个默认层：转的、传力的当传动件，其余算固定件。 */
@@ -191,9 +220,25 @@ window.__ModuleLoader__.load({
         : DEFAULT_ROLE
     }
     
-    /** 取一件的分层：老板子没写 role 的，按形状猜一个，不至于全挤进「固定」里。 */
+    /**
+     * 取一件的分层，三档从硬到软：
+     *   1. 板子里写死的 `role`  —— 这是作者说的，最算数（认中文/口语，认不出往下走）；
+     *   2. 零件名里认出来的      —— 「上刀轮」是刀、「上方纵梁」是架、「左侧板」是壳；
+     *   3. 按形状猜              —— 齿轮带轮当传动，其余固定。
+     *
+     * 第 2 档是后加的，之前只有 1 和 3。绝大多数板子（包括本机那两块真实的
+     * 四刀分瓣机草稿）根本不写 `role`，于是「执行机构」永远是 0 件、芯片列表里
+     * 那一格永远不出现，用户说「缺少了类型执行机构」说的就是这个。
+     *
+     * 名字只用来**补**没写 role 的件：作者写了就以作者为准，不让猜测覆盖事实。
+     */
     function partRole(part) {
-      return roleKey(part && part.role) || guessRole(part && part.shape)
+      const authored = roleKey(part && part.role)
+      if (authored) return authored
+      // 名字 + 描述都看一眼：「上刀轮」的名字够用，但「p63 主电机」这种只写在 desc 里的也有。
+      const fromName = roleKey(part && part.label) || roleKey(part && part.name)
+      if (fromName) return fromName
+      return guessRole(part && part.shape)
     }
     
     /** 数一数每层有几件——摘要和 UI 都用它。 */
@@ -7020,6 +7065,7 @@ window.__ModuleLoader__.load({
 
     const STATE_URL = '/api/freecad-draft/state'
     const EVENTS_URL = '/api/freecad-draft/events'
+    const REMOVE_URL = '/api/freecad-draft/remove'
     const VIEW_LABELS = [
       ['iso', '等轴'],
       ['front', '正视'],
@@ -7038,9 +7084,6 @@ window.__ModuleLoader__.load({
 .draftb-spacer { flex:1 1 auto; }
 .draftb-tools { display:flex; align-items:center; gap:6px; padding:6px 10px 8px; border-bottom:1px solid var(--dsw-alias-border-l1); flex:0 0 auto; }
 .draftb-boards { flex:0 0 auto; display:flex; align-items:center; gap:6px; padding:6px 10px; border-bottom:1px solid var(--dsw-alias-border-l1); }
-.draftb-picker { flex:1 1 auto; min-width:0; appearance:none; -webkit-appearance:none; border:1px solid var(--dsw-alias-border-l1); border-radius:7px; background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-primary); font:inherit; font-size:11px; line-height:18px; padding:2px 6px; cursor:pointer; text-overflow:ellipsis; }
-.draftb-picker:hover { border-color:color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, var(--dsw-alias-border-l1)); }
-.draftb-picker:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:1px; }
 .draftb-seg { display:flex; border:1px solid var(--dsw-alias-border-l1); border-radius:7px; overflow:hidden; }
 .draftb-seg button { appearance:none; border:0; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:11px; padding:3px 8px; cursor:pointer; }
 .draftb-seg button + button { border-left:1px solid var(--dsw-alias-border-l1); }
@@ -7062,6 +7105,26 @@ window.__ModuleLoader__.load({
 .draftb-fade { position:absolute; inset:0; animation:draftb-in 220ms ease-out; }
 @keyframes draftb-in { from { opacity:0 } to { opacity:1 } }
 .draftb-foot { flex:0 0 auto; border-top:1px solid var(--dsw-alias-border-l1); padding:6px 8px; display:flex; gap:6px; overflow-x:auto; }
+/* 草稿列表：能挑、能删、能跳回对话。收起时只占一行。 */
+.draftb-picker { display:flex; align-items:center; gap:6px; flex:1 1 auto; min-width:0; border:1px solid var(--dsw-alias-border-l1); border-radius:7px; background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-primary); font:inherit; font-size:11px; line-height:18px; padding:2px 6px; cursor:pointer; text-align:left; }
+.draftb-picker:hover { border-color:color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, var(--dsw-alias-border-l1)); }
+.draftb-picker:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:1px; }
+.draftb-pickerlabel { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.draftb-pickerarrow { flex:0 0 auto; opacity:.6; }
+.draftb-boardlist { flex:0 0 auto; max-height:34vh; overflow-y:auto; border-bottom:1px solid var(--dsw-alias-border-l1); padding:4px 8px; display:flex; flex-direction:column; gap:3px; }
+.draftb-brow { display:flex; align-items:center; gap:4px; border:1px solid transparent; border-radius:7px; padding:2px; }
+.draftb-brow:hover { background:color-mix(in srgb, var(--dsw-alias-brand-primary) 8%, transparent); }
+.draftb-brow[data-on="1"] { border-color:color-mix(in srgb, var(--dsw-alias-brand-primary) 55%, transparent); }
+.draftb-bmain { flex:1 1 auto; min-width:0; display:flex; flex-direction:column; align-items:flex-start; gap:1px; border:0; background:transparent; color:inherit; font:inherit; text-align:left; cursor:pointer; padding:2px 4px; }
+.draftb-bname { font-size:11px; color:var(--dsw-alias-label-primary); max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.draftb-bmeta { font-size:10px; color:var(--dsw-alias-label-secondary); max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.draftb-bact { flex:0 0 auto; border:1px solid var(--dsw-alias-border-l1); border-radius:6px; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:10px; line-height:16px; padding:0 5px; cursor:pointer; }
+.draftb-bact:hover:not(:disabled) { border-color:var(--dsw-alias-brand-primary); color:var(--dsw-alias-label-primary); }
+.draftb-bact:disabled { opacity:.35; cursor:default; }
+.draftb-bdanger:hover:not(:disabled) { border-color:#dc2626; color:#dc2626; }
+.draftb-confirm { flex:0 0 auto; display:flex; align-items:center; gap:6px; padding:6px 8px; border-bottom:1px solid var(--dsw-alias-border-l1); background:color-mix(in srgb, #dc2626 8%, transparent); }
+.draftb-confirmtext { flex:1 1 auto; min-width:0; font-size:11px; color:var(--dsw-alias-label-primary); line-height:1.35; }
+.draftb-note { flex:0 0 auto; padding:4px 10px; font-size:11px; color:#dc2626; border-bottom:1px solid var(--dsw-alias-border-l1); }
 .draftb-chip { display:flex; align-items:center; gap:5px; border:1px solid var(--dsw-alias-border-l1); border-radius:999px; padding:1px 8px 1px 6px; font-size:11px; color:var(--dsw-alias-label-secondary); white-space:nowrap; cursor:default; background:transparent; }
 .draftb-chip[data-on="1"] { border-color:var(--dsw-alias-brand-primary); color:var(--dsw-alias-label-primary); }
 .draftb-roles { flex:0 0 auto; display:flex; gap:6px; padding:6px 8px 0; overflow-x:auto; }
@@ -7178,11 +7241,36 @@ window.__ModuleLoader__.load({
       void refresh()
     }
 
+    /**
+     * 删掉一块草稿。**只删板子，不碰对话**——板子和聊天记录是两件事。
+     * 走 POST /remove，Host 那边删整个 boards/<会话键>/（当前版 + 全部历史）。
+     * 删的要是正钉着的那块，就退回「跟随最新」，否则界面会指着一块不存在的板。
+     */
+    async function removeBoard(key) {
+      if (!key) return { ok: false, message: '没有选中哪一块' }
+      try {
+        const response = await fetch(REMOVE_URL, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ board: key }),
+        })
+        const data = await response.json().catch(() => ({}))
+        if (!response.ok || data.ok !== true) {
+          return { ok: false, message: data.message || `删除失败（${response.status}）` }
+        }
+        if (store.pinned === key) selectBoard('')
+        await refresh()
+        return { ok: true }
+      } catch (error) {
+        return { ok: false, message: error instanceof Error ? error.message : String(error) }
+      }
+    }
+
     function ensureStream() {
       if (store.started) return
       store.started = true
-      void refresh()
-      // 另一个窗口换了板：这边跟着换。「所有对话预览共用一个状态」包括多开的情况，
+      void refresh()      // 另一个窗口换了板：这边跟着换。「所有对话预览共用一个状态」包括多开的情况，
       // 否则两个窗口各盯一块板，看到的东西对不上。storage 事件只会在**别的**窗口
       // 写入时触发，所以这边不会自己触发自己。
       try {
@@ -7885,6 +7973,33 @@ window.__ModuleLoader__.load({
       // 默认 0.6 N·m 是「刀片切竹子」的量级，和 core 里的默认值一致。
       const [animLoad, setAnimLoad] = React.useState(0.6)
       const [animPower, setAnimPower] = React.useState(0)
+      // 草稿列表：null = 自动（有两块以上就展开），true/false = 用户自己点过。
+      // 默认展开是有意的——用户报的就是「怎么只看得到最近一个，看不到全部草稿」，
+      // 藏在一个要再点一下的折叠里等于没解决。一块板时当然没什么可列的，就收起。
+      const [boardsOpen, setBoardsOpen] = React.useState(null)
+      // 删草稿要先问一句：这是不可撤销的，而且「删板子」听上去像「删对话」，得说清。
+      const [pendingRemove, setPendingRemove] = React.useState(null)
+      const [removeNote, setRemoveNote] = React.useState('')
+
+      const requestRemove = (entry) => {
+        setRemoveNote('')
+        setPendingRemove(entry)
+      }
+
+      const openSession = (entry) => {
+        const sessionId = entry && entry.sessionId
+        if (!sessionId) {
+          setRemoveNote('这块板没记下对话，跳不过去')
+          return
+        }
+        // 会话可能已经被归档/删了：跳不过去就明说，别点了没反应。
+        try {
+          if (typeof props.onOpenSession === 'function') props.onOpenSession(sessionId)
+          else throw new Error('这个位置不支持跳到对话')
+        } catch (error) {
+          setRemoveNote(error instanceof Error ? error.message : String(error))
+        }
+      }
 
       React.useEffect(() => {
         const rev = Number(state.rev) || 0
@@ -7921,8 +8036,12 @@ window.__ModuleLoader__.load({
           : { parts: Array.isArray(state.parts) ? state.parts : [], links: state.links || [], level: state.level }
       const shownRev = scrub || Number(state.rev) || 0
       const revs = Array.isArray(state.revs) ? state.revs : []
-      // 所有对话的草稿（Host 每块板一行摘要），下拉框拿它换板看。
+      // 所有对话的草稿（Host 每块板一行摘要），列表拿它换板看、删板、跳对话。
       const boards = Array.isArray(state.boards) ? state.boards : []
+      const currentBoard = boards.find((entry) => entry.key === state.board) || boards[0] || null
+      const canOpenSession = typeof props.onOpenSession === 'function'
+      // 两块以上默认就把列表铺开；只有一块时收着，省下窄栏的空间。
+      const listOpen = boardsOpen === null ? boards.length > 1 : !!boardsOpen
       const stepIndex = scrub ? Math.max(0, revs.findIndex((entry) => entry.rev === scrub)) : 0
       const older = scrub ? revs[stepIndex + 1] : revs[1]
       const newer = scrub ? (stepIndex <= 1 ? null : revs[stepIndex - 1]) : null
@@ -7935,8 +8054,12 @@ window.__ModuleLoader__.load({
               at: Array.isArray(part.at) ? part.at.map((value) => value * 1.25) : part.at,
             }))
           : parts
-        return { parts: prepared, links: shown.links || [] }
-      }, [shown, explode])
+        // 分层/分类/单件的隐藏：只打标记不删零件，下标不变，图例和悬停还能对上。
+        // 这里曾经漏掉这一步——芯片会变色、状态也存进了 localStorage，唯独画布不变，
+        // 整个「分类隐藏」看着就是个摆设。文件预览那份反而写了，两份实现要一起改。
+        const flagged = hiddenRoles && Object.keys(hiddenRoles).length ? hideRoles(prepared, Object.keys(hiddenRoles)) : prepared
+        return { parts: flagged, links: shown.links || [] }
+      }, [shown, explode, hiddenRoles])
 
       const compiled = React.useMemo(() => {
         try {
@@ -8070,14 +8193,15 @@ window.__ModuleLoader__.load({
               { className: 'draftb-boards', key: 'boards' },
               h('span', { className: 'draftb-sub' }, '对话草稿'),
               h(
-                'select',
+                'button',
                 {
+                  type: 'button',
                   className: 'draftb-picker',
-                  value: state.board || (boards[0] && boards[0].key) || '',
-                  title: '换一个对话的草稿来看',
-                  onChange: (event) => selectBoard(event.target.value),
+                  title: listOpen ? '收起草稿列表' : `本机共 ${boards.length} 块草稿，点开挑一块`,
+                  onClick: () => setBoardsOpen(!listOpen),
                 },
-                boards.map((entry) => h('option', { key: entry.key, value: entry.key }, boardLabel(entry))),
+                h('span', { className: 'draftb-pickerlabel' }, currentBoard ? boardLabel(currentBoard) : '挑一块草稿'),
+                h('span', { className: 'draftb-pickerarrow' }, listOpen ? '▴' : `▾ ${boards.length}`),
               ),
               store.pinned
                 ? h(
@@ -8091,6 +8215,69 @@ window.__ModuleLoader__.load({
                     '跟随',
                   )
                 : null,
+            )
+          : null,
+        // 全部草稿列表：下拉框只能选，删不掉也找不回对话，所以改成一张能展开的列表。
+        listOpen && boards.length
+          ? h(
+              'div',
+              { className: 'draftb-boardlist', key: 'boardlist' },
+              boards.map((entry) => {
+                const active = entry.key === state.board
+                return h(
+                  'div',
+                  { className: 'draftb-brow', key: entry.key, 'data-on': active ? '1' : '0' },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'draftb-bmain',
+                      title: `${entry.key}\n点一下就看这一块`,
+                      onClick: () => {
+                        selectBoard(entry.key)
+                        setBoardsOpen(false)
+                      },
+                    },
+                    h('span', { className: 'draftb-bname' }, entry.conversation || entry.title || '未命名草稿'),
+                    h(
+                      'span',
+                      { className: 'draftb-bmeta' },
+                      [
+                        entry.title && entry.conversation !== entry.title ? entry.title : '',
+                        entry.count ? `${entry.count} 件` : '',
+                        entry.rev ? `rev ${entry.rev}` : '',
+                        entry.updatedAt ? ago(entry.updatedAt) : '',
+                        contributorNames(entry),
+                      ]
+                        .filter(Boolean)
+                        .join(' · '),
+                    ),
+                  ),
+                  // 定位到对话：板子是哪个对话画的，就跳到那个对话去。
+                  // 会话 id 不是凭空的（Host 从 board.sessionId 带过来），跳不过去就明说。
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'draftb-bact',
+                      title: entry.sessionId ? '跳到画这块草稿的那个对话' : '这块板没记下对话，跳不过去',
+                      disabled: !entry.sessionId || !canOpenSession,
+                      onClick: () => openSession(entry),
+                    },
+                    '对话',
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'draftb-bact draftb-bdanger',
+                      title: '删掉这块草稿（当前版和历史版本都删，聊天记录不动）',
+                      onClick: () => requestRemove(entry),
+                    },
+                    '删',
+                  ),
+                )
+              }),
             )
           : null,
         h(
@@ -8215,7 +8402,18 @@ window.__ModuleLoader__.load({
         state.error ? h('div', { className: 'draftb-err', key: 'err' }, `画板连不上：${state.error}`) : null,
         h(
           'div',
-          { className: 'draftb-stage', key: 'stage' },
+          {
+            className: 'draftb-stage',
+            key: 'stage',
+            // 藏着几件、还剩几件看得见：既是给用户的一眼交代（藏完了怎么画面上没东西），
+            // 也是「隐藏到底有没有生效」唯一可观测的地方——画布是 canvas，外面看不见。
+            'data-hidden': String(
+              drawSource.parts.reduce((count, part) => (part && part.hidden ? count + 1 : count), 0),
+            ),
+            'data-visible': String(
+              drawSource.parts.reduce((count, part) => (part && part.hidden ? count : count + 1), 0),
+            ),
+          },
           h(
             'div',
             { className: 'draftb-fade', key: `rev-${shownRev}` },
@@ -8409,6 +8607,43 @@ window.__ModuleLoader__.load({
                   )
                 : null,
             )
+          : null,
+        // 删草稿的确认条：删的是板子（当前版 + 全部历史），对话和聊天记录都不动。
+        // 这一点必须写出来，否则「删除」两个字会让人以为聊天要没了。
+        pendingRemove
+          ? h(
+              'div',
+              { className: 'draftb-confirm', key: 'confirm' },
+              h(
+                'span',
+                { className: 'draftb-confirmtext' },
+                `删掉「${pendingRemove.conversation || pendingRemove.title || pendingRemove.key}」这块草稿？`,
+                h('span', { className: 'draftb-sub' }, ' （删板子和历史版本，对话记录不动）'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'draftb-toggle draftb-bdanger',
+                  onClick: async () => {
+                    const target = pendingRemove
+                    setPendingRemove(null)
+                    setRemoveNote('')
+                    const result = await removeBoard(target.key)
+                    if (!result.ok) setRemoveNote(result.message)
+                  },
+                },
+                '删掉',
+              ),
+              h(
+                'button',
+                { type: 'button', className: 'draftb-toggle', onClick: () => setPendingRemove(null) },
+                '算了',
+              ),
+            )
+          : null,
+        removeNote
+          ? h('div', { className: 'draftb-note', key: 'removenote' }, removeNote)
           : null,
         !isEmpty && shown.parts
           ? h(
@@ -8708,7 +8943,7 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         { className: 'draftb-window', 'data-wide': shell.wide ? '1' : '0', key: `draft-window-${rev > 0 ? 1 : 0}` },
-        h(BoardPanel, { onClose: () => setUi({ open: false }) }),
+        h(BoardPanel, { onClose: () => setUi({ open: false }), onOpenSession: openSessionById }),
       )
     }
 
@@ -8721,11 +8956,32 @@ window.__ModuleLoader__.load({
         const tab = info && info.tab
         if (tab && tab.actions && typeof tab.actions.close === 'function') close = () => tab.actions.close()
       }
-      return h(BoardPanel, { onClose: close, inTab: true })
+      // 右上角那个「跳到对话」要是可用的：这一版靠 uiWorkspace（openSessionById），
+      // 走不到就把按钮置灰并说明，别让人点了没反应。
+      return h(BoardPanel, {
+        onClose: close,
+        inTab: true,
+        onOpenSession: (props && props.onOpenSession) || openSessionById,
+      })
     }
 
     // 打开画板的唯一入口：右栏服务在就用右栏，不在才退回浮窗。
     let openBoardView = () => setUi({ open: true })
+
+    /**
+     * 跳到画这块草稿的那个对话。
+     *
+     * 用 DSH 的 uiWorkspace.openSession —— 这是「选中一个会话并显示它」的官方动作，
+     * 走它比自己拼路由稳。服务不在（更老的版本）就抛，由界面那头说明白，
+     * 不要点了没反应。
+     */
+    let sessionOpener = null
+    function openSessionById(sessionId) {
+      const id = typeof sessionId === 'string' ? sessionId.trim() : ''
+      if (!id) throw new Error('这块板没记下对话，跳不过去')
+      if (!sessionOpener) throw new Error('这个位置还连不上会话列表，先在右栏标签里试')
+      sessionOpener(id)
+    }
 
     function Watcher() {
       const state = useBoard()
@@ -8766,6 +9022,29 @@ window.__ModuleLoader__.load({
         // 一直等不到（更早的版本没有右栏注册）才退回帧级浮层的浮动窗口。
         let inSidebar = false
         let windowMounted = false
+
+        // 「跳到对话」：uiWorkspace.openSession 是 DSH 选中会话并显示它的官方动作。
+        // 服务可能比本插件晚就位，所以同样等它出现；等不到就一直是 null，
+        // 界面上的按钮据此置灰并说明原因，而不是点了没反应。
+        const attachSessionOpener = (host) => {
+          const workspace = host.get('uiWorkspace')
+          if (!workspace || typeof workspace.openSession !== 'function') return false
+          sessionOpener = (sessionId) => workspace.openSession(sessionId)
+          return true
+        }
+        try {
+          if (!attachSessionOpener(ctx) && typeof ctx.inject === 'function') {
+            ctx.inject(['uiWorkspace'], (inner) => {
+              try {
+                attachSessionOpener(inner)
+              } catch (error) {
+                console.error('[draft] 会话跳转不可用', error)
+              }
+            })
+          }
+        } catch (error) {
+          console.error('[draft] 会话跳转不可用', error)
+        }
 
         const ensureWindow = () => {
           if (inSidebar || windowMounted) return

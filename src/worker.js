@@ -144,25 +144,54 @@ const ROLE_KEYS = ['shell', 'fix', 'drive', 'act']
 const DEFAULT_ROLE = 'fix'
 
 const ROLE_ALIASES = {
-  shell: ['壳', '机壳', '外壳', '壳体', '机罩', '护罩', '罩', '机架外壳', 'case', 'housing', 'cover', 'shell'],
-  fix: ['固定', '固定机构', '机架', '框架', '立柱', '支架', '支座', '底座', '轴承座', '床身', 'frame', 'mount', 'bracket', 'fixture'],
-  drive: ['传动', '传动机构', '驱动', '动力', '齿轮', '带', '链', '轴', '凸轮', '曲柄', '连杆', '电机', '马达', 'gear', 'belt', 'chain', 'shaft', 'cam', 'motor', 'drive'],
-  act: ['执行', '执行机构', '末端', '末端执行器', '刀', '刀具', '锯', '钻头', '夹爪', '爪', '推杆', '喷嘴', '吸盘', '抓手', 'blade', 'cutter', 'gripper', 'tool', 'actuator', 'nozzle'],
+  shell: ['壳', '机壳', '外壳', '壳体', '机罩', '护罩', '罩', '机架外壳', 'case', 'housing', 'cover', 'shell',
+    // 包起来的那层板子：罩、盖、窗。这些以前全落进固定件，四层里就永远只有两层有人。
+    '侧板', '顶盖', '底板', '盖板', '罩板', '观察窗', '窗体', '铰链', '搭扣', '面板', '包边'],
+  fix: ['固定', '固定机构', '机架', '框架', '立柱', '支架', '支座', '底座', '轴承座', '床身', 'frame', 'mount', 'bracket', 'fixture',
+    // 不动的那层：梁、臂、座、挡圈。位置判定见下面 roleKey——「轴承座」必须压过「轴」。
+    '纵梁', '横梁', '门架', '端框', '支臂', '肋板', '隔套', '卡簧', '平键', '安装座'],
+  drive: ['传动', '传动机构', '驱动', '动力', '齿轮', '带', '链', '轴', '凸轮', '曲柄', '连杆', '电机', '马达', 'gear', 'belt', 'chain', 'shaft', 'cam', 'motor', 'drive',
+    // 把力送出去的那层：蜗轮蜗杆、分动轮、联轴器、套管。
+    '蜗轮', '蜗杆', '齿盘', '带轮', '链轮', '分动轮', '进料盘', '减速箱', '联轴器', '套管', '套筒', '丝杠'],
+  // 真正干活的末端。'刀' 太宽（刀轴、刀锥齿盘都不是末端），所以更具体的整词必须一起给。
+  act: ['执行', '执行机构', '末端', '末端执行器', '刀', '刀具', '锯', '钻头', '夹爪', '爪', '推杆', '喷嘴', '吸盘', '抓手', 'blade', 'cutter', 'gripper', 'tool', 'actuator', 'nozzle',
+    '刀轮', '刀盘', '刀片', '刀刃', '铣刀', '切刀', '锯片', '切削'],
 }
 
-/** 把用户写的 role 归一到四个键之一；认不出返回空串（由调用方决定怎么兜底）。 */
+/**
+ * 把用户写的 role 归一到四个键之一；认不出返回空串（由调用方决定怎么兜底）。
+ *
+ * 同一个函数也拿来从**零件名**猜层，所以这里的中文判定要按构词来：
+ * 中文是「修饰语 + 中心词」，中心词在末尾。「上刀轴」的中心词是「轴」（传动件），
+ * 「上内轴承座」的中心词是「座」（固定件）——只按「谁先命中谁赢」会让「刀」「轴」
+ * 抢在「轴承座」前面，把轴判成刀子、把轴承座判成轴。
+ * 所以取**结束位置最靠后**的那个词：越靠末尾越接近中心词。
+ */
 function roleKey(value) {
   if (typeof value !== 'string') return ''
   const text = value.trim().toLowerCase()
   if (!text) return ''
   if (ROLE_KEYS.includes(text)) return text
   for (const key of ROLE_KEYS) if (ROLE_ALIASES[key].includes(text)) return key
-  // 口语描述（「固定支架」「四刀」）按包含关系兜底；执行 > 传动 > 壳 > 固定，末端优先。
-  // 单个汉字也算（「切刀」里的「刀」）——英文单词太短容易误伤，只认长度 ≥2 的。
+  let picked = ''
+  let pickedEnd = -1
+  let pickedLen = 0
   for (const key of ['act', 'drive', 'shell', 'fix']) {
-    if (ROLE_ALIASES[key].some((word) => (word.length > 1 || /[\u4e00-\u9fff]/.test(word)) && text.includes(word))) return key
+    for (const word of ROLE_ALIASES[key]) {
+      // 单个汉字也算（「切刀」里的「刀」）——英文单词太短容易误伤，只认长度 ≥2 的。
+      if (word.length < 2 && !/[\u4e00-\u9fff]/.test(word)) continue
+      const at = text.lastIndexOf(word)
+      if (at < 0) continue
+      const end = at + word.length
+      // 结束更靠后的赢；同一位置取更长（更具体）的；再同就按 act > drive > shell > fix。
+      if (end > pickedEnd || (end === pickedEnd && word.length > pickedLen)) {
+        picked = key
+        pickedEnd = end
+        pickedLen = word.length
+      }
+    }
   }
-  return ''
+  return picked
 }
 
 /** 按形状猜一个默认层：转的、传力的当传动件，其余算固定件。 */
@@ -172,9 +201,25 @@ function guessRole(shape) {
     : DEFAULT_ROLE
 }
 
-/** 取一件的分层：老板子没写 role 的，按形状猜一个，不至于全挤进「固定」里。 */
+/**
+ * 取一件的分层，三档从硬到软：
+ *   1. 板子里写死的 `role`  —— 这是作者说的，最算数（认中文/口语，认不出往下走）；
+ *   2. 零件名里认出来的      —— 「上刀轮」是刀、「上方纵梁」是架、「左侧板」是壳；
+ *   3. 按形状猜              —— 齿轮带轮当传动，其余固定。
+ *
+ * 第 2 档是后加的，之前只有 1 和 3。绝大多数板子（包括本机那两块真实的
+ * 四刀分瓣机草稿）根本不写 `role`，于是「执行机构」永远是 0 件、芯片列表里
+ * 那一格永远不出现，用户说「缺少了类型执行机构」说的就是这个。
+ *
+ * 名字只用来**补**没写 role 的件：作者写了就以作者为准，不让猜测覆盖事实。
+ */
 function partRole(part) {
-  return roleKey(part && part.role) || guessRole(part && part.shape)
+  const authored = roleKey(part && part.role)
+  if (authored) return authored
+  // 名字 + 描述都看一眼：「上刀轮」的名字够用，但「p63 主电机」这种只写在 desc 里的也有。
+  const fromName = roleKey(part && part.label) || roleKey(part && part.name)
+  if (fromName) return fromName
+  return guessRole(part && part.shape)
 }
 
 /** 数一数每层有几件——摘要和 UI 都用它。 */
