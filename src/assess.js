@@ -24,7 +24,7 @@ export const STAGES = [
   {
     key: 'place',
     label: '摆放约束',
-    ask: '把该贴的贴住：place:{on:"宿主/面"}，别用 at 手算坐标',
+    ask: '把该贴的贴住、该套的套上：面贴面用 place:{on:"宿主/面"}，轮子装轴上用 mount:{on:"轴id"}，别用 at 手算坐标',
   },
   {
     key: 'connect',
@@ -94,8 +94,10 @@ export function stageOf(board, report, sim) {
   // 摆形状：件数太少，或者全都是没关系的自由件（第一版）
   if (parts.length < 3) return STAGES[0]
 
-  // 摆放约束：一半以上的件还是自由漂浮，谈不上装配
-  const loose = parts.filter((part) => !part.place && !part.insert && !part.placedOn).length
+  // 摆放约束：一半以上的件还是自由漂浮，谈不上装配。
+  // mount 也算「声明了装在哪」——套装件以前根本没有对应的写法，只能手写 at，
+  // 于是「把齿轮装在轴上」这件事在统计里跟「随便丢在空间里」是一样的，都被算成自由件。
+  const loose = parts.filter((part) => !part.place && !part.insert && !part.mount && !part.placedOn).length
   const placed = parts.length - loose
   if (parts.length >= 4 && placed / parts.length < 0.5 && counts.fitlike === 0) {
     return STAGES[1]
@@ -219,8 +221,14 @@ export function assess(board) {
       reasons.push(`仿真：${sim.result.rpm} rpm 稳态，全部回转件都被带动`)
     }
   } else if (stage.key === 'place') {
-    next = '给自由漂浮的件立关系：place:{on:"宿主id/面"}，或 insert:{host} 做镶套'
-    reasons.push(`${parts.filter((part) => !part.place && !part.insert && !part.placedOn).length}/${parts.length} 件没声明装在哪`)
+    // 「自由漂浮」不只是没装，也可能是**装法写错了**：轮子套在轴上这件事，
+    // 用 at 写和用 mount 写，几何上一样，可后者宿主挪了它跟着挪。
+    const looseList = parts.filter((part) => !part.place && !part.insert && !part.mount && !part.placedOn)
+    const first = looseList[0]
+    next = first
+      ? `${first.id}${first.label ? `（${first.label}）` : ''} 还没声明装在哪：面贴面写 place:{on:"宿主/面"}，轮子套轴上写 mount:{on:"轴id"}`
+      : '给自由漂浮的件立关系：place:{on:"宿主id/面"}，或 mount:{on:"轴id"} 套在轴上'
+    reasons.push(`${looseList.length}/${parts.length} 件没声明装在哪`)
   }
 
   const progress = STAGES.length <= 1 ? 1 : index / (STAGES.length - 1)

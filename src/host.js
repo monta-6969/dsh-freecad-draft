@@ -754,6 +754,12 @@ export function digestText(board, paths) {
       }
     }
     if (part.insert && part.insert.host) line += ` · 镶 ${part.insert.host}/${part.insert.feature}`
+    // mount 是「套在谁身上」：写明宿主与轴向偏移，模型回读摘要时才知道这一件是套装件、
+    // 坐标是算出来的——别去改它的 at，改了下一版也会被重算回去。
+    if (part.mountedOn && part.mountedOn.host) {
+      line += ` · 套 ${part.mountedOn.host}`
+      if (part.mountedOn.along) line += ` 偏${Math.round(part.mountedOn.along)}mm`
+    }
     if (part.confidence < 0.4) line += ' · 未定'
     lines.push(line)
   })

@@ -5474,3 +5474,166 @@ test('紧固件：空螺孔把自评推进「现实化」', () => {
   assert.match(value.next, /M6/, `下一步没说清配多大的螺钉：${value.next}`)
 })
 }
+
+// ---- 套装约束（mount：轮套轴 / 轴穿轴承）---------------------------
+{
+function mountSpec(parts) {
+  return normalize({ parts })
+}
+
+test('套装：齿轮套在轴上，位置和朝向都由几何算出来', () => {
+  // 轴横放（rot 绕 Y 转 90°），齿轮只写 mount，不写 at 也不写 rot。
+  const result = mountSpec([
+    { id: 'shaft', shape: 'rod', dims: [20, 300], rot: [0, 90, 0] },
+    {
+      id: 'gear', shape: 'gear', dims: [60, 16], teeth: 24, mount: { on: 'shaft', along: 40 },
+      features: [{ kind: 'bore', dia: 20, at: [0, 0] }],
+    },
+  ])
+  assert.equal(result.ok, true, JSON.stringify(result.error))
+  const gear = result.board.parts[1]
+  const shaft = result.board.parts[0]
+  // 轴线必须重合：齿轮中心 = 轴中心 + 轴向 40（轴的世界轴向是 +X）
+  assert.ok(Math.abs(gear.at[0] - (shaft.at[0] + 40)) < 1e-6, `齿轮没落在轴的轴线上：${gear.at} vs ${shaft.at}`)
+  assert.ok(Math.abs(gear.at[1] - shaft.at[1]) < 1e-6)
+  assert.ok(Math.abs(gear.at[2] - shaft.at[2]) < 1e-6)
+  // 朝向跟着宿主：轴横着，齿轮也得横着（本地 +Z → 世界 +X）
+  assert.ok(Math.abs(Math.abs(gear.rot[1]) - 90) < 1e-6, `齿轮没跟着轴的朝向转：${JSON.stringify(gear.rot)}`)
+})
+
+test('套装：立着的轴上，件保持竖直', () => {
+  const result = mountSpec([
+    { id: 'shaft', shape: 'rod', dims: [20, 300] },
+    { id: 'pul', shape: 'pulley', dims: [80, 30], mount: { on: 'shaft' }, features: [{ kind: 'bore', dia: 20, at: [0, 0] }] },
+  ])
+  const pul = result.board.parts[1]
+  assert.ok(Math.abs(pul.rot[0]) < 1e-6 && Math.abs(pul.rot[1]) < 1e-6, `立轴上应当保持竖直：${JSON.stringify(pul.rot)}`)
+})
+
+test('套装：宿主挪了，套在上面的件跟着挪（不是记死坐标）', () => {
+  const make = (shift) => mountSpec([
+    { id: 'base', shape: 'box', dims: [200, 200, 10] },
+    { id: 'shaft', shape: 'rod', dims: [20, 300], place: { on: 'base/top', at: [shift, 0] } },
+    { id: 'gear', shape: 'gear', dims: [60, 16], teeth: 24, mount: { on: 'shaft' }, features: [{ kind: 'bore', dia: 20, at: [0, 0] }] },
+  ])
+  const left = make(-50)
+  const right = make(50)
+  assert.equal(left.ok, true, JSON.stringify(left.error))
+  assert.equal(right.ok, true, JSON.stringify(right.error))
+  const delta = right.board.parts[2].at[0] - left.board.parts[2].at[0]
+  assert.ok(Math.abs(delta - 100) < 0.01, `宿主挪 100mm，齿轮应当跟着挪 100mm，实际 ${delta}`)
+})
+
+test('套装：沿轴向的偏移是相对宿主的，不是绝对坐标', () => {
+  const result = mountSpec([
+    { id: 'shaft', shape: 'rod', dims: [20, 300] },
+    { id: 'a', shape: 'pulley', dims: [80, 30], mount: { on: 'shaft', along: -100 }, features: [{ kind: 'bore', dia: 20, at: [0, 0] }] },
+    { id: 'b', shape: 'pulley', dims: [80, 30], mount: { on: 'shaft', along: 0 }, features: [{ kind: 'bore', dia: 20, at: [0, 0] }] },
+    { id: 'c', shape: 'pulley', dims: [80, 30], mount: { on: 'shaft', along: 100 }, features: [{ kind: 'bore', dia: 20, at: [0, 0] }] },
+  ])
+  assert.equal(result.ok, true, JSON.stringify(result.error))
+  const [a, b, c] = [result.board.parts[1], result.board.parts[2], result.board.parts[3]]
+  assert.ok(Math.abs(a.at[2] - (b.at[2] - 100)) < 1e-6, JSON.stringify([a.at, b.at]))
+  assert.ok(Math.abs(c.at[2] - (b.at[2] + 100)) < 1e-6, JSON.stringify([b.at, c.at]))
+})
+
+test('套装：轮子套实心轴却没开孔 → 报 bore，且指名该开多大', () => {
+  const result = mountSpec([
+    { id: 'shaft', shape: 'rod', dims: [20, 300] },
+    { id: 'gear', shape: 'gear', dims: [60, 16], teeth: 24, mount: { on: 'shaft' } },
+  ])
+  const report = inspectBoard(result.board)
+  const issue = report.issues.find((item) => item.code === 'bore')
+  assert.ok(issue, '实心齿轮套在轴上却没孔，应当报 bore')
+  assert.match(issue.hint, /20/, `提示里该给出轴径：${issue.hint}`)
+})
+
+test('套装：轴穿在轴承孔里，不该反过来要求轴开内孔', () => {
+  // 回归：以前一律按「套上去的那件要开孔」判，于是实心轴穿轴承被报「轴没有内孔」——
+  // 一根实心轴要内孔才是荒唐的。真正有孔的是轴承，而轴承本来就有内孔。
+  const result = mountSpec([
+    { id: 'brg', shape: 'bearing', dims: [40, 12, 12] },
+    { id: 'shaft', shape: 'rod', dims: [20, 320], mount: { on: 'brg' } },
+  ])
+  const report = inspectBoard(result.board)
+  const bad = report.issues.filter((item) => item.code === 'bore' || item.code === 'fit')
+  assert.equal(bad.length, 0, `轴穿轴承不该报缺孔：${bad.map((i) => i.message).join(' / ')}`)
+})
+
+test('套装：装备对上的两件连「配合」都不该报', () => {
+  // 轴上套着齿轮，几何上轴一定在齿轮实体内——那是配合的定义。
+  //
+  // 这里断言的是**一条都不该有**，不是「没有 error」。mount 已经把这两件登记成
+  // 声明过的装配关系了；要是还让它走几何判据，一块装几十个轮子的板就会刷出几十条
+  // 「体积重叠按配合处理」——那些不是提醒，是把真问题淹掉的噪音。
+  const result = mountSpec([
+    { id: 'shaft', shape: 'rod', dims: [20, 300] },
+    { id: 'gear', shape: 'gear', dims: [60, 16], teeth: 24, mount: { on: 'shaft' }, features: [{ kind: 'bore', dia: 20, at: [0, 0] }] },
+  ])
+  const report = inspectBoard(result.board)
+  const overlap = report.issues.filter((item) => item.code === 'clash' || item.code === 'fitlike' || item.code === 'buried')
+  assert.equal(overlap.length, 0, `套装件不该报重叠：${overlap.map((i) => i.code + ' ' + i.message).join(' / ')}`)
+
+  // 对照组：同样的两件、同样的位置，只把 mount 换成手写 at——
+  // 这时没有声明关系，几何判据应当认出「这是轴穿孔」并报 fitlike。
+  // 有这一组才能证明上面那条断言不是「怎么都不会报」。
+  const manual = mountSpec([
+    { id: 'shaft', shape: 'rod', dims: [20, 300] },
+    { id: 'gear', shape: 'gear', dims: [60, 16], teeth: 24, features: [{ kind: 'bore', dia: 20, at: [0, 0] }], at: [0, 0, 0] },
+  ])
+  const control = inspectBoard(manual.board).issues.filter((item) => item.code === 'clash' || item.code === 'fitlike')
+  assert.ok(control.length > 0, '对照组：没声明关系时应当至少报一条重叠，否则这个测试证明不了任何事')
+})
+
+test('套装：套好的件不再算「未接端口」', () => {
+  const result = mountSpec([
+    { id: 'shaft', shape: 'rod', dims: [20, 300] },
+    { id: 'gear', shape: 'gear', dims: [60, 16], teeth: 24, mount: { on: 'shaft' }, features: [{ kind: 'bore', dia: 20, at: [0, 0] }] },
+  ])
+  const report = linkReport(result.board)
+  const open = report.open.filter((item) => item.partId === 'gear' || item.partId === 'shaft')
+  assert.equal(open.length, 0, `套装件不该留在未接里：${open.map((i) => i.ref).join(' ')}`)
+})
+
+test('套装：摘要里写明套在谁身上、偏多少', () => {
+  const result = mountSpec([
+    { id: 'shaft', shape: 'rod', dims: [20, 300] },
+    { id: 'gear', shape: 'gear', dims: [60, 16], teeth: 24, mount: { on: 'shaft', along: 40 }, features: [{ kind: 'bore', dia: 20, at: [0, 0] }] },
+  ])
+  const digest = digestText(result.board, null)
+  const line = digest.split('\n').find((text) => text.includes(' gear ')) || ''
+  assert.match(line, /套 shaft/, `摘要没写套装关系：${line}`)
+  assert.match(line, /偏40mm/, `摘要没写轴向偏移：${line}`)
+})
+
+test('套装：宿主不存在时给出可执行的错，而不是崩', () => {
+  const result = mountSpec([
+    { id: 'gear', shape: 'gear', dims: [60, 16], teeth: 24, mount: { on: 'nope' } },
+  ])
+  assert.equal(result.ok, false)
+  assert.match(result.error.message, /nope/)
+})
+
+test('套装：mount 算出来的坐标不会被下一版当作用户手写的位置', () => {
+  // 回归：套装的 at 是算出来的。如果它被当成「用户亲手摆的」写回去，
+  // 下一版宿主挪了它不挪——place / insert 都踩过这个坑，mount 不能重蹈。
+  const first = mountSpec([
+    { id: 'shaft', shape: 'rod', dims: [20, 300], at: [0, 0, 150] },
+    { id: 'gear', shape: 'gear', dims: [60, 16], teeth: 24, mount: { on: 'shaft' }, features: [{ kind: 'bore', dia: 20, at: [0, 0] }] },
+  ])
+  assert.equal(first.ok, true, JSON.stringify(first.error))
+  // 关键：传进去的是**归一化后的 board**（里面的 gear 带着上一版算出来的 at）。
+  // applyEdits 必须把这些算出来的坐标清掉，否则它们会被当成「用户亲手摆的」，
+  // 下一版宿主挪了也不跟——place / insert 都踩过这个坑。
+  const carried = applyEdits(first.board, {
+    parts: [{ id: 'shaft', op: 'patch', at: [200, 0, 150] }],
+  })
+  assert.equal(carried.ok, true, JSON.stringify(carried.error))
+  const carriedGear = carried.spec.parts.find((part) => part.id === 'gear')
+  assert.equal(carriedGear.at, undefined, `套装件的坐标是算出来的，不该被带到下一版：${JSON.stringify(carriedGear.at)}`)
+  const again = normalize(carried.spec, { previous: first.board })
+  assert.equal(again.ok, true, JSON.stringify(again.error))
+  const gear = again.board.parts[1]
+  assert.ok(Math.abs(gear.at[0] - 200) < 1e-6, `宿主挪到 x=200，齿轮应当跟过去，实际 ${gear.at}`)
+})
+}

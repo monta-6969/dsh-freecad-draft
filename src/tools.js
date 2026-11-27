@@ -399,6 +399,23 @@ const FEATURE_SCHEMA = {
   },
 }
 
+const MOUNT_SCHEMA = {
+  type: 'object',
+  description:
+    '套装：把这一件套到另一根轴（或另一个回转体）的轴线上，两轴自动重合、朝向自动对齐。'
+    + '齿轮、带轮、链轮、轴承、挡圈装在轴上都用它——写 on 就行，不用算坐标。'
+    + '注意它和 place 的分工：place 是面贴面（装盖板、装轴承座），mount 是轴对轴（装轮子）。',
+  properties: {
+    on: { type: 'string', description: '宿主零件 id（那根轴），如 "shaft"。' },
+    along: {
+      type: 'number',
+      description: '沿轴向偏移多少毫米，默认 0（宿主正中间）。正数朝宿主本地 +Z 那头。可以写算式引用 params。',
+    },
+    spin: { type: 'boolean', description: '默认 true（跟着宿主一起转）。false = 空套在轴上自由转，比如张紧轮。' },
+  },
+  required: ['on'],
+}
+
 const PLACE_SCHEMA = {
   type: 'object',
   description: '落位：把这一件的某个面贴到宿主某一面的中心（坐标由几何算出来，不用自己算）。',
@@ -653,9 +670,10 @@ export function apply(ctx, rawConfig) {
                 description:
                   '分层：shell 壳 / fix 固定机构 / drive 传动 / act 执行机构。也能写中文（"机壳""支架""齿轮""刀"）。不给时按形状猜（齿轮带轮算传动，其余算固定）。画板按层显示隐藏。',
               },
-              at: { type: 'array', items: { type: 'number' }, description: '中心点 [x,y,z] 毫米；不给的件沿 X 自动排开。写了 place 时不要写 at，会被顶掉。' },
-              rot: { type: 'array', items: { type: 'number' }, description: '旋转 [rx,ry,rz] 度。' },
+              at: { type: 'array', items: { type: 'number' }, description: '中心点 [x,y,z] 毫米；不给的件沿 X 自动排开。写了 place / mount 时不要写 at，会被顶掉。' },
+              rot: { type: 'array', items: { type: 'number' }, description: '旋转 [rx,ry,rz] 度。写了 mount 时不用写它——朝向由宿主轴向算出来。' },
               place: PLACE_SCHEMA,
+              mount: MOUNT_SCHEMA,
               features: {
                 type: 'array',
                 description: '详细形状：孔 / 凸台 / 槽，画在零件顶面。patch 时追加，同 id 覆盖。',

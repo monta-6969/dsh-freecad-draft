@@ -1184,6 +1184,12 @@ function normalize(input, options) {
       const inner = features.find((feature) => feature.kind === 'bore')
       if (inner) hole = inner.dia
     }
+    // 轴承的内孔是它**尺寸的一部分**（dims: [外径, 内径, 宽]），不是可选的 features。
+    // 不把 dims[1] 记进 hole，下游所有「能不能穿过去」的判断都看不见这圈孔：
+    // 轴穿轴承会被判成穿实体、衬套装进轴承会被判成装不进——可轴承天生就该有内孔。
+    if (shape === 'bearing' && hole === undefined && finiteNumber(dims[1]) && dims[1] > 0) {
+      hole = round2(Math.min(dims[1], dims[0] * 0.85))
+    }
 
     // ---- 端口 -------------------------------------------------------------
     const ports = []
@@ -1303,6 +1309,49 @@ function normalize(input, options) {
       if (finiteNumber(raw.insert.wantLength)) insert.wantLength = raw.insert.wantLength
     }
 
+    // ---- 套装：把这一件套到宿主件的轴线上 --------------------------------
+    //
+    // 这是装配里出现频率最高、而以前**根本写不出来**的一条约束。
+    //
+    // 「把齿轮装到轴上」用 place 不行——那是面贴面，齿轮会贴在轴的端面上；
+    // 用 insert 也不行——insert 要宿主上有个孔特征，可**轴是实心件，没有孔**。
+    // 于是唯一的写法是手算 at:[x,y,z]，而这正是「不用算坐标」想消灭的东西。
+    // 实测一块 164 件的真板子：place 0 处、insert 0 处、全部 164 件手写 at。
+    //
+    // mount 写的是意图本身：套在哪根轴上、沿轴向偏多少、要不要跟着它转。
+    // 坐标（含轴向的 rot）全部由几何算出来。
+    let mountSpec = null
+    if (raw.mount !== undefined && raw.mount !== null) {
+      if (typeof raw.mount !== 'object' || Array.isArray(raw.mount)) {
+        return invalid(`${field}.mount`, 'mount 需要 { on:"p1" }（on 是轴的 id；可加 along 轴向偏移）')
+      }
+      // 上一版存下来的是归一化后的 { hostId, along, spin }，要能原样吃回去。
+      const hostId = sanitizeId(raw.mount.hostId) || sanitizeId(raw.mount.on) || sanitizeId(raw.mount.host)
+      if (!hostId) return invalid(`${field}.mount.on`, 'mount.on 需要宿主零件 id，如 "shaft"')
+      // along：沿宿主轴向的偏移（毫米，正 = 朝宿主本地 +Z 那头）。
+      // 「装在轴中间」就写 along:0，不用知道轴有多长、摆在哪。
+      let along = 0
+      const rawAlong = raw.mount.along
+      if (rawAlong !== undefined && rawAlong !== null) {
+        if (typeof rawAlong === 'string') {
+          const value = evalExpr(rawAlong, params)
+          if (isFinite(value)) along = value
+          else warnings.push(`${field}.mount.along 算不出来（"${rawAlong}"）：引用了不存在的参数，按 0`)
+        } else if (finiteNumber(rawAlong)) {
+          along = rawAlong
+        } else {
+          warnings.push(`${field}.mount.along 需要毫米数，已按 0`)
+        }
+      }
+      mountSpec = {
+        on: hostId,
+        hostId,
+        along: Math.round(along * 1000) / 1000,
+        // spin:false = 不跟着宿主转（松套在轴上，比如空转的带轮）。
+        spin: raw.mount.spin !== false,
+      }
+    }
+
     // ---- 落位引用：让这一件的某个面贴到宿主某一面的中心 -------------------
     let placeSpec = null
     if (raw.place !== undefined && raw.place !== null) {
@@ -1412,6 +1461,7 @@ function normalize(input, options) {
       ports,
       declaredPorts,
       insert,
+      mount: mountSpec,
       place: placeSpec,
       oblique: raw.oblique === true,
       // 转速（rpm）：正数 = 绕自身轴按右手定则正转。写了它就是这一路传动的「源」，
@@ -1591,6 +1641,7 @@ function normalize(input, options) {
   const pending = parts.filter(
     (part) =>
       part.insert ||
+      part.mount ||
       part.place ||
       autoIndex.has(part.id) ||
       meshIds.has(part.id) ||
@@ -1601,6 +1652,7 @@ function normalize(input, options) {
     delete part.at
     delete part.buriedIn
     delete part.placedOn
+    delete part.mountedOn
     // meshed / racked / wormed 不删：它们是「这件由谁带出来」的意图记录，
     // 不是坐标。上面已经用它们读过方位快照，求解完会重新写回。
     delete part.axisSolved
@@ -1655,6 +1707,20 @@ function normalize(input, options) {
       part.dims[1] = Math.max(part.insert.wantLength, axisSizeOf(host) + 1.5)
       part.extent = extentOf(part.shape, part.dims, { teeth: part.teeth })
       part.buriedIn = host.id
+      return true
+    }
+    if (part.mount) {
+      const host = byId.get(part.mount.hostId)
+      if (!host) {
+        return {
+          field: 'mount',
+          message: `${labelOf(part)} 要套在 ${part.mount.hostId || '?'} 上，但这块板上没有它；删宿主时把套在它上面的件一起删掉，或者先改掉 mount`,
+        }
+      }
+      // 宿主自己还要靠别人定位、且这一轮还没解出来：留到下一轮，别拿半路的坐标套上去。
+      if (!host.at) return false
+      if (!mountPart(part, host, part.mount)) return false
+      part.extent = extentOf(part.shape, part.dims, { teeth: part.teeth })
       return true
     }
     if (part.place) {
@@ -1789,8 +1855,9 @@ function applyEdits(previous, request) {
       // 落位/镶套件存下来的是**算出来的**坐标。原样喂回下一版，就等于让上一版的空间位置
       // 顶掉这一版的逻辑约束：宿主挪了它不挪、转了它不转、改薄了它还那么长。
       // 所以约束件的 at 一律清掉，交给这一轮重算（place 会自己写回来）。
-      if (part.place || part.insert) {
+      if (part.place || part.insert || part.mount) {
         delete part.at
+        delete part.mountedOn
         if (part.rotGiven !== true) delete part.rot
       }
       // 啮合/齿条/蜗杆同理：从动件那个坐标是上一版解出来的，不是用户摆的。
@@ -2102,7 +2169,10 @@ function eulerOf(m) {
     rz = Math.atan2(-m[0][1], m[1][1])
   }
   const deg = 180 / Math.PI
-  return [rx * deg, ry * deg, rz * deg].map((value) => Math.round(value * 1000) / 1000)
+  // `+ 0` 把 -0 归一成 0：Math.round(-0.0001 * 1000) / 1000 是 -0，
+  // 而 -0 会被 JSON.stringify 写成 0 但被 Object.is 判成不等于 0——
+  // 于是「同一个 rot 写两遍值不一样」，摘要里还会印出 `-0`。
+  return [rx * deg, ry * deg, rz * deg].map((value) => Math.round(value * 1000) / 1000 + 0)
 }
 
 /** `place.on` 的写法：`"p1/top"`、`"p1@top"`、或者 `"p1"`（默认取朝上的面）。 */
@@ -2154,6 +2224,32 @@ function orientTo(part, host, spec) {
   const matrix = rotationBetween(ownDef.n, want)
   part.rot = eulerOf(matrix)
   return part.rot
+}
+
+/**
+ * 套装：把这件套到宿主的轴线上。
+ *
+ * 和 place 的区别是**约束的是轴、不是面**：
+ *   place  两个面贴合，中心对中心          —— 装轴承座、装盖板
+ *   mount  两件轴线重合，沿轴挪 along      —— 装齿轮、装带轮、装轴承、装挡圈
+ *
+ * 机械上这就是「一个回转体装在另一根轴/另一个回转体的孔上」。以前它没有对应的写法：
+ * 手写 at 要自己算轴心坐标（还得知道轴的 rot 反解出世界坐标），而 insert 要求宿主
+ * 带一个孔特征——可轴是实心件，压根没有孔。
+ *
+ * 这里的 rot 是**解出来的**：这件的本地 +Z 转到宿主的轴向。所以写 mount 的件不用写 rot，
+ * 宿主竖着它就竖着、宿主横着它就横着——宿主改了方向，跟着走。
+ */
+function mountPart(part, host, spec) {
+  if (!Array.isArray(host.at) || !Array.isArray(host.extent)) return false
+  const axis = axisOfPart(host)
+  // 轴向位置：宿主中心 + 沿轴偏移 along。
+  const along = finiteNumber(spec.along) ? spec.along : 0
+  part.at = [host.at[0] + axis[0] * along, host.at[1] + axis[1] * along, host.at[2] + axis[2] * along]
+  // 朝向：除非用户自己写了 rot，否则把本地 +Z 摆成宿主轴向。
+  if (part.rotGiven !== true) part.rot = eulerOf(rotationBetween([0, 0, 1], axis))
+  part.mountedOn = { host: host.id, along: round2(along) }
+  return true
 }
 
 // ---------------------------------------------------------------------------
@@ -2420,7 +2516,7 @@ function inspectBoard(board, options) {
   const clashTol = finiteNumber(opts.clashTol) && opts.clashTol >= 0 ? opts.clashTol : CLASH_TOL
   const issues = []
 
-  // 「本来就是配合关系」的零件对：镶套、传动副、显式接头。这些不算穿模。
+  // 「本来就是配合关系」的零件对：镶套、套装、传动副、显式接头。这些不算穿模。
   const allied = new Set()
   const pairKey = (a, b) => [a, b].sort().join('|')
   for (const part of parts) {
@@ -2866,6 +2962,59 @@ function inspectBoard(board, options) {
     }
   }
 
+  // ---- 套装的规格对不对得上 ----------------------------------------------
+  //
+  // mount 已经保证了两轴重合（坐标是算出来的，写错也错不到这来），所以这里要查的是
+  // **尺寸**：这件的内孔配不配得上宿主的轴径。查不出来才是真问题——
+  // 「⌀20 的齿轮装了根 ⌀35 的轴」这种，几何上看是好的，装起来才知道装不进。
+  for (const part of parts) {
+    if (!part.mountedOn || part.hidden) continue
+    const host = parts.find((item) => item.id === part.mountedOn.host)
+    if (!host) {
+      issues.push({
+        code: 'fit',
+        level: 'error',
+        parts: [part.id, part.mountedOn.host],
+        message: `${labelOf(part)} 声明套在 ${part.mountedOn.host} 上，可宿主不在这块板上`,
+        hint: '删宿主时把套在它上面的件一起删掉，或者先改掉 mount',
+      })
+      continue
+    }
+    // 谁是「轴」、谁是「轮」——不能假设「套上去的那件」一定带孔。
+    //
+    // 两种情况都合法，而且很常见：
+    //   轮套轴   ⌀60 齿轮的 ⌀20 孔套在 ⌀20 的轴上   → 这件的孔要配宿主的轴径
+    //   轴穿孔   ⌀20 的轴穿在轴承/板的内孔里          → 宿主有孔，这根轴是实心的
+    // 只看前者会对着后一种报「轴没有内孔」——一根实心轴要内孔才是荒唐的。
+    //
+    // 判据只看**这一件**：比宿主细就是穿进去的轴，比宿主粗才是套上去的轮。
+    // （早先还加了一条「宿主有孔且装得下就跳过」，实测是死代码——比宿主细的那一
+    //  件本来就落不到下面两个分支里，那条判断从来没改变过结果，已删。）
+    const ownDia = Math.min(part.extent[0], part.extent[1])
+    const bore = part.hole || 0
+    const shaftDia = Math.min(host.extent[0], host.extent[1])
+
+    if (bore > 0 && bore < shaftDia - 0.05) {
+      issues.push({
+        code: 'fit',
+        level: 'error',
+        parts: [part.id, host.id],
+        message: `${labelOf(part)} 的内孔 ⌀${round2(bore)} 套不进 ${labelOf(host)} 的轴 ⌀${round2(shaftDia)}`,
+        hint: `把 ${part.id} 的孔开到至少 ⌀${Math.round(shaftDia + 0.2)}，或者把 ${host.id} 做细一点`,
+      })
+    } else if (bore === 0 && ownDia > shaftDia * 1.02) {
+      // 比宿主粗却不开孔 = 实心盘硬套在轴上，装不进去。
+      // 反过来（比宿主细）是轴穿轮，本来就不需要这一件开孔。
+      issues.push({
+        code: 'bore',
+        level: 'warn',
+        parts: [part.id, host.id],
+        message: `${labelOf(part)} 套在 ${labelOf(host)} 上，但这件没有内孔`,
+        hint: `给 ${part.id} 加 features:[{kind:"bore", dia:${Math.round(shaftDia)}}]（轴是 ⌀${round2(shaftDia)}）`,
+      })
+    }
+  }
+
   // ---- 该贴的贴住了没有 --------------------------------------------------
   for (const part of parts) {
     if (!part.placedOn) continue
@@ -3104,6 +3253,25 @@ function linkReport(board) {
     const a = entries.find((entry) => entry.ref === `${host.id}/${part.insert.feature}`)
     const b = entries.find((entry) => entry.partId === part.id)
     if (a && b && !taken.has(a.ref) && !taken.has(b.ref)) push(a, b, 'press', true)
+  }
+
+  // 套装 → 宿主轴：这两件是**声明过的**装配关系，等于已经接上了。
+  //
+  // 但不给它编一条「接头」。端口是零件的两个**端面**，而套在轴中段的一个齿轮，
+  // 两个端面离轴的两头各有上百毫米——按几何去配，配出来的是「gear1/e0≈shaft/e0 间152」，
+  // 那不是一条装配关系，是把两个不相干的端面硬凑成一对。真正的关系已经写在零件行上
+  // （「套 shaft 偏-110mm」），这里只做一件事：把这些端口标成**已经交代过**，
+  // 别让它们掉进「未接：」——未接的意思是「有地方没接」，不是「这零件还有两个端面」。
+  for (const part of parts) {
+    if (!part.mount || !part.mount.hostId) continue
+    const host = parts.find((item) => item.id === part.mount.hostId)
+    if (!host) continue
+    const mine = entries.filter((entry) => entry.partId === part.id)
+    const theirs = entries.filter((entry) => entry.partId === host.id)
+    // 两边都还在「未接」里才算数：宿主如果已经用真接头连了别人，别去动它。
+    if (!mine.some((entry) => !taken.has(entry.ref)) || !theirs.some((entry) => !taken.has(entry.ref))) continue
+    for (const entry of mine) taken.add(entry.ref)
+    for (const entry of theirs) taken.add(entry.ref)
   }
 
   for (const link of Array.isArray(board.links) ? board.links : []) {
