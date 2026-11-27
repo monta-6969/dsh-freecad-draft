@@ -57,6 +57,45 @@ export const SHAPES = {
 
 export const SHAPE_NAMES = Object.keys(SHAPES)
 
+/**
+ * 形状的中文名，筛选面板上给人看。
+ *
+ * SHAPES[shape].mech 只有机构件才有（齿轮、带轮……），原语（盒子、圆柱、圆锥）
+ * 以前是没名字的，面板上就只能显示英文 key。这份表把原语补齐，
+ * 一张真实装配里通常一半以上是原语，不补等于一半分类没名字。
+ */
+export const SHAPE_LABELS = {
+  box: '方块',
+  plate: '板',
+  cylinder: '圆柱',
+  rod: '轴',
+  sphere: '球',
+  cone: '圆锥',
+  torus: '环',
+  capsule: '胶囊',
+  sleeve: '轴套',
+  link: '连杆',
+  spring: '弹簧',
+  gear: '直齿轮',
+  helical: '斜齿轮',
+  herringbone: '人字齿轮',
+  bevel: '锥齿轮',
+  sprocket: '链轮',
+  pulley: '带轮',
+  worm: '蜗杆',
+  screw: '丝杠',
+  ratchet: '棘轮',
+  geneva: '槽轮',
+  cam: '凸轮',
+  rack: '齿条',
+  bearing: '轴承',
+}
+
+/** 取一个形状的中文名；认不出就退回 key（宁可显示英文，也不要空白）。 */
+export function shapeLabel(shape) {
+  return SHAPE_LABELS[shape] || (SHAPES[shape] && SHAPES[shape].mech) || shape || ''
+}
+
 /** 机构形态（会真的改外形的那一组），供工具 schema / 摘要共用。 */
 export const MECH_SHAPES = SHAPE_NAMES.filter((name) => SHAPES[name].mech)
 
@@ -144,14 +183,81 @@ export function roleCounts(parts) {
 }
 
 /**
+ * 按「层 + 形状」给零件分类，给画板上的筛选面板用。
+ *
+ * 只按层分不够用：一层里可能同时有齿轮、带轮、轴承，想单看啮合就得把整层里
+ * 不相干的也一起看。这里返回每一层下面的形状分组，各自带件数和一个稳定的键
+ * （`层:形状`），和 hideRoles 认的写法是同一套。
+ */
+export function partClasses(parts) {
+  const out = []
+  const list = parts || []
+  for (const role of ROLE_KEYS) {
+    const members = list.filter((part) => partRole(part) === role)
+    if (!members.length) continue
+    const byShape = new Map()
+    for (const part of members) {
+      const shape = part.shape || 'box'
+      if (!byShape.has(shape)) byShape.set(shape, [])
+      byShape.get(shape).push(part)
+    }
+    const groups = [...byShape.entries()]
+      .map(([shape, group]) => ({
+        key: `${role}:${shape}`,
+        shape,
+        label: shapeLabel(shape),
+        count: group.length,
+        ids: group.map((part) => part.id),
+      }))
+      // 件数多的排前面：一眼看到的是这一层里占大头的东西。
+      .sort((a, b) => b.count - a.count || a.shape.localeCompare(b.shape))
+    out.push({ role, label: ROLES[role].label, count: members.length, groups })
+  }
+  return out
+}
+
+/**
  * 「只看这几层」：把不要的层打上 hidden，不删零件——下标不变，摘要和图例仍然对得上。
  * 服务端渲染（出图给模型看）和画板（人在右栏看）用的是同一套几何代码，所以隐藏语义也只有一份。
+ *
+ * 键可以是四种写法，越往后越细：
+ *   'drive'         —— 整层
+ *   'drive:gear'    —— 这一层里的这一种形状
+ *   'p42'           —— 单件（按 id）
+ *   'drive:gear:p42'—— 单件（带上下文，写错了也不会误伤别层的同名件）
+ * 只认不出错的键；认不出就当没写，宁可多显示也不少显示。
  */
 export function hideRoles(parts, hidden) {
   const set = hidden instanceof Set ? hidden : new Set(Array.isArray(hidden) ? hidden : [])
   const list = parts || []
   if (set.size === 0) return list
-  return list.map((part) => (set.has(partRole(part)) ? { ...part, hidden: true } : part))
+  // 先摊成三类选择器，逐件比对时就不用反复拆字符串。
+  const roles = new Set()
+  const roleShapes = new Set()
+  const ids = new Set()
+  for (const raw of set) {
+    const key = typeof raw === 'string' ? raw.trim() : ''
+    if (!key) continue
+    const pieces = key.split(':')
+    if (pieces.length === 1) {
+      const role = roleKey(pieces[0])
+      if (role) roles.add(role)
+      else ids.add(pieces[0])
+    } else if (pieces.length === 2) {
+      const role = roleKey(pieces[0])
+      if (role) roleShapes.add(`${role}:${pieces[1]}`)
+      else ids.add(pieces[0])
+    } else {
+      ids.add(pieces[2])
+    }
+  }
+  return list.map((part) => {
+    const role = partRole(part)
+    const shape = part.shape || ''
+    const hiddenPart =
+      roles.has(role) || roleShapes.has(`${role}:${shape}`) || ids.has(part.id)
+    return hiddenPart ? { ...part, hidden: true } : part
+  })
 }
 
 /** 把 hide/show 两种写法并成一份「藏起来」的层集合：hide 里有的藏，show 只留下那几层。 */
@@ -2479,6 +2585,19 @@ export function inspectBoard(board, options) {
     })
   }
 
+  // ---- 传动盘认出来了却咬不上 ---------------------------------------------
+  // 「看着是蜗杆副、中心距却不对」比「什么都不是」严重：它一定是个摆错的零件，
+  // 而且因为摆错，整条链在这一点断开——电机转，后面全不动。
+  for (const suspect of inferDrive(board).suspects || []) {
+    issues.push({
+      code: 'mesh',
+      level: 'error',
+      parts: suspect.parts,
+      message: suspect.message,
+      hint: `把 ${suspect.parts[1]} 沿两轴公垂线挪 ${round2(Math.abs(suspect.off))}mm，写到中心距 ${suspect.want}mm；差这一点点，链就是断的`,
+    })
+  }
+
   // 缺内孔那条排在最前面：它比「挪开」更接近真问题，也最容易改。
   const all = missingBore.concat(issues)
   const tally = (code) => all.filter((issue) => issue.code === code).length
@@ -2490,6 +2609,7 @@ export function inspectBoard(board, options) {
     axis: tally('axis'),
     fit: tally('fit'),
     drive: tally('drive'),
+    mesh: tally('mesh'),
   }
   return { ok: true, counts, issues: all }
 }
@@ -4306,6 +4426,693 @@ function wrapAngle(value) {
   return ((value % twoPi) + twoPi) % twoPi
 }
 
+// ---------------------------------------------------------------------------
+// 传动拓扑：把「摆在一块板上的零件」认成「一条能动的传动链」
+// ---------------------------------------------------------------------------
+//
+// 前面几节的 mech 都是**声明出来的**（links 里写了 kind）。可真实的设计图里，
+// 大多数关系只是「摆在那儿」：蜗杆和蜗轮挨着、带轮和带轮同高、电机顶着联轴器。
+// 人一眼看得出这是一条传动链，程序不会——于是 check 说「没问题」，而板上一条链都推不动。
+//
+// 这一节负责把几何上的贴合认成拓扑上的边，三种关系：
+//   同轴  —— 两件轴重合（联轴器/带轮/蜗杆分动轮 串在同一根轴上）：转速直接相等；
+//   外啮合 —— 两轴平行、中心距≈分度圆半径和：按齿数比减速、转向相反；
+//   蜗杆副 —— 两轴垂直、公垂线距离≈分度圆半径和：大减速比。
+//
+// 认错的代价是「凭空多一条传动链」，所以每条边都带 confidence 和依据（为什么认成这个），
+// 检查器把低置信度的单独列出来让人过目——这比默默不动手强。
+
+/** 两件是不是同一根轴：轴平行 + 中心线重合（横向偏差在容差内）。 */
+function coaxialGap(a, b) {
+  const A = roundOf(a)
+  const B = roundOf(b)
+  if (!A || !B) return null
+  const parallel = Math.abs(dot3(A.axis, B.axis))
+  if (parallel < 0.995) return null
+  const axis = A.axis
+  const d = [b.at[0] - a.at[0], b.at[1] - a.at[1], b.at[2] - a.at[2]]
+  const along = dot3(d, axis)
+  const perp = Math.hypot(d[0] - axis[0] * along, d[1] - axis[1] * along, d[2] - axis[2] * along)
+  // 横向偏差容许到「两件里较小的那个半径」的 12%：轴承、垫圈这类件本来就有间隙。
+  const slack = Math.max(0.6, Math.min(A.radius, B.radius) * 0.12)
+  return { perp, along, parallel, slack, ok: perp <= slack }
+}
+
+/**
+ * 过轴线的件：只有这些能「转起来」，其余（机架、肋板、锥齿盘…）当静止件。
+ * bevel 虽然转，但它是相交轴，不在这套平行轴/垂直轴的计算里，单独排除。
+ */
+export const SPIN_SHAPES = ['gear', 'helical', 'herringbone', 'sprocket', 'pulley', 'ratchet', 'geneva', 'cam', 'worm', 'screw']
+
+/**
+ * 从几何推断传动拓扑。返回边表，每条边说清楚「谁带谁、什么关系、比是多少、凭什么这么认」。
+ *
+ * 和 mechsOf 的区别：那个只认**声明过的**（外加分度圆刚好相切的齿轮），
+ * 这个连没声明的也认。两条都跑，声明优先——声明是人的意图，几何是补充。
+ */
+export function inferDrive(board) {
+  const parts = Array.isArray(board && board.parts) ? board.parts : []
+  const mechs = mechsOf(board)
+  const declared = new Set()
+  const key = (a, b) => [a, b].sort().join('|')
+  for (const mech of mechs) declared.add(key(mech.a, mech.b))
+
+  const edges = []
+  const suspects = { wormBest: new Map(), list: [] }
+  const add = (from, to, kind, ratio, axis, extra) => {
+    if (from === to) return
+    edges.push(Object.assign({ from, to, kind, ratio, axis }, extra || {}))
+  }
+
+  // ---- 1. 声明的传动副：人的意图，最高优先级 ---------------------------
+  for (const mech of mechs) {
+    const a = parts.find((part) => part.id === mech.a)
+    const b = parts.find((part) => part.id === mech.b)
+    if (!a || !b) continue
+    if (mech.kind === 'rack') continue
+    const step = stepOf(mech, a, b)
+    if (!step) continue
+    const axis = roundOf(a) ? roundOf(a).axis : axisOfPart(a)
+    // mechsOf 也会按几何认出「挨得正好的两个回转件」，那是猜的，不是人写的。
+    // 只有 links 里真写了 mech: true 的才算声明——把猜的当成声明的，
+    // 报告里就会说「传动关系都是你声明的」，而用户其实一条都没写。
+    const authored = mech.auto !== true
+    // step.ratio 是除数（下一件 = 这一件 / ratio）；边表里存「乘以多少」更直接。
+    add(a.id, b.id, mech.kind, 1 / step.ratio, axis, {
+      sign: step.sign,
+      confidence: authored ? 1 : 0.85,
+      declared: authored,
+      why: authored ? 'links 里声明过' : '两件挨得正好，按几何认出来的',
+    })
+  }
+
+  // ---- 2. 同轴串联：任何件都可以（联轴器、轴、带轮、刀盘都串在一根轴上）----
+  // 这一条不限形状：电机是 cylinder、联轴器也是 cylinder，它们和带轮同轴就是一根轴。
+  //
+  // 同一根轴上的件可能有十几个（刀盘 + 两个进料盘 + 蜗轮 + 三个轴承），
+  // 两两连边会变成一张完全图——那既难读也拖慢遍历。做法是先把「同轴」的件并成一组，
+  // 再沿轴向排个序、只连相邻的两件：一根轴上 φ 相等的转速是同一个，连成链就够传递了。
+  {
+    const seated = parts.filter((part) => Array.isArray(part.at) && roundOf(part))
+    const parent = new Map()
+    const find = (id) => {
+      let root = id
+      while (parent.has(root) && parent.get(root) !== root) root = parent.get(root)
+      return root
+    }
+    const union = (x, y) => {
+      const rx = find(x)
+      const ry = find(y)
+      if (rx !== ry) parent.set(rx, ry)
+    }
+    const gaps = new Map()
+    for (const part of seated) parent.set(part.id, part.id)
+    for (let i = 0; i < seated.length; i += 1) {
+      for (let j = i + 1; j < seated.length; j += 1) {
+        const a = seated[i]
+        const b = seated[j]
+        if (declared.has(key(a.id, b.id))) continue
+        const coaxial = coaxialGap(a, b)
+        if (!coaxial || !coaxial.ok) continue
+        // 完全重合（轴向也没错开）的是同一处建模重复了两次，不算传动关系。
+        if (Math.abs(coaxial.along) < 0.5) continue
+        union(a.id, b.id)
+        gaps.set(key(a.id, b.id), coaxial)
+      }
+    }
+    const groups = new Map()
+    for (const part of seated) {
+      const root = find(part.id)
+      if (!groups.has(root)) groups.set(root, [])
+      groups.get(root).push(part)
+    }
+    for (const members of groups.values()) {
+      if (members.length < 2) continue
+      const axis = roundOf(members[0]).axis
+      // 沿轴排序，只连相邻两件。
+      const ordered = members.slice().sort((a, b) => {
+        const ta = dot3(a.at, axis)
+        const tb = dot3(b.at, axis)
+        return ta - tb || a.id.localeCompare(b.id)
+      })
+      for (let index = 0; index + 1 < ordered.length; index += 1) {
+        const a = ordered[index]
+        const b = ordered[index + 1]
+        if (declared.has(key(a.id, b.id))) continue
+        const coaxial = gaps.get(key(a.id, b.id)) || coaxialGap(a, b)
+        add(a.id, b.id, 'coaxial', 1, axis, {
+          sign: 1,
+          confidence: 0.9,
+          why: `同轴（横向偏差 ${round2(coaxial ? coaxial.perp : 0)}mm）`,
+        })
+      }
+    }
+  }
+
+  // ---- 3. 啮合 / 蜗杆副：只在回转件之间认 -------------------------------
+  const spinners = parts.filter((part) => SPIN_SHAPES.includes(part.shape) && Array.isArray(part.at))
+  for (let i = 0; i < spinners.length; i += 1) {
+    for (let j = i + 1; j < spinners.length; j += 1) {
+      const a = spinners[i]
+      const b = spinners[j]
+      if (declared.has(key(a.id, b.id))) continue
+      const A = roundOf(a)
+      const B = roundOf(b)
+      if (!A || !B) continue
+      const parallel = Math.abs(dot3(A.axis, B.axis))
+      const want = A.pitch + B.pitch
+      if (!(want > 0)) continue
+
+      // —— 平行轴外啮合：中心距 ≈ 两分度圆半径和。
+      if (parallel > 0.995) {
+        const gap = centerGap(a, b, A.axis)
+        if (gap.planar < 0.5) continue
+        const off = Math.abs(gap.planar - want)
+        const tol = Math.max(0.8, want * 0.06)
+        if (off <= tol) {
+          const teethA = Math.round(a.teeth || 0)
+          const teethB = Math.round(b.teeth || 0)
+          const ratio = teethA && teethB ? teethA / teethB : A.pitch / B.pitch
+          add(a.id, b.id, 'mesh', ratio, A.axis, {
+            sign: -1,
+            confidence: off <= tol * 0.35 ? 0.85 : 0.55,
+            why: `平行轴、中心距 ${round2(gap.planar)} ≈ 分度圆半径和 ${round2(want)}`,
+          })
+        }
+        continue
+      }
+
+      // —— 蜗杆副：两轴垂直，公垂线距离 ≈ 半径和。
+      if (parallel < 0.08) {
+        const worm = a.shape === 'worm' || a.shape === 'screw' ? a : b.shape === 'worm' || b.shape === 'screw' ? b : null
+        if (!worm) continue
+        const wheel = worm === a ? b : a
+        // 蜗杆只和「蜗轮」配：蜗杆副的从动件一定是个齿盘（gear 系），不会是带轮/凸轮。
+        // 不做这条限制的话，「蜗杆和对面那根轴上的刀轮」也会被算成一副，
+        // 因为两轴同样垂直、公垂线距离也碰巧落在容差里——一块板上一次报 16 条，全淹了。
+        if (!GEAR_SHAPES.includes(wheel.shape)) continue
+        const d = [b.at[0] - a.at[0], b.at[1] - a.at[1], b.at[2] - a.at[2]]
+        // 公垂线距离：把 delta 投到垂直于蜗杆轴的方向上。
+        const along = dot3(d, A.axis)
+        const perp = [d[0] - A.axis[0] * along, d[1] - A.axis[1] * along, d[2] - A.axis[2] * along]
+        const distance = Math.hypot(perp[0], perp[1], perp[2])
+        const off = Math.abs(distance - want)
+        const tight = Math.max(1, want * 0.08)
+        const loose = Math.max(4, want * 0.35)
+        const starts = Math.max(1, Math.round(worm.starts || 1))
+        const teeth = Math.round(wheel.teeth || 0)
+        if (!teeth) continue
+        const i = teeth / starts
+        if (off <= tight) {
+          add(worm.id, wheel.id, 'worm', 1 / i, roundOf(worm).axis, {
+            sign: worm.hand === 'left' ? -1 : 1,
+            confidence: off <= tight * 0.35 ? 0.85 : 0.55,
+            why: `垂直轴、公垂线距离 ${round2(distance)} ≈ 半径和 ${round2(want)}、${starts} 头对 ${teeth} 齿`,
+          })
+        } else if (off <= loose) {
+          // 「像是一条蜗杆副，可是中心距不对」——这不是没传动，是**摆错了**。
+          // 单独记下来交给检查器：说得出「差 7mm、该是 32」，比默默不算有用得多。
+          //
+          // 只认「距离更近、齿数更多」的那一个：一根蜗杆旁边可能同时坐着刀轮和蜗轮，
+          // 真正配它的是蜗轮。挑最近的那一个，别把整根轴上的件都报一遍。
+          const candidate = { worm: worm.id, wheel: wheel.id, distance, want, off: distance - want, teeth, i }
+          const best = suspects.wormBest.get(worm.id)
+          if (!best || Math.abs(candidate.off) < Math.abs(best.off)) suspects.wormBest.set(worm.id, candidate)
+        }
+      }
+    }
+  }
+  // 每根蜗杆只留「最接近的那一个」候选，转成报告。
+  const byId0 = new Map(parts.map((part) => [part.id, part]))
+  for (const candidate of suspects.wormBest.values()) {
+    const worm = byId0.get(candidate.worm)
+    const wheel = byId0.get(candidate.wheel)
+    if (!worm || !wheel) continue
+    suspects.list.push({
+      kind: 'worm',
+      parts: [worm.id, wheel.id],
+      distance: round2(candidate.distance),
+      want: round2(candidate.want),
+      off: round2(candidate.off),
+      message: `${labelOf(worm)}×${labelOf(wheel)} 看着是蜗杆副，但公垂线距离 ${round2(candidate.distance)} ≠ 分度圆半径和 ${round2(candidate.want)}（差 ${round2(candidate.off)}mm）`,
+    })
+  }
+  Object.defineProperty(edges, 'suspects', { value: suspects.list, enumerable: false })
+  return edges
+}
+
+// ---------------------------------------------------------------------------
+// 动力学仿真：一个够用的简化模型
+// ---------------------------------------------------------------------------
+//
+// 不做有限元、不做接触求解。要回答的是四个问题：
+//   1. 电机从静止带这条链，多久到稳态？
+//   2. 稳态转速是多少（由电机转速、传动比、阻力矩共同决定）？
+//   3. 负载大了会怎样——是会堵转，还是只是变慢？
+//   4. 停下来之后，自锁的蜗杆能不能把刀盘顶住？
+//
+// 模型：
+//   电机 —— 直流电机的线性特性：T = T_stall·(1 − ω/ω_0)。空载转速 ω_0、堵转转矩 T_stall，
+//          两者之比就是电机常数。这比「恒转速」真实得多：负载一大转速就会掉。
+//   每一级传动 —— 折到电机轴上的等效惯量 J_eq += J·i²，阻力矩 T_eq += T·i/η。
+//   负载 —— 执行机构（刀、锯、夹爪）给一个阻力矩；再叠加摩擦与切削阻力。
+//   自锁 —— 蜗杆副导程角小于摩擦角时反向传不动，到位后可以停住不动。
+//
+// 欧拉积分：J_eq·dω/dt = T_motor(ω) − T_load(ω) − b·ω。稳态就是导数为零的那个点。
+
+/** 常用材质的密度（g/cm³）与许用应力，用来按体积估质量和重量。 */
+export const MATERIALS = {
+  steel: { label: '钢', density: 7.85, color: '#8a8f98' },
+  stainless: { label: '不锈钢', density: 7.9, color: '#a8b0bb' },
+  aluminum: { label: '铝', density: 2.7, color: '#c8cfd8' },
+  copper: { label: '铜', density: 8.9, color: '#c08a5a' },
+  brass: { label: '黄铜', density: 8.5, color: '#d0a860' },
+  castiron: { label: '铸铁', density: 7.2, color: '#6b7280' },
+  bamboo: { label: '竹', density: 0.8, color: '#b8a15a' },
+  wood: { label: '木', density: 0.6, color: '#a98b5f' },
+  plastic: { label: '工程塑料', density: 1.15, color: '#d8c8e0' },
+  nylon: { label: '尼龙', density: 1.14, color: '#e0dcc8' },
+  rubber: { label: '橡胶', density: 1.1, color: '#4a4a52' },
+}
+
+/** 材质密度；认不出就用钢。 */
+export function densityOf(material) {
+  const key = typeof material === 'string' ? material.trim().toLowerCase() : ''
+  if (MATERIALS[key]) return MATERIALS[key].density
+  // 中文名也认。
+  for (const [id, spec] of Object.entries(MATERIALS)) {
+    if (spec.label === material) return spec.density
+  }
+  return MATERIALS.steel.density
+}
+
+/**
+ * 按外形估体积（mm³）。都是外接的简化几何，够估惯量和重量，不适合当加工图纸。
+ * 回转件按圆柱 / 圆台，盒子按长方体，齿条连杆按板条。
+ */
+export function volumeOf(part) {
+  if (!part || !Array.isArray(part.dims)) return 0
+  const d = part.dims
+  switch (part.shape) {
+    case 'box':
+    case 'plate':
+    case 'rack':
+    case 'link':
+      return d[0] * d[1] * (d[2] || d[1])
+    case 'cylinder':
+    case 'rod':
+    case 'sleeve':
+    case 'pulley':
+    case 'gear':
+    case 'helical':
+    case 'herringbone':
+    case 'sprocket':
+    case 'ratchet':
+    case 'geneva':
+    case 'worm':
+    case 'screw':
+    case 'cam': {
+      // 齿轮类按分度圆直径的 92% 估实体（齿顶、齿根差不多抵掉）。
+      const k = GEAR_SHAPES.includes(part.shape) || part.shape === 'sprocket' ? 0.92 : 1
+      const r = (d[0] * k) / 2
+      const thickness = d[1] || d[0]
+      const solid = Math.PI * r * r * thickness
+      // 有内孔就挖掉。
+      const bore = part.hole ? Math.PI * (part.hole / 2) ** 2 * thickness : 0
+      return Math.max(0, solid - bore)
+    }
+    case 'bevel': {
+      // 截锥：大端 d0、小端按 0.55 缩。
+      const r0 = d[0] / 2
+      const r1 = r0 * 0.55
+      return (Math.PI * (d[1] || d[0]) / 3) * (r0 * r0 + r0 * r1 + r1 * r1)
+    }
+    case 'cone':
+      return (Math.PI * (d[2] || 0) / 3) * ((d[0] / 2) ** 2 + (d[0] / 2) * (d[1] / 2) + (d[1] / 2) ** 2)
+    case 'sphere':
+      return (4 / 3) * Math.PI * (d[0] / 2) ** 3
+    case 'torus':
+      return 2 * Math.PI * Math.PI * (d[0] / 2) * (d[1] / 2) ** 2
+    case 'capsule':
+      return Math.PI * (d[0] / 2) ** 2 * (d[1] || 0)
+    case 'spring':
+      return Math.PI * (d[2] / 2) ** 2 * 2 * Math.PI * (d[0] / 2)
+    case 'bearing':
+      return Math.PI * (((d[0] / 2) ** 2) - ((d[1] / 2) ** 2)) * (d[2] || d[1])
+    default:
+      return d[0] * (d[1] || d[0]) * (d[2] || d[1])
+  }
+}
+
+/** 质量 kg：体积 mm³ → cm³ 再乘密度。 */
+export function massOf(part) {
+  return (volumeOf(part) / 1000) * densityOf(part.material) / 1000
+}
+
+/**
+ * 绕自身轴的回转惯量 kg·m²。
+ *
+ * 先用体积 × 密度得质量（kg），再按「实心圆柱」取 ½mr²，齿轮类乘 0.6 修正
+ * （齿的材料都堆在外圈，惯量比实心圆柱小一点）。单位统一到 SI。
+ */
+export function inertiaOf(part) {
+  const mass = massOf(part)
+  if (!(mass > 0)) return 0
+  const d = part.dims || [0, 0]
+  const radius = (d[0] / 2) * (GEAR_SHAPES.includes(part.shape) || part.shape === 'sprocket' ? 0.92 : 1) / 1000
+  const shape = 'cylinder'
+  const k = shape === 'cylinder' ? 0.6 : 0.5
+  return k * mass * radius * radius
+}
+
+/**
+ * 蜗杆副会不会自锁。
+ *
+ * 导程角 γ = atan(导程 / (π·d))；摩擦角 ρ = atan(μ)。
+ * γ < ρ 时反向传不动 —— 这就是自锁，靠它刀盘能被顶住不倒退。
+ * 单头蜗杆导程小、最容易自锁；多头蜗杆导程大，一般不自锁。
+ */
+export function wormSelfLocking(worm) {
+  const d = worm && Array.isArray(worm.dims) ? worm.dims[0] : 0
+  if (!(d > 0)) return false
+  const starts = Math.max(1, Math.round(worm.starts || 1))
+  // 蜗杆的轴向节距近似取 0.55·d（和 wormMesh 里那圈螺旋一致），导程 = 节距 × 头数。
+  const pitch = Math.max(d * 0.55, 1)
+  const lead = pitch * starts
+  const gamma = Math.atan(lead / (Math.PI * d))
+  const mu = 0.1
+  const rho = Math.atan(mu)
+  return { locking: gamma < rho, gamma: gamma * (180 / Math.PI), rho: rho * (180 / Math.PI), lead }
+}
+
+/**
+ * 跑一次仿真。
+ *
+ * 输入：板子 + 选项
+ *   motor     —— 主动件 id（不给就自动挑：有 spin 的 > 叫「电机」的 > 轴类最大件）
+ *   rpm       —— 电机空载转速（不给用主动件的 spin，再不给 3000）
+ *   torque    —— 电机堵转转矩 N·m（不给按功率/转速估）
+ *   load      —— 执行机构阻力矩 N·m（不给按件数估）
+ *   duration  —— 仿真时长 s
+ *   dt        —— 步长 s
+ *   material  —— 默认材质（件上写了 material 就用件的）
+ *
+ * 返回每一件的稳态转速、达到稳态的时间、电机工作点、以及过程中的问题。
+ */
+export function simulate(board, options) {
+  const opts = options || {}
+  const parts = Array.isArray(board && board.parts) ? board.parts : []
+  const byId = new Map(parts.map((part) => [part.id, part]))
+  const edges = inferDrive(board)
+
+  // ---- 挑动力源 -----------------------------------------------------------
+  let motor = null
+  if (opts.motor && byId.has(opts.motor)) {
+    motor = byId.get(opts.motor)
+  } else {
+    const withSpin = parts.find((part) => finiteNumber(part.spin) && part.spin !== 0)
+    if (withSpin) motor = withSpin
+  }
+  if (!motor) {
+    // 名字里写了「电机/马达/伺服」的最可信；其次是有 spin 的；最后退到最大的圆柱件。
+    const named = parts.find((part) => /电机|马达|motor|伺服/.test(`${part.label || ''}${part.desc || ''}`))
+    if (named) motor = named
+  }
+  if (!motor) {
+    const cylindrical = parts.filter((part) => Array.isArray(part.dims) && (SPIN_SHAPES.includes(part.shape) || part.shape === 'cylinder'))
+    motor = cylindrical.sort((a, b) => (b.dims[0] || 0) - (a.dims[0] || 0))[0] || null
+  }
+
+  const motorRpm = finiteNumber(opts.rpm)
+    ? opts.rpm
+    : finiteNumber(motor && motor.spin)
+      ? motor.spin
+      : 3000
+  const omega0 = (motorRpm * Math.PI * 2) / 60
+
+  // ---- 电机：功率 → 堵转转矩 ---------------------------------------------
+  // 默认按 400 W 估：T = 9550·P(kW)/n(rpm)，再乘 2（伺服一般有 2–3 倍过载）。
+  const power = finiteNumber(opts.power) ? opts.power : 400
+  const stallTorque = finiteNumber(opts.torque)
+    ? opts.torque
+    : Math.max(0.01, ((9550 * (power / 1000)) / Math.max(1, motorRpm)) * 2)
+
+  // ---- 折算到电机轴 -------------------------------------------------------
+  // 每个件到电机的传动路径：用边表做广度优先，累积传动比和转向。
+  const ratioTo = new Map()
+  const signTo = new Map()
+  const pathTo = new Map()
+  if (motor) {
+    ratioTo.set(motor.id, 1)
+    signTo.set(motor.id, 1)
+    pathTo.set(motor.id, [motor.id])
+    const adjacent = new Map()
+    for (const part of parts) adjacent.set(part.id, [])
+    for (const edge of edges) {
+      if (!adjacent.has(edge.from) || !adjacent.has(edge.to)) continue
+      adjacent.get(edge.from).push({ edge, other: edge.to, forward: true })
+      adjacent.get(edge.to).push({ edge, other: edge.from, forward: false })
+    }
+    const queue = [motor.id]
+    while (queue.length) {
+      const current = queue.shift()
+      for (const step of adjacent.get(current) || []) {
+        if (ratioTo.has(step.other)) continue
+        const base = ratioTo.get(current)
+        const factor = step.forward ? step.edge.ratio : 1 / step.edge.ratio
+        const sign = step.forward ? step.edge.sign || 1 : step.edge.sign === -1 ? -1 : 1
+        ratioTo.set(step.other, base * factor)
+        signTo.set(step.other, (signTo.get(current) || 1) * sign)
+        pathTo.set(step.other, [...(pathTo.get(current) || []), step.other])
+        queue.push(step.other)
+      }
+    }
+  }
+  // ---- 等效惯量与阻力矩 ---------------------------------------------------
+  let inertia = 0
+  const unreached = []
+  for (const part of parts) {
+    if (!SPIN_SHAPES.includes(part.shape)) continue
+    if (!ratioTo.has(part.id)) {
+      unreached.push(part.id)
+      continue
+    }
+    const ratio = ratioTo.get(part.id)
+    // 折到电机轴：J_eq = J·i²（i 是「电机转 1 圈、这件转多少」，所以乘的是它的平方）。
+    inertia += inertiaOf(part) * ratio * ratio
+  }
+  // 电机转子自身的惯量：400W 伺服大约 1e-4 kg·m²。
+  inertia += finiteNumber(opts.rotorInertia) ? opts.rotorInertia : 1e-4
+  if (!(inertia > 0)) inertia = 1e-3
+
+  // 执行机构阻力：默认 0.6 N·m（刀片切竹子的量级），可调。
+  const loadTorque = finiteNumber(opts.load) ? opts.load : 0.6
+  const friction = finiteNumber(opts.friction) ? opts.friction : bottleneckTorque(ratioTo, byId) || 0.05
+
+  // ---- 欧拉积分 -----------------------------------------------------------
+  const duration = finiteNumber(opts.duration) && opts.duration > 0 ? opts.duration : 3
+  const dt = finiteNumber(opts.dt) && opts.dt > 0 ? opts.dt : 0.001
+  const steps = Math.min(200000, Math.ceil(duration / dt))
+  let omega = 0
+  let settleAt = null
+  const trace = []
+  const recordEvery = Math.max(1, Math.round(steps / 120))
+  for (let step = 0; step < steps; step += 1) {
+    // 电机的外特性：转速越高，能给出来的转矩越小。
+    const torque = stallTorque * Math.max(0, 1 - omega / omega0)
+    const drag = friction + (omega > 1e-9 ? loadTorque * (omega / omega0) : 0)
+    const alpha = (torque - drag) / inertia
+    omega += alpha * dt
+    if (omega < 0) omega = 0
+    if (step % recordEvery === 0) trace.push({ t: (step * dt), omega })
+    if (settleAt === null && step > 20) {
+      const target = steadyOmega(stallTorque, omega0, loadTorque, friction)
+      if (Math.abs(omega - target) < Math.max(0.01, target * 0.02)) settleAt = step * dt
+    }
+  }
+  const finalOmega = omega
+  const targetOmega = steadyOmega(stallTorque, omega0, loadTorque, friction)
+
+  // ---- 落到每一件 ---------------------------------------------------------
+  const speeds = []
+  for (const part of parts) {
+    if (!SPIN_SHAPES.includes(part.shape)) continue
+    if (!ratioTo.has(part.id)) continue
+    const ratio = ratioTo.get(part.id)
+    const sign = signTo.get(part.id) || 1
+    speeds.push({
+      id: part.id,
+      label: labelOf(part),
+      rpm: round2(((finalOmega * ratio * sign) / (Math.PI * 2)) * 60),
+      ratio: round2(ratio),
+      stage: (pathTo.get(part.id) || []).length - 1,
+    })
+  }
+  speeds.sort((a, b) => a.stage - b.stage || a.id.localeCompare(b.id))
+
+  // ---- 自锁 ---------------------------------------------------------------
+  const lockers = parts
+    .filter((part) => part.shape === 'worm' && ratioTo.has(part.id))
+    .map((part) => ({ id: part.id, label: labelOf(part), ...wormSelfLocking(part) }))
+
+  return {
+    ok: true,
+    motor: motor
+      ? { id: motor.id, label: labelOf(motor), rpm: motorRpm, stallTorque: round2(stallTorque), shape: motor.shape }
+      : null,
+    model: {
+      omega0: round2((omega0 * 60) / (Math.PI * 2)),
+      stallTorque: round2(stallTorque),
+      inertia: Math.round(inertia * 1e6) / 1e6,
+      load: loadTorque,
+      friction: round2(friction),
+    },
+    result: {
+      rpm: round2((finalOmega * 60) / (Math.PI * 2)),
+      targetRpm: round2((targetOmega * 60) / (Math.PI * 2)),
+      settleSeed: settleAt === null ? null : round2(settleAt),
+      // 电机的两条线交叉在哪儿 —— 那就是工作点。
+      stalled: finalOmega < Math.max(1, omega0 * 0.01),
+    },
+    speeds,
+    lockers,
+    unreached,
+    suspects: edges.suspects || [],
+    edges: edges.map((edge) => ({
+      from: edge.from,
+      to: edge.to,
+      kind: edge.kind,
+      ratio: round2(edge.ratio),
+      confidence: edge.confidence,
+      declared: edge.declared === true,
+      why: edge.why,
+    })),
+    trace: trace.slice(0, 120),
+  }
+}
+
+/** 稳态角速度：电机外特性与阻力线的交点，闭式解出来，不必等积分收敛。 */
+function steadyOmega(stallTorque, omega0, loadTorque, friction) {
+  if (!(omega0 > 0)) return 0
+  // T_stall(1 − ω/ω0) = friction + load·(ω/ω0)
+  // 令 x = ω/ω0：T_stall(1 − x) = friction + load·x
+  //   x = (T_stall − friction) / (T_stall + load)
+  const numerator = stallTorque - friction
+  if (numerator <= 0) return 0
+  const x = numerator / (stallTorque + loadTorque)
+  return Math.max(0, x) * omega0
+}
+
+/** 各轴承/滑动处的常数摩擦，按整机规模估一个：越大越难启，但稳态几乎不受影响。 */
+function bottleneckTorque(ratioTo, byId) {
+  let sum = 0
+  for (const [id, ratio] of ratioTo) {
+    const part = byId.get(id)
+    if (!part) continue
+    if (part.shape === 'bearing') sum += 0.004
+    sum += inertiaOf(part) * ratio * ratio * 0.5
+  }
+  return round2(sum)
+}
+
+/**
+ * 把仿真结果写成一句话，摘要和检查共用。
+ */
+export function simulateText(sim) {
+  if (!sim || !sim.ok) return ''
+  const bits = []
+  if (sim.motor) bits.push(`源 ${sim.motor.label} ${sim.motor.rpm}rpm`)
+  bits.push(`稳态 ${sim.result.rpm}rpm`)
+  if (sim.result.settleSeed !== null && sim.result.settleSeed !== undefined) {
+    bits.push(`${sim.result.settleSeed}s 到位`)
+  }
+  if (sim.result.stalled) bits.push('堵转')
+  const locked = sim.lockers.filter((item) => item.locking).map((item) => item.label)
+  if (locked.length) bits.push(`${locked.join('/')} 自锁`)
+  return bits.join(' · ')
+}
+
+// ---------------------------------------------------------------------------
+// 动画：把「每一件的转速」变成「这一帧每一件转了多少」
+// ---------------------------------------------------------------------------
+
+/**
+ * 动画状态机。仿真是慢的（要积分几秒钟），动画是快的（每帧 16ms），
+ * 两者分开：simulate() 只在参数变了之后跑一次，advance() 每帧只做乘加。
+ *
+ * 时间轴是「仿真时刻」而不是墙上时间：拖慢放、暂停、单步都只是改 t 的走法，
+ * 每一件的角度永远是 angleOf(id) = 起点相位 + ω·t，不累积。
+ */
+export function createAnimation(board, options) {
+  const opts = options || {}
+  const sim = simulate(board, opts)
+  // ω 用「稳态转速」而不是积分曲线：到位之后本来就是这个值，
+  // 曲线只用来回答「多久到位」，画面上没必要跟着抖。
+  const omega = new Map()
+  for (const item of sim.speeds) {
+    omega.set(item.id, (item.rpm * Math.PI * 2) / 60)
+  }
+  const state = {
+    board,
+    sim,
+    omega,
+    t: 0,
+    playing: true,
+    speed: finiteNumber(opts.speed) ? opts.speed : 1,
+    // 每件的初始相位：齿轮啮合要错开半齿，否则首帧两个齿顶对着顶。
+    phase: new Map(),
+  }
+  for (const mech of mechsOf(board)) {
+    if (mech.kind !== 'mesh') continue
+    const driven = board.parts.find((part) => part.id === mech.b)
+    if (driven && driven.teeth) state.phase.set(driven.id, Math.PI / driven.teeth)
+  }
+  return state
+}
+
+/** 推进 dt 秒（仿真时间），返回当前时刻 t。 */
+export function advance(animation, dt) {
+  if (!animation || !animation.playing) return animation ? animation.t : 0
+  animation.t += Math.max(0, dt) * (animation.speed || 1)
+  return animation.t
+}
+
+/**
+ * 这一帧每一件绕自身轴转了多少弧度。
+ *
+ * 只返回**真的会动**的件（转速不为零且在仿真里被推到了），
+ * 没被推到的不动——那正是「链路断了」的视觉证据：电机在转，刀盘纹丝不动。
+ */
+export function anglesAt(animation) {
+  const out = {}
+  if (!animation) return out
+  for (const [id, speed] of animation.omega) {
+    const phase = animation.phase.get(id) || 0
+    out[id] = phase + speed * animation.t
+  }
+  return out
+}
+
+/**
+ * 一帧的完整描述，交给渲染层。
+ *
+ * 顺带把「哪些件没被驱动到」挑出来：仿真说 25 件没推到，画面上一动不动，
+ * 用户看到的就是「电机在转、刀盘不转」——这比任何文字都直接。
+ */
+export function frameAt(animation, dt) {
+  advance(animation, dt)
+  const angles = anglesAt(animation)
+  const moving = Object.keys(angles).filter((id) => Math.abs(animation.omega.get(id) || 0) > 0)
+  return {
+    t: animation.t,
+    playing: animation.playing,
+    angles,
+    moving,
+    still: animation.sim.unreached.slice(),
+  }
+}
+
+
 /** 带/链的中心线：两段包角 + 两条切线，闭合。交叉带用内公切线。 */
 function beltPath3D(a, b, crossed) {
   const A = roundOf(a)
@@ -4677,9 +5484,12 @@ export function compileBoard(board) {
       edges: edgeList,
       ports,
       center: at,
+      // 动画要用的三样：绕哪根轴转、转心在哪、这件转不转得动。
+      // 存的是**世界坐标下的原始顶点**（rest），每帧在它上面重新算，避免误差累积。
+      spin: SPIN_SHAPES.includes(part.shape) ? { axis: axisOfPart(part), center: at } : null,
+      rest: null,
     })
   }
-
   const report = linkReport(board)
   const lookup = new Map()
   for (const part of parts) for (const port of part.ports) lookup.set(`${part.id}/${port.id}`, port)
@@ -5279,6 +6089,62 @@ export function circleRingPoints(circle, steps) {
     ]
   }
   return points
+}
+
+/**
+ * 把编译好的板转到某个姿态：按 parts 的 id 给出每件绕自身轴转过的角度（弧度）。
+ *
+ * 为什么不是「重新 compileBoard」：那要 114ms，动画根本跑不动。
+ * 这里只动**可转件**的顶点（这块板上 29 件、2 万个顶点，0.2ms），
+ * 法线和边表跟着一次性重算——因为齿轮一转，面法线就真的变了，不重算会让明暗停在原地，
+ * 看着像「蛇在墙上蹭」。
+ *
+ * 顶点始终从 rest 上算，不在上一帧的结果上叠加：转 10 分钟也不会积累浮点误差。
+ * 调用一次会把编译结果就地改掉，返回同一个对象（省一次 5 万顶点的分配）。
+ */
+export function poseBoard(compiled, angles) {
+  if (!compiled || !Array.isArray(compiled.parts)) return compiled
+  const map = angles || {}
+  for (const part of compiled.parts) {
+    if (!part.spin) continue
+    // 注意不能写 `if (!angle) continue`：角度为 0 正是「转回原位」，
+    // 跳过它就再也回不去了——实测转 90° 再转回 0，顶点会停在 90° 的位置。
+    const angle = finiteNumber(map[part.id]) ? map[part.id] : 0
+    if (!part.rest) {
+      part.rest = part.verts.map((v) => [v[0], v[1], v[2]])
+      part.restNormals = part.faces.map((face) => [face.normal[0], face.normal[1], face.normal[2]])
+    }
+    const axis = normalize3(part.spin.axis)
+    const center = part.spin.center
+    const cos = Math.cos(angle)
+    const sin = Math.sin(angle)
+    // Rodrigues：v' = v·cosθ + (k×v)·sinθ + k(k·v)(1−cosθ)，再平移到转心。
+    const verts = part.verts
+    const rest = part.rest
+    for (let index = 0; index < rest.length; index += 1) {
+      const source = rest[index]
+      const x = source[0] - center[0]
+      const y = source[1] - center[1]
+      const z = source[2] - center[2]
+      const dot = axis[0] * x + axis[1] * y + axis[2] * z
+      const cx = axis[1] * z - axis[2] * y
+      const cy = axis[2] * x - axis[0] * z
+      const cz = axis[0] * y - axis[1] * x
+      const k = dot * (1 - cos)
+      verts[index][0] = center[0] + x * cos + cx * sin + axis[0] * k
+      verts[index][1] = center[1] + y * cos + cy * sin + axis[1] * k
+      verts[index][2] = center[2] + z * cos + cz * sin + axis[2] * k
+    }
+    // 法线同样转一下；拓扑没变，边表不用动（边的可见性由法线判，投影时现算）。
+    for (let index = 0; index < part.faces.length; index += 1) {
+      const face = part.faces[index]
+      const n = part.restNormals[index]
+      face.normal[0] = n[0] * cos + (axis[1] * n[2] - axis[2] * n[1]) * sin + axis[0] * (axis[0] * n[0] + axis[1] * n[1] + axis[2] * n[2]) * (1 - cos)
+      face.normal[1] = n[1] * cos + (axis[2] * n[0] - axis[0] * n[2]) * sin + axis[1] * (axis[0] * n[0] + axis[1] * n[1] + axis[2] * n[2]) * (1 - cos)
+      face.normal[2] = n[2] * cos + (axis[0] * n[1] - axis[1] * n[0]) * sin + axis[2] * (axis[0] * n[0] + axis[1] * n[1] + axis[2] * n[2]) * (1 - cos)
+    }
+  }
+  return compiled
 }
 
 export function buildScene(board, camera) {

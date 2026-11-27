@@ -37,8 +37,11 @@ import {
   applyEdits,
   faceKey,
   GEAR_SHAPES,
+  inferDrive,
   inspectBoard,
   LEVEL_LABEL,
+  MATERIALS,
+  massOf,
   MECH_KINDS,
   normalize,
   roleFilterOf,
@@ -46,6 +49,8 @@ import {
   ROLES,
   SHAPE_HINT,
   SHAPE_NAMES,
+  simulate,
+  simulateText,
   summarize,
 } from './core.js'
 
@@ -853,6 +858,143 @@ export function apply(ctx, rawConfig) {
         const author = authorshipText(board)
         if (author) value.author = author
         return value
+      } catch (error) {
+        return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
+  // ---- draft_animate：让板子动起来，并顺便把「动不起来」的原因报出来 --------------
+  ctx.tools.register({
+    name: 'draft_animate',
+    description:
+      '让这块草稿板按传动关系动起来：从动力源（电机/有 spin 的件）沿同轴、啮合、蜗杆副、带链把转速推下去，算出每一件转多快、转向如何、多久到稳态、会不会堵转。同时报告「谁没被带起来」——那通常就是链路断开的地方（关系没声明、中心距差一点、装配摆错）。只读，不改板。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        motor: { type: 'string', description: '动力源零件 id；不给就自动挑（名字里有「电机/马达/伺服」的 > 写了 spin 的 > 最大的圆柱件）。' },
+        rpm: { type: 'number', description: '电机空载转速 rpm；不给用主动件上的 spin，再不给 3000。' },
+        power: { type: 'number', description: '电机功率 W，用来估堵转转矩（默认 400）。给了 torque 就不看它。' },
+        torque: { type: 'number', description: '堵转转矩 N·m，直接指定，覆盖功率估算。' },
+        load: { type: 'number', description: '执行机构阻力矩 N·m（默认 0.6，切竹子的量级）。调大看会不会堵转。' },
+        friction: { type: 'number', description: '常数摩擦 N·m，影响起步与自锁判断；不给按轴承数量估。' },
+        duration: { type: 'number', description: '仿真时长 s，默认 3。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          text: { type: 'string' },
+          rpm: { type: 'number' },
+          moving: { type: 'number' },
+          still: { type: 'number' },
+          drives: { type: 'array', items: { type: 'object' } },
+          error: { type: 'object' },
+        },
+      },
+      render(args, value) {
+        return [{ type: 'text', text: String((value && value.text) || '') }]
+      },
+    },
+    isConcurrencySafe: () => true,
+    timeoutMs: 15000,
+    async execute(args, exec) {
+      try {
+        const target = await boardOf(exec)
+        const board = await readBoard(target.dir)
+        if (!board) return { ok: true, text: '草稿板还是空的，没什么可动的。' }
+        const report = inspectBoard(board)
+        const sim = simulate(board, {
+          motor: args && args.motor,
+          rpm: args && args.rpm,
+          power: args && args.power,
+          torque: args && args.torque,
+          load: args && args.load,
+          friction: args && args.friction,
+          duration: args && args.duration,
+        })
+        const byId = new Map((board.parts || []).map((part) => [part.id, part]))
+        const name = (id) => {
+          const part = byId.get(id)
+          return part ? part.label || part.id : id
+        }
+        const lines = []
+        lines.push(`仿真 rev ${board.rev}`)
+        if (!sim.motor) {
+          lines.push('没认出动力源：给主动件写 spin，或者调 draft 把它标成电机（label 里写「电机/马达/伺服」）。')
+        } else {
+          lines.push(`动力源：${sim.motor.label}（${sim.motor.id}）${sim.motor.rpm}rpm，堵转 ${sim.model.stallTorque} N·m`)
+          lines.push(
+            `稳态 ${sim.result.rpm}rpm${
+              sim.result.settleSeed !== null ? `，${sim.result.settleSeed}s 到位` : ''
+            }（负载 ${sim.model.load} N·m，等效惯量 ${sim.model.inertia} kg·m²）`,
+          )
+          if (sim.result.stalled) {
+            lines.push('⚠ 堵转：电机给的力矩顶不动这份负载。加大功率，或者把 load 调小。')
+          }
+        }
+
+        // 会动的：按级排列，一眼看出减了几级。
+        const moving = sim.speeds.filter((item) => Math.abs(item.rpm) > 1e-6)
+        if (moving.length) {
+          lines.push(`会动的 ${moving.length} 件：`)
+          for (const item of moving.slice(0, 24)) {
+            lines.push(` ${item.id} ${item.label} ${Math.abs(item.rpm)}rpm ${item.rpm >= 0 ? '正' : '反'}（i=${item.ratio}，第${item.stage}级）`)
+          }
+          if (moving.length > 24) lines.push(` …另有 ${moving.length - 24} 件`)
+        } else {
+          lines.push('没有一件转得起来：传动链在动力源这里就断了。')
+        }
+
+        // 没动的：这不是「安静」，是断链的证据。
+        if (sim.unreached.length) {
+          const names = sim.unreached.slice(0, 12).map((id) => `${id} ${name(id)}`)
+          lines.push(
+            `没被带动的 ${sim.unreached.length} 件：${names.join('、')}${sim.unreached.length > 12 ? ' …' : ''}`,
+          )
+          lines.push(' 这些件和动力源之间没有认得出的传动关系——要么没写 links，要么摆得差了那么一点。')
+        }
+
+        // 认出来却对不上的：这是「摆错了」，比「没认出来」有价值得多。
+        if (sim.suspects.length) {
+          lines.push(`看着是传动副、却咬不上 ${sim.suspects.length} 处：`)
+          for (const suspect of sim.suspects) lines.push(` ${suspect.message}`)
+        }
+
+        // 传动边：说清楚每条边是「声明的」还是「从几何认出来的」，别让人以为都是真的。
+        const guessed = sim.edges.filter((edge) => !edge.declared)
+        if (guessed.length) {
+          lines.push(
+            `传动关系 ${sim.edges.length} 条（其中 ${guessed.length} 条是从几何认出来的，没写 links）：`,
+          )
+          for (const edge of guessed.slice(0, 10)) {
+            lines.push(` ${edge.from}→${edge.to} [${edge.kind}] ×${edge.ratio} — ${edge.why}`)
+          }
+          if (guessed.length > 10) lines.push(` …另有 ${guessed.length - 10} 条`)
+          lines.push(' 要让它成为明确的设计意图，在 links 里补上这些关系。')
+        }
+
+        const locked = sim.lockers.filter((item) => item.locking)
+        if (locked.length) {
+          lines.push(
+            `自锁：${locked.map((item) => `${item.label}（导程角 ${Math.round(item.gamma)}° < 摩擦角 ${Math.round(item.rho)}°）`).join('、')}`,
+          )
+        }
+
+        const broken = report.counts.mesh || 0
+        if (broken) lines.push(`检查另报 ${broken} 处「看着是传动副却咬不上」，调 draft_check 看逐条改法。`)
+
+        return {
+          ok: true,
+          rpm: sim.result.rpm,
+          moving: moving.length,
+          still: sim.unreached.length,
+          drives: sim.edges.slice(0, 40),
+          text: lines.join('\n'),
+        }
       } catch (error) {
         return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
       }

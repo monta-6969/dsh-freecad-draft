@@ -270,6 +270,9 @@ import {
   ROLES,
   shapeText,
   SHAPES,
+  simulate,
+  simulateText,
+  SPIN_SHAPES,
   summarize,
   tapsText,
   VIEWS,
@@ -777,6 +780,18 @@ export function digestText(board, paths) {
     if (drive) lines.push(`转速：${drive}`)
   }
 
+  // 运转这一行**不挂在 mechs 下面**：链路断掉的时候恰恰一条声明都没有，
+  // 而那正是最需要说「电机在转、刀盘不转」的时候。只要板上有会转的件就说。
+  // 转速是「按传动比该转多快」，仿真是「带上摩擦和负载实际能转多快」——后者才看得见断链。
+  if (board.parts.some((part) => SPIN_SHAPES.includes(part.shape))) {
+    const sim = simulate(board, { duration: 2 })
+    const simLine = simulateText(sim)
+    if (simLine) {
+      const still = sim.unreached.length
+      lines.push(`运转：${simLine}${still ? ` · ${still} 件没被带起来` : ''}`)
+    }
+  }
+
   if (report.open.length) {
     const text = report.open
       .slice(0, 4)
@@ -797,7 +812,8 @@ export function digestText(board, paths) {
   // 模型不用专门调一次 draft_check 才知道自己画歪了。
   const checked = inspectBoard(board)
   const tally = checked.counts
-  const total = tally.clash + tally.tilt + tally.axis + tally.fit + tally.bore + (tally.drive || 0)
+  const total =
+    tally.clash + tally.tilt + tally.axis + tally.fit + tally.bore + (tally.drive || 0) + (tally.mesh || 0)
   if (total > 0) {
     const bits = []
     if (tally.clash) bits.push(`穿模 ${tally.clash}`)
@@ -806,6 +822,9 @@ export function digestText(board, paths) {
     if (tally.axis) bits.push(`轴不平行 ${tally.axis}`)
     if (tally.fit) bits.push(`没贴住 ${tally.fit}`)
     if (tally.drive) bits.push(`传动对不上 ${tally.drive}`)
+    // 「看着是蜗杆副、中心距却不对」不属于穿模也不是轴不平行：它是一条断链。
+    // 漏掉它，摘要里就只剩几百条穿模，用户永远看不到「电机转、刀盘不转」的原因。
+    if (tally.mesh) bits.push(`咬不上 ${tally.mesh}`)
     lines.push(`检查：${bits.join(' · ')} —— 详细调 draft_check`)
     // 头两条直接给出来：多数时候看这两条就能改完。
     for (const issue of checked.issues.slice(0, 2)) lines.push(` · ${issue.message}`)

@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText } from './core.js'
+import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, advance, anglesAt, frameAt, poseBoard, massOf, volumeOf, densityOf, inertiaOf, wormSelfLocking, MATERIALS, hideRoles, partClasses } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText } from './host.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -1439,6 +1439,26 @@ test('检查结果会出现在摘要里，模型不用专门调一次才知道',
   assert.doesNotMatch(digestText(clean.board), /检查：/)
 })
 
+test('摘要里报「咬不上」和「运转」——断链不能只在 draft_check 里看得到', () => {
+  // 这一条曾经是 bug：mesh 那 4 条既不在 total 里、也没有自己的字，
+  // 于是摘要只剩几百条穿模，用户完全看不到「电机在转、刀盘不转」的原因。
+  const { board } = build({
+    parts: [
+      { id: 'w', label: '蜗杆', shape: 'worm', dims: [20, 60], starts: 2, at: [0, 0, 0], spin: 1500 },
+      // 蜗轮该在公垂线距离 = 半径和处（10 + 60 = 70）。放 55 就是
+      // 「看着像蜗杆副、咬不上」—— 差 15mm，整条链在这儿断。
+      { id: 'wh', label: '蜗轮', shape: 'gear', dims: [120, 20], teeth: 60, at: [55, 0, 0], rot: [90, 0, 0] },
+    ],
+    links: [],
+  })
+  const text = digestText(board)
+  assert.match(text, /咬不上 1/, `摘要该报出咬不上：\n${text}`)
+  // 运转那一行：认得出源、说得出稳态，而且明说多少件没带起来。
+  assert.match(text, /运转：/, `摘要该有运转一行：\n${text}`)
+  assert.match(text, /稳态/)
+  assert.match(text, /件没被带起来/)
+})
+
 // ---------------------------------------------------------------------------
 // 回归：这一轮查出来的六个真 bug
 // ---------------------------------------------------------------------------
@@ -2473,6 +2493,66 @@ test('draft_mech 列出常用机构、画法与传动比', async () => {
   assert.match(none.text, /没有叫/)
 })
 
+test('draft_animate 说得出「谁在转、谁没转、哪里摆错了」', async () => {
+  const animate = tools.get('draft_animate')
+  assert.ok(animate, 'draft_animate 要注册')
+  // 同轴串起来的一条链：电机 → 联轴器 → 带轮。
+  const built = await draft.execute(
+    {
+      reset: true,
+      title: '能动的传动',
+      parts: [
+        { id: 'motor', label: '主电机', shape: 'worm', dims: [20, 60], starts: 4, at: [0, 0, 0], spin: 1500 },
+        { id: 'coupler', label: '联轴器', shape: 'cylinder', dims: [20, 40], at: [0, 0, 50] },
+        { id: 'pulley', label: '带轮', shape: 'pulley', dims: [80, 20], at: [0, 0, 90] },
+        // 远处一个够不着任何传动关系的回转件：它该被报成「没带动」。
+        // （盒子、底板这种不转的件本来就不该进这个名单，所以别拿 box 当例子。）
+        { id: 'lonely', label: '孤零零的带轮', shape: 'pulley', dims: [60, 20], at: [500, 0, 0] },
+      ],
+    },
+    exec,
+  )
+  assert.equal(built.ok, true)
+
+  const report = await animate.execute({}, exec)
+  assert.equal(report.ok, true)
+  assert.match(report.text, /仿真 rev/)
+  assert.match(report.text, /动力源：主电机/)
+  assert.match(report.text, /稳态/)
+  // 会动的报出来
+  assert.ok(report.moving > 0, `该有会动的件，实际 ${report.moving}`)
+  assert.match(report.text, /带轮/)
+  // 带不动的也要说，别装作都会转
+  assert.ok(report.still > 0, `孤零零的带轮该被报「没带动」，实际 still=${report.still}`)
+
+  // 只读：不该动版本号。
+  const after = await peek.execute({}, exec)
+  assert.equal(after.rev, built.rev)
+
+  // 负载调大 → 稳态变慢；客户端里那个「阻力」滑杆就是调这个。
+  const light = await animate.execute({ load: 0.05 }, exec)
+  const heavy = await animate.execute({ load: 4 }, exec)
+  assert.ok(light.rpm > heavy.rpm, `轻载 ${light.rpm} 该比重载 ${heavy.rpm} 快`)
+
+  // 指定动力源也能跑。
+  const chosen = await animate.execute({ motor: 'motor', rpm: 900 }, exec)
+  assert.match(chosen.text, /900rpm/)
+})
+
+test('draft_animate 遇到空板或坏参数不炸', async () => {
+  const animate = tools.get('draft_animate')
+  await draft.execute({ reset: true, title: '空板' }, exec)
+  const empty = await animate.execute({}, exec)
+  assert.equal(empty.ok, true)
+  // 不存在的 motor id：退回自动挑，而不是抛。
+  await draft.execute(
+    { reset: true, title: '有板', parts: [{ id: 'a', shape: 'cylinder', dims: [30, 40], at: [0, 0, 0], spin: 600 }] },
+    exec,
+  )
+  const bogus = await animate.execute({ motor: '不存在的件', load: -1, duration: 0 }, exec)
+  assert.equal(bogus.ok, true, `坏参数该被忽略而不是失败：${bogus.error ? bogus.error.message : ''}`)
+})
+
 test('draft_check 逐条给出原因和改法，干净时说干净', async () => {
   assert.ok(check, 'draft_check 要注册')
 
@@ -3258,11 +3338,602 @@ test('右栏下拉框标出子代理的署名：谁的草稿一眼分得清', as
   }
 })
 
+test('右栏挑的板会被记住：所有对话共用同一份选择', async () => {
+  // 挑了一块板之后刷新页面（= 重新加载 client.js），右栏还该看那一块。
+  // 这条曾经是 bug：pinned 只活在内存里，刷新就回到「跟随最新」。
+  const KEY = 'dsh-freecad-draft.pinnedBoard'
+  const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
+  assert.ok(Panel)
+
+  const state = {
+    ok: true,
+    rev: 4,
+    board: 'sess-tree-root',
+    title: '协作板',
+    view: 'iso',
+    level: 1,
+    count: 3,
+    parts: [],
+    links: [],
+    revs: [],
+    boards: [
+      { key: 'sess-tree-root', title: '协作板', rev: 4, count: 3, conversation: '四瓣机设计', updatedAt: new Date().toISOString() },
+      { key: 'sess-other', title: '另一块', rev: 2, count: 5, conversation: '另一段对话', updatedAt: new Date().toISOString() },
+    ],
+  }
+  const realFetch = sandbox.fetch
+  const urls = []
+  sandbox.fetch = async (url) => {
+    urls.push(String(url))
+    return { ok: true, json: async () => state }
+  }
+  try {
+    // 面板的「换板」下拉框就是调 selectBoard：找到那个 select，选另一块。
+    const tree = mount(
+      react.createElement(Panel, { useTabInfo: () => ({ tab: { actions: { close() {} } } }) }),
+    )
+    const select = flatten(tree).find((element) => element.type === 'select')
+    assert.ok(select, '要有换板的下拉框')
+    select.props.onChange({ target: { value: 'sess-other' } })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    // 记忆落在 localStorage 里，而且带版本位（将来改语义不至于把旧值当新值读）。
+    const stored = JSON.parse(sandbox.window.localStorage.getItem(KEY))
+    assert.equal(stored.v, 1)
+    assert.equal(stored.board, 'sess-other')
+    // 下一次拉 state 要带上这块板 —— 也就是别的对话/刷新之后仍看这一块。
+    assert.ok(
+      urls.some((url) => url.includes('board=sess-other')),
+      `拉取时要带上看哪块板：${urls.slice(-3).join(' , ')}`,
+    )
+
+    // 真 React 里 selectBoard 之后 refresh() 会 publish 一次、把面板重渲染出来；
+    // 这里的 useState 桩不会重渲染，所以重新 mount 一遍来拿到「选完之后」的画面。
+    const after = mount(
+      react.createElement(Panel, { useTabInfo: () => ({ tab: { actions: { close() {} } } }) }),
+    )
+    // 点「跟随」= 放开记忆，回到跟着最新一版。
+    const follow = flatten(after).find(
+      (element) => element.type === 'button' && element.props && element.props.children === '跟随',
+    )
+    assert.ok(follow, '钉住时该出现「跟随」按钮')
+    follow.props.onClick()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(sandbox.window.localStorage.getItem(KEY), null, '跟随之后不该再记着某一块')
+  } finally {
+    sandbox.fetch = realFetch
+    sandbox.window.localStorage.removeItem(KEY)
+  }
+})
+
+test('记忆里的板读不出来时不影响使用', () => {
+  // 隐私模式 / 手改坏了 localStorage：都该退回「跟随最新」，而不是让整块面板炸掉。
+  const KEY = 'dsh-freecad-draft.pinnedBoard'
+  for (const bad of ['{', 'null', '{"v":9,"board":"x"}', '{"v":1}', '"裸字符串"']) {
+    sandbox.window.localStorage.setItem(KEY, bad)
+    const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
+    const tree = mount(
+      react.createElement(Panel, { useTabInfo: () => ({ tab: { actions: { close() {} } } }) }),
+    )
+    // 只要渲染得出来就行——读不出记忆就等于没钉住。
+    assert.ok(tree, `${bad} 也该能渲染`)
+  }
+  sandbox.window.localStorage.removeItem(KEY)
+})
+
+test('右栏筛选面板：四层芯片 + 分类细分，点了真的改隐藏', async () => {
+  const KEY = 'dsh-freecad-draft.hiddenRoles'
+  sandbox.window.localStorage.removeItem(KEY)
+  const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
+  assert.ok(Panel)
+
+  // 零件要走一遍 normalize：面板底部的清单会用 shapeText 读 dims/teeth 之类，
+  // 手搓的裸对象缺字段会在那里炸——真实数据本来就是 normalize 过的。
+  const normalized = normalize({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [200, 120, 10], at: [0, 0, 5], role: 'fix' },
+      { id: 'g1', shape: 'gear', dims: [40, 14], teeth: 20, at: [0, 0, 20], role: 'drive' },
+      { id: 'g2', shape: 'gear', dims: [60, 14], teeth: 30, at: [50, 0, 20], role: 'drive' },
+      { id: 'p1', shape: 'pulley', dims: [80, 20], at: [150, 0, 20], role: 'drive' },
+      { id: 'brg', shape: 'bearing', dims: [52, 20, 15], at: [0, 0, 30], role: 'fix' },
+      { id: 'cam', shape: 'cam', dims: [60, 20], at: [0, 80, 20], role: 'act' },
+    ],
+    links: [],
+  })
+  assert.equal(normalized.ok, true, JSON.stringify(normalized.error))
+  const state = {
+    ok: true,
+    rev: 7,
+    board: 'sess-tree-root',
+    title: '能筛的板',
+    view: 'iso',
+    level: 2,
+    count: 6,
+    parts: normalized.board.parts,
+    links: [],
+    revs: [],
+    boards: [{ key: 'sess-tree-root', title: '能筛的板', rev: 7, count: 6, conversation: '测试', updatedAt: new Date().toISOString() }],
+  }
+  const realFetch = sandbox.fetch
+  sandbox.fetch = async () => {
+    sandbox.__filtered = true
+    return { ok: true, json: async () => state }
+  }
+  try {
+    // store 是模块级的且前面已经启动过：走 SSE 的 rev 事件让它重新拉一次 state，
+    // 不然面板拿到的是别的用例留下的空板，什么芯片都不会有。
+    for (const source of sandbox.__sources) {
+      const listener = source.listeners.get('rev')
+      if (listener) listener({})
+    }
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      if (sandbox.__filtered) break
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    const tree = mount(react.createElement(Panel, { useTabInfo: () => ({ tab: { actions: { close() {} } } }) }))
+    const flat = flatten(tree)
+    const texts = textsOf(tree)
+    // 四层芯片：只显示有件的那几层。注意 textsOf 会把 <style> 里的 CSS 也算进去，
+    // 所以这里改成从按钮上找，别被样式表蒙过去。
+    const roleNames = flat
+      .filter((element) => element.type === 'button')
+      .filter((element) => String((element.props && element.props.className) || '').includes('draftb-role'))
+      .flatMap((element) => {
+        const kids = element.props && element.props.children
+        return Array.isArray(kids) ? kids.filter((kid) => typeof kid === 'string') : []
+      })
+    assert.ok(roleNames.includes('固定机构'), `该有固定机构芯片：${roleNames.join(',')}`)
+    assert.ok(roleNames.includes('传动'), `该有传动芯片：${roleNames.join(',')}`)
+    assert.ok(roleNames.includes('执行机构'), `该有执行机构芯片：${roleNames.join(',')}`)
+    // 分类细分入口存在（默认收起，但按钮要在）。
+    const classesBtn = flat.find((element) => {
+      if (element.type !== 'button') return false
+      const kids = element.props && element.props.children
+      const first = Array.isArray(kids) ? kids[0] : kids
+      return typeof first === 'string' && first.startsWith('分类')
+    })
+    assert.ok(classesBtn, `该有「分类」按钮：${texts}`)
+
+    // 点开分类 → 该出现「直齿轮 2」这样的分组芯片。
+    classesBtn.props.onClick()
+    const opened = mount(react.createElement(Panel, { useTabInfo: () => ({ tab: { actions: { close() {} } } }) }))
+    // 桩里的 useState 不会保留，所以直接验证持久化路径：
+    // 点一个分类芯片，localStorage 里该出现那个 key。
+    const driveChip = flatten(opened).find((element) => {
+      if (element.type !== 'button') return false
+      if (!String((element.props && element.props.className) || '').includes('draftb-role')) return false
+      const kids = element.props && element.props.children
+      return Array.isArray(kids) && kids.includes('传动')
+    })
+    assert.ok(driveChip, '该有「传动」这一层的芯片')
+    driveChip.props.onClick()
+    const stored = JSON.parse(sandbox.window.localStorage.getItem(KEY))
+    assert.equal(stored.drive, true, `点了传动层，该记下 drive：${JSON.stringify(stored)}`)
+  } finally {
+    sandbox.fetch = realFetch
+    sandbox.window.localStorage.removeItem(KEY)
+  }
+})
+
+test('右栏「开始」罗盘上有一张草稿卡片，不然用户根本找不到入口', () => {
+  const spec = tabTypes.find((entry) => entry.kind === 'freecad-draft')
+  assert.ok(spec, '该注册 freecad-draft 这个标签类型')
+  assert.ok(Array.isArray(spec.guide) && spec.guide.length > 0, 'guide 要有卡片')
+  const card = spec.guide.find((entry) => entry.id === 'board')
+  assert.ok(card, `该有 id=board 的卡片：${JSON.stringify(spec.guide)}`)
+  assert.ok(card.title, '卡片要有标题')
+  assert.ok(card.description, '卡片要有一句说明')
+})
+
+test('标签文字跟着钉住的板走，没板时退回泛称', () => {
+  const spec = tabTypes.find((entry) => entry.kind === 'freecad-draft')
+  assert.equal(typeof spec.title, 'function', 'title 要是个函数，重开时才会重新取')
+  // store 是模块级的，前面的用例已经拉过 state 了 —— 这里只断言两件事：
+  // 取出来的是个像样的名字，而且绝不会把 undefined 拼进去。
+  const title = spec.title()
+  assert.equal(typeof title, 'string')
+  assert.ok(title.length > 0, '标题不能是空字符串')
+  assert.ok(!/undefined|null|NaN/.test(title), `标题里出现了 undefined：${title}`)
+})
+
 test('预览遇到坏文件时给一行字，而不是整块空白', () => {
   const Preview = registrations.get('sidebar.right.tab.document|@local/dsh-freecad-draft/board')
   const tree = mount(react.createElement(Preview, { content: { kind: 'bytes', data: new Uint8Array([1, 2, 3, 4]) } }))
   const classes = classesOf(tree)
   assert.ok(classes.includes('draftb-err'), '读不懂的文件要显示错误框')
+})
+}
+
+// ---- 材质与体积 ------------------------------------------
+{
+test('材质密度认中英文名，认不出退回钢', () => {
+  assert.equal(densityOf('aluminum'), 2.7)
+  assert.equal(densityOf('铝'), 2.7)
+  assert.equal(densityOf('铝合金'), MATERIALS.steel.density)
+  assert.equal(densityOf(undefined), MATERIALS.steel.density)
+})
+
+test('体积按外形估，齿轮按 0.92 折实体，内孔挖掉', () => {
+  const box = volumeOf({ shape: 'box', dims: [10, 20, 30] })
+  assert.equal(box, 6000)
+  // φ100×20 实心圆柱
+  const solid = Math.PI * 50 * 50 * 20
+  assert.ok(Math.abs(volumeOf({ shape: 'cylinder', dims: [100, 20] }) - solid) < 1e-6)
+  // 齿轮少 8%（齿顶齿根差不多抵掉）
+  const gear = volumeOf({ shape: 'gear', dims: [100, 20], teeth: 30 })
+  assert.ok(Math.abs(gear - solid * 0.92 * 0.92) < 1e-6, `齿轮体积 ${gear}`)
+  // 内孔挖掉
+  const bored = volumeOf({ shape: 'cylinder', dims: [100, 20], hole: 40 })
+  assert.ok(Math.abs(bored - (solid - Math.PI * 20 * 20 * 20)) < 1e-6)
+  assert.equal(volumeOf({ shape: 'box' }), 0)
+})
+
+test('质量与惯量跟着材质走：铝比钢轻，惯量按 ½mr² 的同量级', () => {
+  const steel = massOf({ shape: 'cylinder', dims: [100, 20], material: 'steel' })
+  const alu = massOf({ shape: 'cylinder', dims: [100, 20], material: 'aluminum' })
+  assert.ok(steel > alu, '同体积钢该比铝重')
+  assert.ok(Math.abs(steel / alu - 7.85 / 2.7) < 1e-6)
+  // φ100×20 钢件：π·0.05²·0.02 m³ ≈ 1.57e-4 m³ × 7850 ≈ 1.23kg
+  assert.ok(steel > 1 && steel < 1.5, `钢件质量 ${steel}kg`)
+  const j = inertiaOf({ shape: 'cylinder', dims: [100, 20], material: 'steel' })
+  // 0.6·m·r² ，r = 0.05m
+  assert.ok(Math.abs(j - 0.6 * steel * 0.05 * 0.05) < 1e-9, `惯量 ${j}`)
+})
+
+test('蜗杆自锁：单头容易锁，多头不锁', () => {
+  // 导程角随头数涨，摩擦角固定 atan(0.1) ≈ 5.7°
+  const one = wormSelfLocking({ dims: [20, 60], starts: 1 })
+  const four = wormSelfLocking({ dims: [20, 60], starts: 4 })
+  assert.ok(one.gamma < four.gamma, '头数多头导程角大')
+  assert.ok(Math.abs(one.rho - 5.71) < 0.1, `摩擦角 ${one.rho}`)
+  // 头数足够多时必须解开自锁——否则刀盘就永远转不动了
+  assert.equal(four.locking, false, `4 头导程角 ${four.gamma}° 不该自锁`)
+})
+}
+
+// ---- 传动推断 --------------------------------------------
+{
+// 一块「看得懂」的板：电机 → 小齿轮 → 大齿轮。
+function gearPair(extra) {
+  return {
+    rev: 1,
+    params: {},
+    parts: [
+      { id: 'motor', shape: 'cylinder', dims: [60, 100], at: [-80, 0, 0], label: '主电机', spin: 3000 },
+      { id: 'g1', shape: 'gear', dims: [40, 20], teeth: 20, at: [0, 0, 0], hole: 10 },
+      { id: 'g2', shape: 'gear', dims: [120, 20], teeth: 60, at: [80, 0, 0], hole: 10 },
+    ],
+    links: [],
+    ...(extra || {}),
+  }
+}
+
+test('推断：中心距等于半径和才算啮合，比率按齿数', () => {
+  const board = gearPair()
+  // g1 半径 20、g2 半径 60，中心距 80 —— 正好。
+  const edges = inferDrive(board)
+  const mesh = edges.find((edge) => edge.kind === 'mesh')
+  assert.ok(mesh, `该认出一条啮合：${edges.map((e) => `${e.from}-${e.to}:${e.kind}`).join(',')}`)
+  assert.equal(mesh.ratio, 20 / 60)
+  assert.equal(mesh.sign, -1, '外啮合反向')
+  assert.equal(mesh.declared, false)
+})
+
+test('推断：中心距差得远就不认，差一点点只当嫌疑报出来', () => {
+  // 把 g2 挪开 30mm：不再是啮合。
+  const far = gearPair()
+  far.parts[2].at = [110, 0, 0]
+  const edges = inferDrive(far)
+  assert.equal(edges.filter((edge) => edge.kind === 'mesh').length, 0, '差 30mm 不该认成啮合')
+})
+
+test('推断：同轴的一串件连成链，不是完全图', () => {
+  // 同一根轴上放 5 件：两两连边会是 10 条，串成链只要 4 条。
+  const parts = [
+    { id: 'shaft', shape: 'rod', dims: [20, 200], at: [0, 0, 0] },
+    { id: 'b1', shape: 'bearing', dims: [52, 20, 15], at: [0, 0, 70] },
+    { id: 'b2', shape: 'bearing', dims: [52, 20, 15], at: [0, 0, -70] },
+    { id: 'pulley', shape: 'pulley', dims: [80, 20], at: [0, 0, 40] },
+    { id: 'coupler', shape: 'cylinder', dims: [30, 40], at: [0, 0, 100] },
+  ]
+  const edges = inferDrive({ rev: 1, parts, links: [] })
+  const coaxial = edges.filter((edge) => edge.kind === 'coaxial')
+  assert.equal(coaxial.length, 4, `5 件同轴该是 4 条边，实际 ${coaxial.length}`)
+  // 每条边的两个端点都该在轴上
+  assert.ok(coaxial.every((edge) => edge.ratio === 1 && edge.sign === 1))
+})
+
+test('推断：蜗杆配蜗轮，比率 = 齿数/头数；配带轮不认', () => {
+  const worm = { id: 'w', shape: 'worm', dims: [20, 60], starts: 2, at: [0, 0, 0] }
+  const wheel = { id: 'wh', shape: 'gear', dims: [120, 20], teeth: 60, at: [0, 70, 0] }
+  const board = { rev: 1, parts: [worm, wheel], links: [] }
+  // 蜗杆轴 +Z、蜗轮轴 +Z —— 其实平行，所以这不算蜗杆副。
+  const parallel = inferDrive(board).filter((edge) => edge.kind === 'worm')
+  assert.equal(parallel.length, 0, '两轴平行不是蜗杆副')
+
+  // 蜗轮立起来（绕 X 转 90°，轴变 +X），两轴才垂直。
+  const crossed = { rev: 1, parts: [worm, { ...wheel, rot: [90, 0, 0] }], links: [] }
+  const edges = inferDrive(crossed)
+  const mesh = edges.find((edge) => edge.kind === 'worm')
+  assert.ok(mesh, `该认成蜗杆副：${edges.map((e) => e.kind).join(',')}`)
+  // 从蜗杆到蜗轮：i = 60/2 = 30，除以 30。
+  assert.ok(Math.abs(mesh.ratio - 1 / 30) < 1e-9, `比率 ${mesh.ratio}`)
+})
+
+test('推断：声明的 links 优先，不会被几何重复认一遍', () => {
+  const board = gearPair({ links: [{ a: 'g1', b: 'g2', kind: 'mesh', mech: true }] })
+  const edges = inferDrive(board)
+  const meshes = edges.filter((edge) => edge.kind === 'mesh')
+  assert.equal(meshes.length, 1, '声明过就不该再自动认一条')
+  assert.equal(meshes[0].declared, true)
+  assert.equal(meshes[0].confidence, 1)
+})
+}
+
+// ---- 仿真 ------------------------------------------------
+{
+function simBoard(extra) {
+  return {
+    rev: 1,
+    params: {},
+    parts: [
+      { id: 'motor', shape: 'cylinder', dims: [60, 100], at: [-80, 0, 0], label: '主电机' },
+      { id: 'g1', shape: 'gear', dims: [40, 20], teeth: 20, at: [0, 0, 0], hole: 10 },
+      { id: 'g2', shape: 'gear', dims: [120, 20], teeth: 60, at: [80, 0, 0], hole: 10 },
+    ],
+    links: [],
+    ...(extra || {}),
+  }
+}
+
+test('仿真：链路断了就诚实地说「这件没被带起来」', () => {
+  // 电机轴和 g1 不同轴、也不啮合 —— 这块板本来就是断的。
+  // 仿真不该假装它转了：这正是用户打开动画看到「电机转、刀盘不动」时该被解释的事。
+  const sim = simulate(simBoard(), { motor: 'motor', rpm: 3000, duration: 2 })
+  assert.equal(sim.ok, true)
+  assert.equal(sim.motor.id, 'motor')
+  const g1 = sim.speeds.find((item) => item.id === 'g1')
+  assert.equal(g1, undefined, `断链时 g1 不该出现在会动的名单里：${JSON.stringify(sim.speeds)}`)
+  assert.ok(sim.unreached.includes('g1'), `g1 该被列进「没带起来」：${JSON.stringify(sim.unreached)}`)
+  assert.ok(sim.unreached.includes('g2'))
+})
+
+test('仿真：把电机挪到和 g1 同轴，整条链就通了', () => {
+  // 同一块板，只把电机挪到 g1 那根轴上（+Z 方向错开 60mm）。
+  const board = simBoard()
+  board.parts[0].at = [0, 0, 60]
+  const sim = simulate(board, { motor: 'motor', rpm: 3000, duration: 2 })
+  const g1 = sim.speeds.find((item) => item.id === 'g1')
+  const g2 = sim.speeds.find((item) => item.id === 'g2')
+  assert.ok(g1, `同轴之后 g1 该转起来：${JSON.stringify(sim.speeds)}`)
+  assert.ok(g2, 'g1 转起来，啮合的 g2 也该转起来')
+  assert.equal(g1.stage, 1, '电机→g1 是第一级')
+  // ratio 是 round2 过的（写进报告给人看），所以容差到 1e-2 就够了。
+  assert.ok(Math.abs(g2.ratio - 1 / 3) < 5e-3, `g2 的传动比该是 1/3，实际 ${g2.ratio}`)
+  assert.ok(g2.rpm < 0, '外啮合，g2 该反向')
+})
+
+test('仿真：同轴传动把转速带给后面，比率 1', () => {
+  const board = {
+    rev: 1,
+    parts: [
+      { id: 'motor', shape: 'worm', dims: [20, 60], starts: 4, at: [0, 0, 0], label: '主电机', spin: 3000 },
+      { id: 'coupler', shape: 'cylinder', dims: [20, 40], at: [0, 0, 50] },
+      { id: 'pulley', shape: 'pulley', dims: [80, 20], at: [0, 0, 90] },
+    ],
+    links: [],
+  }
+  const sim = simulate(board, { motor: 'motor', duration: 1 })
+  const pulley = sim.speeds.find((item) => item.id === 'pulley')
+  assert.ok(pulley, `带轮该被同轴带起来：${JSON.stringify(sim.speeds)}`)
+  assert.equal(pulley.ratio, 1, '同轴比率是 1')
+  assert.equal(pulley.stage, 2, '电机→联轴器→带轮 是第 2 级')
+})
+
+test('仿真：负载越大稳态越低，负载大到一定程度就堵转', () => {
+  const light = simulate(simBoard(), { motor: 'motor', rpm: 3000, load: 0.1, duration: 2 })
+  const heavy = simulate(simBoard(), { motor: 'motor', rpm: 3000, load: 5, duration: 2 })
+  const stuck = simulate(simBoard(), { motor: 'motor', rpm: 3000, load: 1e6, duration: 2 })
+  assert.ok(light.result.rpm > heavy.result.rpm, `轻载 ${light.result.rpm} 该比重载 ${heavy.result.rpm} 快`)
+  assert.equal(stuck.result.stalled, true, '负载无穷大必须堵转')
+  assert.equal(stuck.result.rpm, 0)
+})
+
+test('仿真：功率越大稳态越高', () => {
+  const low = simulate(simBoard(), { motor: 'motor', rpm: 3000, power: 100, duration: 2 })
+  const high = simulate(simBoard(), { motor: 'motor', rpm: 3000, power: 750, duration: 2 })
+  assert.ok(high.result.rpm > low.result.rpm, `750W ${high.result.rpm} 该比 100W ${low.result.rpm} 快`)
+})
+
+test('仿真：认得出动力源，认不出也不炸', () => {
+  // 名字里带「电机」的优先。
+  const sim = simulate(simBoard(), { duration: 1 })
+  assert.equal(sim.motor.id, 'motor', '该按名字认出电机')
+  // 空白板：没有动力源，也得给一个能读的结果，不能抛。
+  const empty = simulate({ rev: 1, parts: [], links: [] }, {})
+  assert.equal(empty.ok, true)
+  assert.equal(empty.motor, null)
+  assert.equal(empty.speeds.length, 0)
+})
+
+test('仿真：一模一样的输入给一模一样的结果（没有随机数）', () => {
+  const a = simulate(simBoard(), { motor: 'motor', rpm: 3000, duration: 1 })
+  const b = simulate(simBoard(), { motor: 'motor', rpm: 3000, duration: 1 })
+  assert.equal(a.result.rpm, b.result.rpm)
+  assert.equal(a.result.settleSeed, b.result.settleSeed)
+})
+
+test('摘要文字读得出转速和堵转', () => {
+  const sim = simulate(simBoard(), { motor: 'motor', rpm: 3000, duration: 1 })
+  const text = simulateText(sim)
+  assert.ok(text.includes('rpm'), text)
+  const stuck = simulate(simBoard(), { motor: 'motor', rpm: 3000, load: 1e6, duration: 1 })
+  assert.ok(simulateText(stuck).includes('堵转'), simulateText(stuck))
+  assert.equal(simulateText(null), '')
+})
+}
+
+// ---- 动画 ------------------------------------------------
+{
+function animBoard() {
+  return {
+    rev: 1,
+    parts: [
+      { id: 'motor', shape: 'worm', dims: [20, 60], starts: 4, at: [0, 0, 0], label: '主电机', spin: 600 },
+      { id: 'coupler', shape: 'cylinder', dims: [20, 40], at: [0, 0, 50] },
+      { id: 'pulley', shape: 'pulley', dims: [80, 20], at: [0, 0, 90] },
+    ],
+    links: [],
+  }
+}
+
+test('动画：角度 = 相位 + ω·t，永远重算不累积', () => {
+  const anim = createAnimation(animBoard(), { motor: 'motor', duration: 1 })
+  assert.ok(anim.omega.size > 0, '该有会转的件')
+  const t0 = anglesAt(anim)
+  // 推进到 t=1s
+  advance(anim, 1)
+  const t1 = anglesAt(anim)
+  const id = [...anim.omega.keys()][0]
+  const omega = anim.omega.get(id)
+  // t=1 时角度该正好是 ω（0 相位时）
+  assert.ok(Math.abs(t1[id] - (t0[id] + omega)) < 1e-9, `${t1[id]} vs ${t0[id]}+${omega}`)
+  // 再推进 1s，是 2ω，不是「上一帧再叠一次」
+  advance(anim, 1)
+  const t2 = anglesAt(anim)
+  assert.ok(Math.abs(t2[id] - (t0[id] + omega * 2)) < 1e-9)
+})
+
+test('动画：暂停就不走，倍率线性', () => {
+  const anim = createAnimation(animBoard(), { motor: 'motor', duration: 1 })
+  anim.playing = false
+  advance(anim, 5)
+  assert.equal(anim.t, 0, '暂停时就该停在原地')
+  anim.playing = true
+  anim.speed = 2
+  advance(anim, 1)
+  assert.equal(anim.t, 2, '2 倍速走 1 秒 = 仿真时间 2 秒')
+})
+
+test('动画：帧描述里有会动的和没被带起来的', () => {
+  const anim = createAnimation(animBoard(), { motor: 'motor', duration: 1 })
+  const frame = frameAt(anim, 0.016)
+  assert.ok(frame.t > 0)
+  assert.ok(Array.isArray(frame.moving))
+  assert.ok(Array.isArray(frame.still))
+  assert.ok(frame.moving.length > 0, '该有会动的件')
+  // 每件的角度都是数，不是 undefined/NaN
+  for (const [id, angle] of Object.entries(frame.angles)) {
+    assert.ok(Number.isFinite(angle), `${id} 的角度不是数：${angle}`)
+  }
+})
+
+test('姿态：转过去再转回 0，顶点回到原位（不累积误差）', () => {
+  const compiled = compileBoard(animBoard())
+  const before = compiled.parts.map((part) => part.verts.map((v) => v.slice()))
+  const spinner = compiled.parts.findIndex((part) => part.spin)
+  assert.ok(spinner >= 0, '该有可转件')
+  const id = compiled.parts[spinner].id
+  poseBoard(compiled, { [id]: Math.PI / 2 })
+  // 转过 90° 之后位置该真的变了
+  const after = compiled.parts[spinner].verts
+  assert.ok(after.some((v, i) => Math.abs(v[0] - before[spinner][i][0]) > 0.5), '90° 该真的转起来')
+  // 转回 0
+  poseBoard(compiled, { [id]: 0 })
+  let worst = 0
+  compiled.parts[spinner].verts.forEach((v, i) => {
+    for (let k = 0; k < 3; k += 1) worst = Math.max(worst, Math.abs(v[k] - before[spinner][i][k]))
+  })
+  assert.ok(worst < 1e-9, `转回原位误差 ${worst}`)
+})
+
+test('姿态：没有可转件时原样返回，不抛', () => {
+  const compiled = compileBoard({ rev: 1, parts: [{ id: 'b', shape: 'box', dims: [10, 10, 10] }], links: [] })
+  assert.equal(poseBoard(compiled, { b: 1 }), compiled)
+  assert.equal(poseBoard(null, {}), null)
+})
+}
+
+// ---- 分类隐藏 --------------------------------------------
+{
+const FILTER_PARTS = [
+  { id: 'p1', shape: 'plate', dims: [100, 100, 10], role: 'fix' },
+  { id: 'p2', shape: 'gear', dims: [40, 14], teeth: 20, role: 'drive' },
+  { id: 'p3', shape: 'gear', dims: [60, 14], teeth: 30, role: 'drive' },
+  { id: 'p4', shape: 'pulley', dims: [80, 20], role: 'drive' },
+  { id: 'p5', shape: 'bearing', dims: [52, 20, 15], role: 'drive' },
+  { id: 'p6', shape: 'cam', dims: [60, 20], role: 'act' },
+  { id: 'p7', shape: 'cylinder', dims: [20, 40], role: 'shell' },
+]
+
+const hiddenIds = (parts, keys) => hideRoles(parts, keys).filter((part) => part.hidden).map((part) => part.id)
+
+test('隐藏：整层隐藏，层里的每一件都藏', () => {
+  assert.deepEqual(hiddenIds(FILTER_PARTS, ['drive']).sort(), ['p2', 'p3', 'p4', 'p5'])
+  assert.deepEqual(hiddenIds(FILTER_PARTS, ['act']), ['p6'])
+  // 空集合 = 一件都不藏（不是「全藏」）。
+  assert.deepEqual(hiddenIds(FILTER_PARTS, []), [])
+})
+
+test('隐藏：可以只藏一层里的一种形状', () => {
+  // 传动层里两个齿轮：只藏齿轮，带轮和轴承还在。
+  assert.deepEqual(hiddenIds(FILTER_PARTS, ['drive:gear']).sort(), ['p2', 'p3'])
+  assert.deepEqual(hiddenIds(FILTER_PARTS, ['drive:pulley']), ['p4'])
+  // 形状写错的键不该误伤别的东西。
+  assert.deepEqual(hiddenIds(FILTER_PARTS, ['drive:无此形状']), [])
+})
+
+test('隐藏：可以藏单件，按 id', () => {
+  assert.deepEqual(hiddenIds(FILTER_PARTS, ['p3']), ['p3'])
+  // 带上下文的单件写法也认。
+  assert.deepEqual(hiddenIds(FILTER_PARTS, ['drive:gear:p2']), ['p2'])
+})
+
+test('隐藏：几种键混着写，各管各的', () => {
+  // 整层藏 act + 传动层只藏齿轮 + 单藏一个底板
+  const keys = ['act', 'drive:gear', 'p1']
+  assert.deepEqual(hiddenIds(FILTER_PARTS, keys).sort(), ['p1', 'p2', 'p3', 'p6'])
+})
+
+test('隐藏：不改原数组、不删零件、下标不变', () => {
+  const before = FILTER_PARTS.map((part) => part.id)
+  const out = hideRoles(FILTER_PARTS, ['drive'])
+  assert.equal(out.length, FILTER_PARTS.length, '件数不能变：下标要还和摘要对得上')
+  assert.deepEqual(FILTER_PARTS.map((part) => part.id), before, '原数组不该被改')
+  assert.equal(FILTER_PARTS[1].hidden, undefined, '原件上不该多出 hidden')
+  assert.equal(out[1].hidden, true)
+})
+
+test('分类目录：按层分组、组内按形状、件数多的在前', () => {
+  const classes = partClasses(FILTER_PARTS)
+  assert.equal(classes.length, 4, '四层都该在')
+  const drive = classes.find((entry) => entry.role === 'drive')
+  assert.equal(drive.count, 4)
+  // 传动层里齿轮 2 件，该排在带轮 1 件前面。
+  assert.equal(drive.groups[0].shape, 'gear')
+  assert.equal(drive.groups[0].count, 2)
+  assert.deepEqual(drive.groups[0].ids, ['p2', 'p3'])
+  assert.equal(drive.groups[0].key, 'drive:gear', '键要和 hideRoles 认的写法一致')
+  assert.ok(drive.groups[0].label, '要有人看得懂的名字')
+})
+
+test('分类目录：空板给空列表，不炸', () => {
+  assert.deepEqual(partClasses([]), [])
+  assert.deepEqual(partClasses(null), [])
+})
+
+test('分类的键直接喂回隐藏：目录和过滤器是一套写法', () => {
+  // 这条是给 UI 用的保证：芯片上那个 key 拿去 hideRoles 必须真的管用。
+  const classes = partClasses(FILTER_PARTS)
+  for (const entry of classes) {
+    for (const group of entry.groups) {
+      const hidden = hideRoles(FILTER_PARTS, [group.key]).filter((part) => part.hidden)
+      assert.equal(hidden.length, group.count, `${group.key} 该正好藏 ${group.count} 件`)
+      assert.deepEqual(hidden.map((part) => part.id).sort(), group.ids.slice().sort())
+    }
+  }
 })
 }
 
@@ -3416,4 +4087,129 @@ test('leave 清掉悬停层', async () => {
   assert.ok(after > before, 'leave 要把悬停层清掉')
   assert.equal(worker.outbox.filter((message) => message.type === 'hover').pop().part, -1)
 })
+
+// ---- 动画在 Worker 里的那一段 --------------------------------------------
+// 一块「真的会转」的板：同轴串起来的一根轴 + 一个齿轮。
+const SPIN_BOARD = {
+  title: '会转的板',
+  view: 'iso',
+  parts: [
+    { id: 'motor', shape: 'worm', dims: [16, 50], starts: 4, at: [0, 0, 0], label: '主电机', spin: 600 },
+    { id: 'hub', shape: 'cylinder', dims: [16, 30], at: [0, 0, 40] },
+    { id: 'gear', shape: 'gear', dims: [80, 16], teeth: 40, hole: 16, at: [0, 0, 70] },
+  ],
+  links: [],
 }
+
+function fillPoints(log) {
+  // 每次 fill 之前的那些 moveTo/lineTo 就是这一面投影到屏幕上的点。
+  const points = []
+  let pending = []
+  for (const entry of log) {
+    if (entry[0] === 'moveTo' || entry[0] === 'lineTo') pending.push([entry[1], entry[2]])
+    else if (entry[0] === 'fill') {
+      if (pending.length) points.push(pending)
+      pending = []
+    } else if (entry[0] === 'beginPath') pending = []
+  }
+  return points
+}
+
+test('pose 消息把几何转到那一帧：顶点真的动了', async () => {
+  const worker = bootWorker()
+  worker.send({
+    type: 'boot',
+    base: { getContext: () => worker.base },
+    hover: { getContext: () => worker.hover },
+    width: 420,
+    height: 320,
+    dpr: 1,
+    camera: { yaw: 35, pitch: 24 },
+    zoom: 1,
+    board: SPIN_BOARD,
+  })
+  await flush()
+  const rest = fillPoints(worker.log)
+  assert.ok(rest.length > 0, '该画出面来')
+  const restBox = boundsOf(rest)
+
+  // 让齿轮转 45°。注意 log 是累积的，只量这一帧新画的那一段。
+  const mark = worker.log.length
+  worker.send({ type: 'pose', angles: { motor: Math.PI / 4, hub: Math.PI / 4, gear: Math.PI / 4 }, quality: 'motion' })
+  await flush()
+  const turned = fillPoints(worker.log.slice(mark))
+  assert.ok(turned.length > 0, 'pose 之后该重画')
+  const turnedBox = boundsOf(turned)
+  // 投影范围该有变化——哪怕只是齿尖挪了位置。
+  const moved =
+    Math.abs(turnedBox.minX - restBox.minX) +
+    Math.abs(turnedBox.maxX - restBox.maxX) +
+    Math.abs(turnedBox.minY - restBox.minY) +
+    Math.abs(turnedBox.maxY - restBox.maxY)
+  assert.ok(moved > 0.5, `转 45° 之后投影范围该变，实际差 ${moved}`)
+})
+
+test('stop 消息把几何转回静止姿态', async () => {
+  const worker = bootWorker()
+  worker.send({
+    type: 'boot',
+    base: { getContext: () => worker.base },
+    hover: { getContext: () => worker.hover },
+    width: 420,
+    height: 320,
+    dpr: 1,
+    camera: { yaw: 35, pitch: 24 },
+    zoom: 1,
+    board: SPIN_BOARD,
+  })
+  await flush()
+  const restBox = boundsOf(fillPoints(worker.log))
+  worker.send({ type: 'pose', angles: { gear: Math.PI / 3 }, quality: 'motion' })
+  await flush()
+  const mark = worker.log.length
+  worker.send({ type: 'stop' })
+  await flush()
+  const backBox = boundsOf(fillPoints(worker.log.slice(mark)))
+  // 回到静止姿态：投影范围该和最开始那次一致（容差留给浮点）。
+  assert.ok(Number.isFinite(backBox.minX), 'stop 之后该重画一帧')
+  for (const key of ['minX', 'maxX', 'minY', 'maxY']) {
+    assert.ok(Math.abs(backBox[key] - restBox[key]) < 1e-6, `${key}: ${backBox[key]} vs ${restBox[key]}`)
+  }
+})
+
+test('pose 不带 angles 时不会炸', async () => {
+  const worker = bootWorker()
+  worker.send({
+    type: 'boot',
+    base: { getContext: () => worker.base },
+    hover: { getContext: () => worker.hover },
+    width: 300,
+    height: 200,
+    dpr: 1,
+    camera: { yaw: 35, pitch: 24 },
+    zoom: 1,
+    board: SPIN_BOARD,
+  })
+  await flush()
+  worker.send({ type: 'pose' })
+  await flush()
+  worker.send({ type: 'pose', angles: null })
+  await flush()
+  assert.ok(worker.log.some((entry) => entry[0] === 'fill'), '没有角度也该照常画')
+})
+
+function boundsOf(faceList) {
+  const box = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity }
+  for (const face of faceList) {
+    for (const point of face) {
+      if (!Number.isFinite(point[0]) || !Number.isFinite(point[1])) continue
+      box.minX = Math.min(box.minX, point[0])
+      box.maxX = Math.max(box.maxX, point[0])
+      box.minY = Math.min(box.minY, point[1])
+      box.maxY = Math.max(box.maxY, point[1])
+    }
+  }
+  return box
+}
+}
+
