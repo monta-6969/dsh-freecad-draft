@@ -1,0 +1,234 @@
+/**
+ * 自评：这一版板子走到哪一步了、卡在哪、下一步该做什么。
+ *
+ * 为什么要有这个东西：`draft` 的摘要本来就有「检查：」「未接：」这些行，但那些是**统计**。
+ * 统计回答不了「我该先干哪件事」——一块 164 件的板子上，断链 4 条、缺孔 24 个、
+ * 未接端口 168 个同时摆在面前，模型很容易去补最不重要的那一类，或者干脆从头再画一遍。
+ *
+ * 这里把「目标清单里那七步」做成一台状态机：
+ *   设想构型 → 摆放约束 → 连接检查 → 分步细化 → 严格检查 → 现实化 → 仿真自查
+ * 每一步有明确的**进入条件**和**离开条件**，当前该做哪一步由板上真实数据算出来，
+ * 不是让模型自己猜。走完一步，返回值里那一行「下一步」就自动变成下一件事。
+ *
+ * 关键设计：**只给一件事**。列三条并列建议等于没建议。
+ */
+import { inspectBoard, linkReport, massOf, mechsOf, simulate, spinsOf, SPIN_SHAPES } from './core.js'
+
+/** 七步。order 同时也是优先级：数字小的先做。 */
+export const STAGES = [
+  {
+    key: 'shape',
+    label: '设想构型',
+    ask: '先把东西摆出来：3–8 件、shape + dims + role，别急着加孔和接头',
+  },
+  {
+    key: 'place',
+    label: '摆放约束',
+    ask: '把该贴的贴住：place:{on:"宿主/面"}，别用 at 手算坐标',
+  },
+  {
+    key: 'connect',
+    label: '连接检查',
+    ask: '把该连的连上：links 写传动副，insert 写镶套',
+  },
+  {
+    key: 'refine',
+    label: '分步细化',
+    ask: '给回转件补内孔、给机架补螺孔（features）',
+  },
+  {
+    key: 'strict',
+    label: '严格检查',
+    ask: '把 error 清到 0：穿模、轴不平行、没贴住',
+  },
+  {
+    key: 'realize',
+    label: '现实化',
+    ask: '补紧固件与结构件：bolt / nut / washer / yoke / bracket，尺寸按标准给',
+  },
+  {
+    key: 'verify',
+    label: '仿真自查',
+    ask: '核一遍：动力源带起来的件数、有没有断链、转速落不落在合理区间',
+  },
+]
+
+const STAGE_INDEX = new Map(STAGES.map((stage, index) => [stage.key, index]))
+
+/**
+ * 算当前该停在哪一步。
+ *
+ * 判断顺序刻意如此：**先看有没有东西**，再看装没装上，最后才看细不细。
+ * 反过来（先看细节）会让空板子报「该补螺孔」——那是最没用的一句提示。
+ */
+export function stageOf(board, report, sim) {
+  const parts = Array.isArray(board && board.parts) ? board.parts : []
+  if (parts.length === 0) return STAGES[0]
+
+  const counts = report.counts
+  const hardErrors = counts.clash + counts.axis + counts.fit + counts.drive + counts.mesh
+  const mechs = mechsOf(board).length
+  const seeds = spinsOf(board).seeds.length
+  const spinning = parts.filter((part) => SPIN_SHAPES.includes(part.shape)).length
+
+  // 传动链的问题优先于「件数还不够」。
+  // 早先这里先判 `parts.length < 3`，于是一块「两个齿轮、关系全错」的板子被报成
+  // 「先把东西摆出来」——它已经摆出来了，真正的问题是那对齿轮没接上。
+  // 件数少只说明板子小，不说明它停在第一步。
+  if (spinning >= 2) {
+    if (mechs === 0) return STAGES[2]
+    // 传动副画了、动力源没写：整条链推不出转速，动画也是静的。
+    // 这一条要排在「细化」前面——补再多内孔，板子照样不会转。
+    if (seeds === 0) return STAGES[2]
+  }
+
+  // 「缺内孔」排在件数闸门之前：它是**具体到某一件**的可执行动作，
+  // 跟板子大小无关。早先 2 件的「轴套在轮里却没孔」被报成「先把东西摆出来」，
+  // 等于把唯一一条真问题盖掉了。
+  if ((counts.bore || 0) > 0) return STAGES[3]
+
+  // 摆形状：件数太少，或者全都是没关系的自由件（第一版）
+  if (parts.length < 3) return STAGES[0]
+
+  // 摆放约束：一半以上的件还是自由漂浮，谈不上装配
+  const loose = parts.filter((part) => !part.place && !part.insert && !part.placedOn).length
+  const placed = parts.length - loose
+  if (parts.length >= 4 && placed / parts.length < 0.5 && counts.fitlike === 0) {
+    return STAGES[1]
+  }
+
+  // 严格检查：还有 error
+  if (hardErrors > 0) return STAGES[4]
+
+  // 现实化：装得上但没紧固件
+  const fasteners = parts.filter((part) => ['bolt', 'nut', 'washer'].includes(part.shape)).length
+  const frames = parts.filter((part) => ['yoke', 'bracket'].includes(part.shape)).length
+  if (parts.length >= 8 && fasteners === 0) return STAGES[5]
+  if (parts.length >= 12 && frames === 0 && fasteners === 0) return STAGES[5]
+
+  // 仿真自查
+  return STAGES[6]
+}
+
+/**
+ * 一句话自评：进度、最该做的那件事、以及为什么。
+ *
+ * 返回 { stage, progress, headline, next, reasons }：
+ *   stage     当前步（STAGES 里的一项）
+ *   progress  0–1，七步里走到第几步
+ *   headline  这一版的事实评价（「能转，但四个刀轮是悬空的」这种）
+ *   next      下一步那**一件**事，能直接照着做
+ *   reasons   支撑判断的几条依据（给模型看为什么，不给用户看）
+ */
+export function assess(board) {
+  const parts = Array.isArray(board && board.parts) ? board.parts : []
+  const report = inspectBoard(board)
+  const counts = report.counts
+  const sim = parts.length ? simulate(board, { duration: 2 }) : null
+  const stage = stageOf(board, report, sim)
+  const index = STAGE_INDEX.get(stage.key) ?? 0
+  const seeds = () => spinsOf(board).seeds.length
+  const briefOpen = (target) => (target === report ? linkReport(board).open : [])
+
+  // ---- 事实评价 -----------------------------------------------------------
+  const notes = []
+  const spins = spinsOf(board)
+  const mechs = mechsOf(board)
+  const driven = sim ? Math.max(0, parts.length - sim.unreached.length) : 0
+  const spinning = parts.filter((part) => SPIN_SHAPES.includes(part.shape))
+
+  if (spins.seeds.length && spinning.length) {
+    const still = sim ? sim.unreached.length : spinning.length
+    if (still === 0) notes.push(`动力源能带动全部 ${spinning.length} 个回转件`)
+    else notes.push(`动力源只带动了 ${spinning.length - still}/${spinning.length} 个回转件，${still} 个悬空`)
+  } else if (mechs.length && spinning.length) {
+    // 有传动副却没有动力源：这跟「没接传动链」是两件事，别混成一句。
+    // 真实板子上常见的就是这种：带/链都画了，就是没人写 spin，于是转速一个都推不出来。
+    notes.push(`传动副 ${mechs.length} 处已经画好，但没写动力源（spin）——转速推不出来`)
+  } else if (spinning.length >= 2) {
+    notes.push(`${spinning.length} 个回转件之间还没有传动副`)
+  }
+  if (counts.fitlike > 0) notes.push(`${counts.fitlike} 处重叠按配合处理`)
+  // 没写 material 就没有密度，massOf 会退回默认值——那种「0.0 kg」不是信息，是噪音。
+  const weighed = parts.filter((part) => part.material)
+  if (weighed.length) {
+    const mass = weighed.reduce((sum, part) => sum + (Number.isFinite(massOf(part)) ? massOf(part) : 0), 0)
+    if (mass > 0) notes.push(`估重 ${mass.toFixed(1)} kg（${weighed.length} 件有材料）`)
+  }
+
+  // ---- 该做的那一件事 -----------------------------------------------------
+  const reasons = []
+  let next = stage.ask
+
+  if (stage.key === 'refine' && counts.bore > 0) {
+    // 把「缺内孔」变成一句能直接执行的话：哪件、装在哪根轴上、该开多大孔
+    const issues = report.issues.filter((issue) => issue.code === 'bore')
+    const first = issues[0]
+    if (first) {
+      next = `给 ${first.parts[0]} 开内孔：${first.hint}（这类共 ${issues.length} 处）`
+      reasons.push(`缺内孔 ${counts.bore} 处；这些是「轮子套在轴上却没孔」，不是撞了`)
+      for (const issue of issues.slice(1, 4)) reasons.push(` · ${issue.message}`)
+    }
+  } else if (stage.key === 'strict') {
+    const errors = report.issues.filter((issue) => issue.level === 'error')
+    const first = errors[0]
+    if (first) {
+      next = `先修这条：${first.message}${first.hint ? ` —— ${first.hint}` : ''}`
+      reasons.push(`还有 ${errors.length} 条 error；其余 ${report.issues.length - errors.length} 条是待细化/配合，先不管`)
+      for (const issue of errors.slice(1, 4)) reasons.push(` · ${issue.message}`)
+    }
+  } else if (stage.key === 'connect') {
+    const brief = briefOpen(report)
+    if (seeds() === 0 && mechsOf(board).length > 0) {
+      // 传动轴画好了、动力源没写：这是最省事也最见效的一笔。
+      const driver = parts.find((part) => part.shape === 'worm') || parts.find((part) => part.shape === 'pulley') || parts.find((part) => SPIN_SHAPES.includes(part.shape))
+      next = driver
+        ? `给主动件 ${driver.id}${driver.label ? `（${driver.label}）` : ''} 写 spin:1440，下游每一件的转速就会按齿数/直径比推出来`
+        : '给主动件写 spin:1440（rpm），下游转速按传动比推出来'
+      reasons.push(`传动副 ${mechsOf(board).length} 处已经画好，但一条链都没有转速源`)
+    } else if (brief.length) {
+      const first = brief[0]
+      next = `把 ${first.ref} 接上${first.nearest ? `（最近 ${first.nearest.ref}，${first.nearest.aligned ? '同轴' : '不同轴'}）` : ''}；这类未接端口共 ${brief.length} 处`
+      reasons.push(`传动副 ${mechsOf(board).length} 处，未接端口 ${brief.length} 个`)
+    }
+  } else if (stage.key === 'realize') {
+    next = '补紧固件：机架上的安装点写 features:[{kind:"tap", spec:"M6", at:[x,y]}]，配 bolt/nut/washer；轴端支座用 yoke，L 形支架用 bracket'
+    reasons.push('板子已经装得上，但一颗螺钉都没有——现实里这装不起来')
+  } else if (stage.key === 'verify' && sim) {
+    if (sim.unreached.length) {
+      next = `把 ${sim.unreached.slice(0, 3).join('、')} 接进传动链——它们在转的件里，但被带不动`
+      reasons.push(`仿真：${sim.result.rpm} rpm 稳态，${sim.unreached.length} 件没被带起来`)
+    } else if (sim.result.stalled) {
+      next = '堵转：负载超过了电机能给的最大转矩，减小负载或换大电机（simulate 的 load 参数）'
+      reasons.push(`仿真：堵转，稳态 0 rpm`)
+    } else {
+      next = '这版可以导出：draft_export 出 STEP，交给 CAD'
+      reasons.push(`仿真：${sim.result.rpm} rpm 稳态，全部回转件都被带动`)
+    }
+  } else if (stage.key === 'place') {
+    next = '给自由漂浮的件立关系：place:{on:"宿主id/面"}，或 insert:{host} 做镶套'
+    reasons.push(`${parts.filter((part) => !part.place && !part.insert && !part.placedOn).length}/${parts.length} 件没声明装在哪`)
+  }
+
+  const progress = STAGES.length <= 1 ? 1 : index / (STAGES.length - 1)
+  return {
+    stage,
+    stageIndex: index,
+    progress,
+    // 「还没有能算的东西」只对**真的**没什么可说的板子成立。
+    // 早先它是个无条件兜底，于是「两个齿轮、啮合关系都画好了」也会被说成什么都没有。
+    headline: notes.length ? notes.join('；') : `${parts.length} 件，暂时没有可评的东西`,
+    next,
+    reasons,
+  }
+}
+
+/** 自评 → 摘要里那两行（「进度」和「下一步」）。 */
+export function assessText(assessment) {
+  if (!assessment) return ''
+  const bars = STAGES.map((stage, index) => (index <= assessment.stageIndex ? '■' : '□')).join('')
+  return [
+    `进度：${bars} ${assessment.stage.label}（${assessment.stageIndex + 1}/${STAGES.length}）· ${assessment.headline}`,
+    `下一步：${assessment.next}`,
+  ].join('\n')
+}

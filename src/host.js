@@ -277,6 +277,7 @@ import {
   tapsText,
   VIEWS,
 } from './core.js'
+import { assess, assessText } from './assess.js'
 
 const HISTORY_KEEP = 30
 const RENDER_KEEP = 12
@@ -847,6 +848,14 @@ export function digestText(board, paths) {
     lines.push(`配合：${tally.fitlike} 处体积重叠按配合处理（同轴贯穿/孔轴/贴面），不算干涉`)
   }
   if (board.note) lines.push(`备注：${board.note}`)
+  // 自评：走到七步里的哪一步、下一步只做哪一件事。
+  //
+  // 放在「检查：」之后、「作者/文件」之前——它是**结论**，不是又一段统计。
+  // 上面的统计说的是「有什么」，这两行说的是「接下来干什么」，模型照着做就不会
+  // 在一百多条待细化项里挑错方向。
+  const assessment = assess(board)
+  const advice = assessText(assessment)
+  if (advice) lines.push(advice)
   // 子代理画的板：主代理回读到的是「谁画的」，不然它会以为是自己画的。
   const authored = authorshipText(board)
   if (authored) lines.push(`作者：${authored}`)

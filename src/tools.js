@@ -626,6 +626,12 @@ export function apply(ctx, rawConfig) {
               spin: { type: 'number', description: '转速 rpm（绕自身轴，右手定则，负数=反转）。给主动件写一个，下游每一件的转速与转向都由齿数/直径比算出来，摘要里有一行「转速：」。' },
               slots: { type: 'number', description: '槽数（geneva），默认 4。' },
               oblique: { type: 'boolean', description: 'true = 这一件是有意斜放的，角度检查不再提示它。' },
+              material: {
+                type: 'string',
+                description:
+                  '材料，如 "钢" "铝" "铜" "尼龙" "45钢" "6061" "SUS304"。质量和转动惯量按它算（摘要「估重」、仿真的等效惯量）。'
+                  + '不写按钢算——所以报出来的重量对铝件会偏大三倍。',
+              },
               detail: {
                 type: 'string',
                 enum: ['principle', 'real'],

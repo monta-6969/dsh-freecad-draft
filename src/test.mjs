@@ -9,6 +9,7 @@ import vm from 'node:vm'
 import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, inertiaOf, wormSelfLocking, MATERIALS, hideRoles, partClasses, shapeLabel } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText } from './host.js'
 import { boardToStep, boardToStl, exportBoard, tessellatePart, triangulateFace } from './export.js'
+import { assess, assessText, stageOf, STAGES } from './assess.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
@@ -5274,3 +5275,134 @@ test('STEP：AXIS2_PLACEMENT_3D 只引用实体，不写裸坐标', () => {
     }
   }
 })
+
+
+// ---- 自评：七步状态机 -------------------------------------
+{
+function board(input) {
+  const result = normalize(input)
+  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.error))
+  return result.board
+}
+function stageKey(input) {
+  return assess(board(input)).stage.key
+}
+
+test('自评：七步定义齐全，顺序稳定', () => {
+  assert.equal(STAGES.length, 7)
+  assert.deepEqual(
+    STAGES.map((stage) => stage.key),
+    ['shape', 'place', 'connect', 'refine', 'strict', 'realize', 'verify'],
+  )
+  for (const stage of STAGES) {
+    assert.ok(stage.label && stage.ask, `${stage.key} 缺 label 或 ask`)
+  }
+})
+
+test('自评：两件静态件停在「设想构型」', () => {
+  const key = stageKey({
+    parts: [
+      { id: 'a', shape: 'box', dims: [10, 10, 10] },
+      { id: 'b', shape: 'box', dims: [10, 10, 10] },
+    ],
+  })
+  assert.equal(key, 'shape')
+})
+
+test('自评：有回转件却没有传动副 → 连接检查', () => {
+  // 这是回归：早先先判「件数 < 3」，于是两个齿轮的板子被报成「先把东西摆出来」，
+  // 而它真正的问题是那对齿轮没接上。
+  const key = stageKey({
+    parts: [
+      { id: 'g1', shape: 'gear', dims: [40, 10], teeth: 20 },
+      { id: 'g2', shape: 'gear', dims: [40, 10], teeth: 20, at: [40, 0, 0] },
+    ],
+  })
+  assert.equal(key, 'connect')
+})
+
+test('自评：传动副画了但没写 spin → 仍然停在连接检查', () => {
+  // 回归：链画好了、动力源没写，转速一个都推不出来。补再多内孔板子照样不转，
+  // 所以这一条必须排在「细化」前面。
+  const key = stageKey({
+    parts: [
+      { id: 'g1', shape: 'gear', dims: [40, 10], teeth: 20 },
+      { id: 'g2', shape: 'gear', dims: [40, 10], teeth: 20, at: [40, 0, 0] },
+    ],
+    links: [{ a: 'g1', b: 'g2', kind: 'mesh' }],
+  })
+  assert.equal(key, 'connect')
+})
+
+test('自评：下一步要指名道姓给出可执行动作', () => {
+  const value = assess(board({
+    parts: [
+      { id: 'g1', shape: 'gear', dims: [40, 10], teeth: 20 },
+      { id: 'g2', shape: 'gear', dims: [40, 10], teeth: 20, at: [40, 0, 0] },
+    ],
+    links: [{ a: 'g1', b: 'g2', kind: 'mesh' }],
+  }))
+  // 不能只说「去接传动链」，要说出是哪一件、写什么
+  assert.match(value.next, /g1/, `下一步没点名：${value.next}`)
+  assert.match(value.next, /spin/, `下一步没说要写 spin：${value.next}`)
+})
+
+test('自评：缺内孔时下一步指向具体零件和孔径', () => {
+  // 注意别把底板摆在会撞的位置上——那会先报穿模，自评就正确地跳去「严格检查」了。
+  // 轴和轮子必须真的同轴套在一起，检查器才会报「缺内孔」；
+  // 各摆各的（默认位置）在几何上根本不重叠，报出来才是不对的。
+  const value = assess(board({
+    parts: [
+      { id: 'shaft', shape: 'cylinder', dims: [20, 100], at: [0, 0, 0] },
+      { id: 'wheel', shape: 'gear', dims: [80, 12], teeth: 20, at: [0, 0, 0] },
+    ],
+  }))
+  assert.equal(value.stage.key, 'refine', `应当进「分步细化」，实际 ${value.stage.key}：${value.next}`)
+  const text = value.next + value.reasons.join(' ')
+  assert.match(text, /内孔/, `没说到内孔：${text}`)
+  assert.match(text, /wheel/, `没点名是哪一件：${text}`)
+})
+
+test('自评：文字版有进度条和下一步两行', () => {
+  const text = assessText(assess(board({
+    parts: [
+      { id: 'g1', shape: 'gear', dims: [40, 10], teeth: 20 },
+      { id: 'g2', shape: 'gear', dims: [40, 10], teeth: 20, at: [40, 0, 0] },
+    ],
+  })))
+  const lines = text.split('\n')
+  assert.equal(lines.length, 2)
+  assert.match(lines[0], /进度：/)
+  assert.match(lines[0], /[■□]{7}/)
+  assert.match(lines[1], /下一步：/)
+})
+
+test('自评：没写 material 就不吹「估重 0.0 kg」', () => {
+  // 回归：没有密度就算了 0，然后把「估重 0.0 kg」当结论报出来——那是噪音，不是信息。
+  const value = assess(board({
+    parts: [
+      { id: 'a', shape: 'box', dims: [10, 10, 10] },
+      { id: 'b', shape: 'box', dims: [10, 10, 10] },
+    ],
+  }))
+  assert.ok(!/估重 0\.0/.test(value.headline), `报了无意义的重量：${value.headline}`)
+})
+
+test('自评：写了 material 才报重量', () => {
+  const value = assess(board({
+    parts: [
+      { id: 'a', shape: 'box', dims: [100, 100, 100], material: '钢' },
+      { id: 'b', shape: 'box', dims: [100, 100, 100], material: '钢' },
+    ],
+  }))
+  assert.match(value.headline, /估重/, `有材料却没报重量：${value.headline}`)
+  assert.ok(!/估重 0\.0/.test(value.headline))
+})
+
+test('自评：鼓包不会崩——零件数、材料、links 全缺也能算', () => {
+  const value = assess({ parts: [] })
+  assert.ok(value.stage)
+  assert.equal(typeof value.next, 'string')
+  assert.ok(value.next.length > 0)
+})
+}

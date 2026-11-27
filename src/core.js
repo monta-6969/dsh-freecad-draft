@@ -1422,6 +1422,10 @@ export function normalize(input, options) {
       // 只影响几何细节，不改尺寸、不改位置、不改干涉判定——所以切换它永远不会
       // 让一张本来装得上的装配变得装不上。
       detail: raw.detail === 'real' ? 'real' : 'principle',
+      // 材料：质量和转动惯量全靠它。早先 massOf/volumeOf 会读 part.material，
+      // 但 normalize 从来没把它存下来——于是不管写没写材料，一律按默认密度算。
+      // 一百多件报出来的「估重」差了十几倍，而且没有任何地方会提示这件事。
+      material: typeof raw.material === 'string' && raw.material.trim() ? raw.material.trim().slice(0, 20) : undefined,
       // 这一件的尺寸原本是算式：存着它，下一版改 params 才能整块跟着变。
       expr: raw.expr && typeof raw.expr === 'object' && Object.keys(raw.expr).length ? raw.expr : undefined,
     })
