@@ -812,12 +812,14 @@ export function digestText(board, paths) {
   // 模型不用专门调一次 draft_check 才知道自己画歪了。
   const checked = inspectBoard(board)
   const tally = checked.counts
+  // 只把 error 计入「检查：」那一行。fitlike 是「几何上重叠但多半是配合」，
+  // 一块真实装配上有一百多条；混进这一行，用户看到的永远是「穿模 320」，
+  // 而真正需要动手的那几条被埋掉——这一轮修的就是这件事。
   const total =
-    tally.clash + tally.tilt + tally.axis + tally.fit + tally.bore + (tally.drive || 0) + (tally.mesh || 0)
+    tally.clash + tally.tilt + tally.axis + tally.fit + (tally.drive || 0) + (tally.mesh || 0)
   if (total > 0) {
     const bits = []
     if (tally.clash) bits.push(`穿模 ${tally.clash}`)
-    if (tally.bore) bits.push(`缺内孔 ${tally.bore}`)
     if (tally.tilt) bits.push(`角度 ${tally.tilt}`)
     if (tally.axis) bits.push(`轴不平行 ${tally.axis}`)
     if (tally.fit) bits.push(`没贴住 ${tally.fit}`)
@@ -827,7 +829,22 @@ export function digestText(board, paths) {
     if (tally.mesh) bits.push(`咬不上 ${tally.mesh}`)
     lines.push(`检查：${bits.join(' · ')} —— 详细调 draft_check`)
     // 头两条直接给出来：多数时候看这两条就能改完。
+    // issues 已按「值不值得改」排过序，断链在最前。
     for (const issue of checked.issues.slice(0, 2)) lines.push(` · ${issue.message}`)
+  }
+  // 缺特征那一类单独一行：它们是「还没细化」，不是「装错了」，
+  // 和上面那行混在一起，用户分不清这版到底是画歪了还是没画完。
+  const unfinished = (tally.bore || 0) + (tally.buried || 0)
+  if (unfinished > 0) {
+    const bits = []
+    if (tally.bore) bits.push(`缺内孔 ${tally.bore}`)
+    if (tally.buried) bits.push(`埋进实体 ${tally.buried}`)
+    lines.push(`待细化：${bits.join(' · ')} —— 补 features 或 insert，不是撞了`)
+  }
+  // 配合那种也不进「检查：」，但要说一句，否则用户会以为检查器漏看了：
+  // 真实装配上几十上百处重叠本来就是轴穿孔、面贴合。
+  if (tally.fitlike > 0) {
+    lines.push(`配合：${tally.fitlike} 处体积重叠按配合处理（同轴贯穿/孔轴/贴面），不算干涉`)
   }
   if (board.note) lines.push(`备注：${board.note}`)
   // 子代理画的板：主代理回读到的是「谁画的」，不然它会以为是自己画的。

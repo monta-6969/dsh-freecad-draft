@@ -2361,7 +2361,15 @@ window.__ModuleLoader__.load({
        * 改报一条更具体、更可改的提示——让模型补 features 而不是挪位置。
        */
       const ROTARY = ['gear', 'helical', 'herringbone', 'bevel', 'sprocket', 'pulley', 'ratchet', 'geneva', 'bearing']
-      const isShaftLike = (part) => part.shape === 'cylinder' || part.shape === 'rod' || part.shape === 'screw' || part.shape === 'worm'
+      // 「轴类」不只是 cylinder/rod：套管、丝杠、蜗杆同样是贯穿件。
+      // 漏掉 sleeve 的后果很具体——φ30 的进料套管穿过 φ106 的刀轮，
+      // 本该报「刀轮缺中心孔」，却被报成「穿模 35mm」，于是真问题被引到「挪零件」上去。
+      const isShaftLike = (part) =>
+        part.shape === 'cylinder' ||
+        part.shape === 'rod' ||
+        part.shape === 'screw' ||
+        part.shape === 'worm' ||
+        part.shape === 'sleeve'
       function coaxialPair(a, b) {
         const disc = ROTARY.includes(a.shape) ? a : ROTARY.includes(b.shape) ? b : null
         const shaft = disc === a ? b : a
@@ -2379,10 +2387,180 @@ window.__ModuleLoader__.load({
         return { disc, shaft }
       }
     
+      /**
+       * 一件是不是整件埋在另一件里面。
+       *
+       * 为什么单靠「穿深」判断不行：一根轴穿过一个轮子，穿深可以报 30mm；
+       * 但机械上这根本不是撞——那是「轴在轮孔里」。反过来，两个 box 只叠了 0.8mm，
+       * 穿深很小，可那才是真的撞了。**穿深不是严重性**。
+       *
+       * 判据用分离轴定理的直接推论：逐根轴看两个投影区间的关系。
+       * 如果存在一根轴，让两个区间是「交叠」而不是「吞没」，那两件就是真的犬牙交错。
+       * 如果每根轴上都是「一个完全在另一个里面」，那这件就是整件埋在另一件里——
+       * 这种情形在装配里 99% 是套装（轴穿孔、轴承座装进支臂），不是干涉。
+       */
+      function nestingOf(a, b) {
+        const A = obbOf(a)
+        const B = obbOf(b)
+        const axes = [...A.a, ...B.a]
+        for (const u of A.a) {
+          for (const v of B.a) {
+            const c = crossNorm(u, v)
+            if (c) axes.push(c)
+          }
+        }
+        const d = [B.c[0] - A.c[0], B.c[1] - A.c[1], B.c[2] - A.c[2]]
+        let aInB = true
+        let bInA = true
+        for (const axis of axes) {
+          const ra = projectRadius(A, axis)
+          const rb = projectRadius(B, axis)
+          const dist = Math.abs(dot3(axis, d))
+          // 1e-6 的松弛：共面贴合的件在数值上会差最后几位，不该因此变成「交叠」。
+          if (!(ra + dist <= rb + 1e-6)) aInB = false
+          if (!(rb + dist <= ra + 1e-6)) bInA = false
+          if (!aInB && !bInA) return null
+        }
+        if (!aInB && !bInA) return null
+        return aInB ? { outer: b, inner: a } : { outer: a, inner: b }
+      }
+    
+      /** 一件身上最大的那个通孔直径；没有孔就是 0。判断「装不装得下」用。 */
+      function holeDiaOf(part) {
+        const holes = holesOf(part)
+        let best = 0
+        for (const hole of holes) best = Math.max(best, hole.radius * 2)
+        return best
+      }
+    
+      /** 一件的「薄」方向最小尺寸：判断是不是贴面接触用。 */
+      function thinnestOf(part) {
+        return Math.min(...part.extent)
+      }
+    
+      /**
+       * inner 是不是真的穿过 outer 那个指定的孔。
+       *
+       * 两个条件缺一不可：
+       *   1. 尺寸装得下（inner 的横向尺寸 <= 孔径）
+       *   2. 真的对上了：inner 的轴心线到 outer 孔心的距离 < 孔径半径
+       * 只判 1 会放过「偏着戳在实心处」的情形——形状对，位置错。
+       */
+      function fitsInHole(inner, outer, bore) {
+        if (!(bore > 0)) return false
+        const innerDia = Math.min(inner.extent[0], inner.extent[1])
+        if (innerDia > bore * 1.02) return false
+        // 找 outer 上那个最大的通孔，量 inner 的轴心线离它多远。
+        const holes = holesOf(outer)
+        let best = null
+        for (const hole of holes) {
+          if (!best || hole.radius * 2 > best.radius * 2) best = hole
+        }
+        if (!best) return false
+        const d = [inner.at[0] - best.c[0], inner.at[1] - best.c[1], inner.at[2] - best.c[2]]
+        const along = dot3(d, best.axis)
+        const perp = Math.hypot(
+          d[0] - best.axis[0] * along,
+          d[1] - best.axis[1] * along,
+          d[2] - best.axis[2] * along,
+        )
+        return perp <= best.radius + 1
+      }
+    
+      /**
+       * 两件体积重叠时，判断这更像「配合」还是「干涉」。
+       *
+       * 真实装配上几何重叠几百处，其中绝大多数是该重叠的。全报成 error，
+       * 摘要就变成「穿模 320」——用户看完只会觉得检查器在胡说，而那 4 条真断链被埋掉。
+       *
+       * 判为配合（fitlike）的四种情形，任一成立即可：
+       *   1. 同轴贯穿：两件轴共线，且至少一件又长又细（轴/套管穿轮孔）
+       *   2. 件套在孔里：一件的最大孔装得下另一件的横向尺寸
+       *   3. 面贴面：重叠深度远小于两件的厚度（焊在一起、压在一起）
+       *   4. 一方极薄：卡簧、垫片、挡圈这类，天生就是压在别人身上的
+       *
+       * 判据刻意保守：**拿不准就当配合**。漏报一处配合只是多看一眼，
+       * 漏报一处干涉是装不进去才发现；但把配合报成干涉的代价是几百条噪音埋掉真问题。
+       */
+      function contactOf(a, b, depth) {
+        const A = axisOfPart(a)
+        const B = axisOfPart(b)
+        const parallel = Math.abs(dot3(A, B))
+        const d = [b.at[0] - a.at[0], b.at[1] - a.at[1], b.at[2] - a.at[2]]
+        const along = dot3(d, A)
+        const perp = Math.hypot(d[0] - A[0] * along, d[1] - A[1] * along, d[2] - A[2] * along)
+        const extentA = Math.hypot(a.extent[0], a.extent[1]) / 2
+        const extentB = Math.hypot(b.extent[0], b.extent[1]) / 2
+    
+        // 1. 同轴贯穿：共线、至少一件是回转体、**而且真的穿在对方的孔里**。
+        //
+        // 最后那半句是关键，不能省。只判「同轴」会把两种真错判成配合：
+        //   ⌀26 的轴穿 ⌀10 的孔 —— 同轴，可它根本穿不过去，是硬挤
+        //   ⌀20 的轴偏心 40mm 戳在实心板上 —— 轴心线还平行，但早就偏出孔口了
+        // 所以这里要求：较小那件的直径 <= 较大那件孔口直径，并且偏心量小于孔径半径。
+        // 「孔口直径」取 holesOf 里最大的那个通孔；没有孔就是 0，自然不成立。
+        const ROTARY_LIKE = [...ROTARY, 'cylinder', 'rod', 'sleeve', 'worm', 'screw', 'cone', 'capsule', 'torus']
+        const turning = ROTARY_LIKE.includes(a.shape) || ROTARY_LIKE.includes(b.shape)
+        if (turning && parallel > 0.995 && perp < Math.min(extentA, extentB) * 0.35) {
+          // 谁是「穿进去的那个」：横向尺寸小的那件。
+          const diamA = Math.min(a.extent[0], a.extent[1])
+          const diamB = Math.min(b.extent[0], b.extent[1])
+          const thinOne = diamA <= diamB ? a : b
+          const thickOne = thinOne === a ? b : a
+          const thinDia = Math.min(thinOne.extent[0], thinOne.extent[1])
+          const bore = holeDiaOf(thickOne)
+          // 有孔、孔够大、轴线没偏出孔口 —— 三条都成立才算「轴在孔里」。
+          if (bore > 0 && thinDia <= bore * 1.02 && perp <= bore / 2) return 'fit'
+          // 外件的孔本来就装得下内件（也不是「没孔」）时同理。
+          const boreOther = holeDiaOf(thinOne)
+          const thickDia = Math.min(thickOne.extent[0], thickOne.extent[1])
+          if (boreOther > 0 && thickDia <= boreOther * 1.02 && perp <= boreOther / 2) return 'fit'
+          // 没有孔却整根穿过去 —— 那正是「缺内孔」，交给 coaxialPair/buried 去报。
+          // 返回 null 表示「这条判据没有结论」，让后面的嵌套检查继续走，
+          // 不要用 'clash' 提前下定论——那会跳过 buried，把「缺孔」报成「撞了」。
+          return null
+        }
+    
+        // 2. 件套在孔里：任一件的孔装得下另一件的横向尺寸。
+        //
+        // 这条只在「另一件真的穿过这个孔」时成立。光比直径不够：
+        // ⌀20 的轴偏心 40mm 戳在开着 ⌀26 孔的板上——直径明明装得下，
+        // 可它根本没从孔里过。所以再加一条「轴心线落在孔口内」。
+        const holeA = holeDiaOf(a)
+        const holeB = holeDiaOf(b)
+        if (holeA > 0 && fitsInHole(b, a, holeA)) return 'fit'
+        if (holeB > 0 && fitsInHole(a, b, holeB)) return 'fit'
+    
+        // 3. 面贴面：重叠深度远小于较薄那件的厚度——两件是贴着而不是插进去。
+        //
+        // 这条阈值要小心：两个一样大的 40mm 方块叠了 20mm，那是**真的各插进去一半**，
+        // 不是「贴着」。所以不能拿「最薄件的尺寸」当基准（那等于把 20/40 判成贴着），
+        // 而要拿「其中较小那件的**沿重叠方向的厚度**」来比，且要求真的只是一层皮。
+        const thin = Math.min(thinnestOf(a), thinnestOf(b))
+        if (thin > 0 && depth < Math.min(thin, 8) * 0.55) return 'fit'
+    
+        // 4. 一方极薄：卡簧、垫片、挡圈天生压在别人身上。
+        if (thinnestOf(a) <= 3 || thinnestOf(b) <= 3) return 'fit'
+    
+        return 'clash'
+      }
+    
+      /** 判为配合时给一句「它俩是怎么装在一起的」，帮用户把这层关系写进 board。 */
+      function whatFitsHint(a, b) {
+        const A = axisOfPart(a)
+        const B = axisOfPart(b)
+        if (Math.abs(dot3(A, B)) > 0.995) {
+          return `${labelOf(a)} 与 ${labelOf(b)} 同轴套装；要让它从「几何上撞着」变成「声明过的配合」，用 insert 记下彼此`
+        }
+        return `${labelOf(a)} 与 ${labelOf(b)} 贴在一起；如果它们本来就是一体或焊在一起，用 insert 声明，避免以后被当成穿模`
+      }
+    
       const boxes = parts.map((part) => ({ part, box: obbOf(part) })).filter((entry) => !entry.part.hidden)
     
       // ---- 穿模 ---------------------------------------------------------------
       const missingBore = []
+      const buried = []
+      const fits = []
       for (let i = 0; i < boxes.length; i += 1) {
         for (let j = i + 1; j < boxes.length; j += 1) {
           const a = boxes[i]
@@ -2408,10 +2586,62 @@ window.__ModuleLoader__.load({
             })
             continue
           }
+    
+          // ---- 分区：是「配合」还是「干涉」 -------------------------------------
+          //
+          // 一块真实装配上几何重叠有三百多处，而其中绝大多数是**该重叠的**：
+          // 轴穿过轮孔、销钉穿过销孔、卡簧卡进槽里、座体嵌在支臂里、两件贴面焊在一起。
+          // 全按 error 报，摘要就是「穿模 320」——用户看完只会觉得检查器在胡说。
+          //
+          // 所以按「有没有可能是配合」分为两类：
+          //   fitlike  同轴贯穿 / 一件的孔包住另一件 / 贴面接触 —— 报成 warn，且摘要里单列
+          //   clash    体积互相侵入且没有可解释的配合 —— 这才是 error
+          //
+          // 判据刻意保守：**拿不准就报 fitlike**。漏报一处配合的代价是「多看一眼」，
+          // 漏报一处干涉的代价是「装不进去才发现」，后者严重得多；反过来把配合报成干涉，
+          // 代价是几百条噪音把四条断链埋掉——这一轮修的就是这件事。
+          const relation = contactOf(a.part, b.part, depth)
+          if (relation === 'fit') {        fits.push({
+              code: 'fitlike',
+              level: 'warn',
+              parts: [a.part.id, b.part.id],
+              depth: round2(depth),
+              message: `${labelOf(a.part)} 与 ${labelOf(b.part)} 体积重叠 ${round2(depth)} mm`,
+              hint: whatFitsHint(a.part, b.part),
+            })
+            continue
+          }
+    
+          // ---- 整件埋在另一件里：外件有孔就是配合，没孔才是缺特征 -----------------
+          //
+          // 这一条针对「刀轮和进料套管同轴、套管整根埋在刀轮里」「轴承座装进支臂」这类：
+          // 包围盒上重叠几十毫米，机械上却是配合。真按穿模去挪零件，板子会越改越错。
+          const nesting = nestingOf(a.part, b.part)
+          if (nesting) {
+            const hole = holeDiaOf(nesting.outer)
+            const innerDia = Math.min(nesting.inner.extent[0], nesting.inner.extent[1]) || 0
+            // 外件的孔装得下内件 = 正常的轴孔配合，一条都不报。
+            if (hole >= innerDia * 0.9) continue
+            buried.push({
+              code: 'buried',
+              level: 'warn',
+              parts: [nesting.inner.id, nesting.outer.id],
+              depth: round2(depth),
+              message: hole
+                ? `${labelOf(nesting.inner)} 整件埋在 ${labelOf(nesting.outer)} 里，但外件的孔 ⌀${Math.round(hole)} 装不下 ⌀${Math.round(innerDia)}`
+                : `${labelOf(nesting.inner)} 整件埋在 ${labelOf(nesting.outer)} 实体里（外件没有孔）`,
+              hint: hole
+                ? `把 ${nesting.outer.id} 的孔放大到至少 ⌀${Math.round(innerDia)}，或者给这两件补 insert 声明压配`
+                : `给 ${nesting.outer.id} 加 features:[{kind:"bore", dia:${Math.round(innerDia)}}]，或者它们本来就是一体——那就用 insert 声明`,
+            })
+            continue
+          }
+    
           issues.push({
             code: 'clash',
             level: 'error',
             parts: [a.part.id, b.part.id],
+            depth: round2(depth),
             message: `${labelOf(a.part)} 与 ${labelOf(b.part)} 穿模约 ${round2(depth)} mm`,
             hint: '要么挪开（给 at / place），要么它们本来就该配合——那就用 insert 或 links 声明关系',
           })
@@ -2619,18 +2849,61 @@ window.__ModuleLoader__.load({
         })
       }
     
-      // 缺内孔那条排在最前面：它比「挪开」更接近真问题，也最容易改。
-      const all = missingBore.concat(issues)
+      // ---- 汇总与排序 ---------------------------------------------------------
+      //
+      // 排序这件事比多查一类问题更重要。真实板子上穿模几百条，断链四条；
+      // 按发现顺序排，前 400 条全是穿模，那 4 条要翻到底才看得到——
+      // 而用户和模型真正要先知道的恰恰是「这条链为什么不动」。
+      //
+      // 顺序的依据是「改起来值不值」：
+      //   error 且属于传动链路的（mesh / drive / axis）—— 一条就能让整机不转，先看
+      //   error 其它（clash / fit）—— 装错了，但通常只影响局部
+      //   warn（bore / buried）—— 缺特征，补一条 features 就好
+      // 同类内部按「影响大小」排：穿模按深度从深到浅（深的一定要先处理），
+      // 其余按零件在板上的顺序（保持稳定，同一版板每次报同一个顺序）。
+      const CHAIN_CODES = new Set(['mesh', 'drive', 'axis'])
+      const LEVEL_RANK = { error: 0, warn: 1, info: 2 }
+      const order = new Map(parts.map((part, index) => [part.id, index]))
+      const rankOf = (issue) => {
+        if (issue.level === 'error' && CHAIN_CODES.has(issue.code)) return 0
+        if (issue.level === 'error') return 1
+        if (issue.level === 'warn') return 2
+        return 3
+      }
+      const firstIndex = (issue) => {
+        const ids = Array.isArray(issue.parts) ? issue.parts : []
+        let best = Number.MAX_SAFE_INTEGER
+        for (const id of ids) {
+          const index = order.get(id)
+          if (index !== undefined && index < best) best = index
+        }
+        return best
+      }
+      const all = missingBore.concat(buried, fits, issues)
+      all.sort((x, y) => {
+        const rank = rankOf(x) - rankOf(y)
+        if (rank !== 0) return rank
+        // 穿模按深度：深的是真问题，浅的常常是刚好蹭到。
+        const dx = finiteNumber(x.depth) ? x.depth : 0
+        const dy = finiteNumber(y.depth) ? y.depth : 0
+        if (dx !== dy) return dy - dx
+        return firstIndex(x) - firstIndex(y)
+      })
       const tally = (code) => all.filter((issue) => issue.code === code).length
       const counts = {
         parts: parts.length,
         bore: tally('bore'),
+        buried: tally('buried'),
+        fitlike: tally('fitlike'),
         clash: tally('clash'),
         tilt: tally('tilt'),
         axis: tally('axis'),
         fit: tally('fit'),
         drive: tally('drive'),
         mesh: tally('mesh'),
+        // 要改的总数：warn 级里有几条是「补个特征」而不是「挪零件」，
+        // 摘要里分开报，用户才知道这版是「装歪了」还是「还没细化」。
+        errors: all.filter((issue) => issue.level === 'error').length,
       }
       return { ok: true, counts, issues: all }
     }

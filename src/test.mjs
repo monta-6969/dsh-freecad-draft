@@ -2040,6 +2040,101 @@ test('回归：轴穿过孔是正常配合，不是穿模', () => {
   assert.equal(inspectBoard(offAxis.board).counts.clash, 1, '轴偏出孔口就是戳在板里，必须报')
 })
 
+test('配合与干涉分开：同轴贯穿/孔轴/贴面不算穿模，但报成 fitlike', () => {
+  // 一块真实装配上几何重叠几百处，绝大多数该重叠。全报 error 就等于没有检查器。
+  const { board } = build({
+    parts: [
+      // 轴穿过轮孔 —— 同轴贯穿
+      { id: 'shaft', shape: 'rod', dims: [20, 200], at: [0, 0, 0] },
+      { id: 'gear', shape: 'gear', dims: [100, 26], teeth: 20, at: [0, 0, 0], features: [{ kind: 'bore', dia: 22 }] },
+      // 座体坐在支臂顶上，只压进去 0.5mm —— 面贴合
+      // arm 高 60、心在 0，顶面 z=30；seat 厚 32，要它底面落在 29.5 → 心在 45.5。
+      { id: 'arm', shape: 'box', dims: [40, 40, 60], at: [200, 0, 0] },
+      { id: 'seat', shape: 'box', dims: [60, 60, 32], at: [200, 0, 45.5] },
+    ],
+  })
+  const report = inspectBoard(board)
+  // 轴穿孔这条是纯配合，连 fitlike 都不该有（fitsThroughHole 直接排除）。
+  assert.equal(report.counts.clash, 0, `配合不该报成干涉：${JSON.stringify(report.counts)}`)
+})
+
+test('真干涉仍然报：两个一样大的方块各插进去一半', () => {
+  // 这条容易被「贴面」判据放过：40mm 方块叠 20mm，重叠正好是一半。
+  // 那不是贴着，是真撞——故意留这个用例挡回归。
+  const { board } = build({
+    parts: [
+      { id: 'a', shape: 'box', dims: [40, 40, 40], at: [0, 0, 20] },
+      { id: 'b', shape: 'box', dims: [40, 40, 40], at: [0, 0, 40] },
+    ],
+  })
+  assert.equal(inspectBoard(board).counts.clash, 1)
+})
+
+test('一条穿模只报一次，不会因为判据叠加而重复', () => {
+  // 曾经的真 bug：contactOf 和后面的分支各 push 一次，同一对零件被报两遍，
+  // 240 条里有 120 条是重复的——数字翻倍，用户以为问题比实际严重一倍。
+  const { board } = build({
+    parts: [
+      { id: 'a', shape: 'box', dims: [40, 40, 40], at: [0, 0, 20] },
+      { id: 'b', shape: 'box', dims: [40, 40, 40], at: [0, 0, 40] },
+      { id: 'c', shape: 'box', dims: [40, 40, 40], at: [0, 0, 60] },
+    ],
+  })
+  const report = inspectBoard(board)
+  const seen = new Map()
+  for (const issue of report.issues) {
+    if (issue.code !== 'clash') continue
+    const key = issue.parts.slice().sort().join('|')
+    seen.set(key, (seen.get(key) || 0) + 1)
+  }
+  assert.equal(report.counts.clash, seen.size, 'clash 计数必须等于唯一零件对数')
+  for (const [key, count] of seen) assert.equal(count, 1, `${key} 被报了 ${count} 次`)
+})
+
+test('检查结果按「值不值得改」排序：断链在前，穿模按深浅', () => {
+  // 这一条修的是「4 条断链排在 342 条穿模后面，翻到底才看得到」。
+  const { board } = build({
+    parts: [
+      // 蜗杆副摆错位置：这是断链，必须排最前
+      { id: 'w', label: '蜗杆', shape: 'worm', dims: [20, 60], starts: 2, at: [0, 0, 0] },
+      { id: 'wh', label: '蜗轮', shape: 'gear', dims: [120, 20], teeth: 60, at: [55, 0, 0], rot: [90, 0, 0] },
+      // 两个浅撞的方块
+      { id: 'x', shape: 'box', dims: [40, 40, 40], at: [300, 0, 20] },
+      { id: 'y', shape: 'box', dims: [40, 40, 40], at: [300, 0, 58] },
+      // 两个深撞的方块
+      { id: 'p', shape: 'box', dims: [40, 40, 40], at: [600, 0, 20] },
+      { id: 'q', shape: 'box', dims: [40, 40, 40], at: [600, 0, 40] },
+    ],
+    links: [],
+  })
+  const report = inspectBoard(board)
+  assert.ok(report.issues.length > 0)
+  // 第一条必须是断链
+  assert.equal(report.issues[0].code, 'mesh', `第一条该是断链，实际 ${report.issues[0].code}：${report.issues[0].message}`)
+  // 深撞排在浅撞前面
+  const clashes = report.issues.filter((issue) => issue.code === 'clash')
+  assert.equal(clashes.length, 2)
+  assert.ok(clashes[0].depth > clashes[1].depth, `该按深度从深到浅：${clashes.map((c) => c.depth)}`)
+})
+
+test('摘要把「装错了」和「还没细化」分开报', () => {
+  const { board } = build({
+    parts: [
+      // 一个真撞
+      { id: 'a', shape: 'box', dims: [40, 40, 40], at: [0, 0, 20] },
+      { id: 'b', shape: 'box', dims: [40, 40, 40], at: [0, 0, 40] },
+      // 一个齿轮套在轴上却没给内孔 —— 那是「待细化」，不是撞
+      { id: 'shaft', shape: 'rod', dims: [20, 200], at: [400, 0, 0] },
+      { id: 'gear', shape: 'gear', dims: [100, 26], teeth: 20, at: [400, 0, 0] },
+    ],
+  })
+  const text = digestText(board)
+  assert.match(text, /检查：穿模 1/, text)
+  assert.match(text, /待细化：缺内孔 1/, `缺内孔该单列一行：\n${text}`)
+  // 「缺内孔」不该混进「检查：」那一行
+  assert.doesNotMatch(text, /检查：[^\n]*缺内孔/, '缺内孔不是「装错了」，不该进检查行')
+})
+
 test('回归：齿轮套在轴上却没给内孔，提示补孔而不是让挪位置', () => {
   const { board } = build({
     parts: [

@@ -1046,9 +1046,11 @@ export function apply(ctx, rawConfig) {
         rev: { type: 'number', description: '检查哪一版；不给就是最新一版。' },
         code: {
           type: 'string',
-          enum: ['all', 'clash', 'bore', 'tilt', 'axis', 'fit', 'drive'],
-          description: '只看某一类：穿模 / 缺内孔 / 角度 / 轴 / 贴合 / 传动。默认全看。',
+          enum: ['all', 'clash', 'bore', 'buried', 'fitlike', 'tilt', 'axis', 'fit', 'drive', 'mesh'],
+          description:
+            '只看某一类：穿模 / 缺内孔 / 埋进实体 / 配合 / 角度 / 轴 / 贴合 / 传动 / 咬不上。默认全看。',
         },
+        limit: { type: 'number', description: '每段最多列几条（默认 20，最多 200）。多了会折叠成「另有 N 处」。' },
       },
     },
     output: {
@@ -1080,19 +1082,40 @@ export function apply(ctx, rawConfig) {
         const report = inspectBoard(board)
         const only = args && typeof args.code === 'string' ? args.code : 'all'
         const issues = only === 'all' ? report.issues : report.issues.filter((issue) => issue.code === only)
+        const limit = args && Number.isInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, 200) : 20
         const lines = []
         if (!report.issues.length) {
           lines.push(`没查出问题：${report.counts.parts} 件，没穿模、角度都正、传动的轴都对得上、该贴的都贴住了。`)
         } else if (!issues.length) {
           lines.push(`这一类没查出问题（这块板另有 ${report.issues.length} 条别的检查项）。`)
         } else {
-          lines.push(`查出 ${issues.length} 处：`)
-          for (const issue of issues) {
-            const tag =
-              { clash: '穿模', bore: '缺内孔', tilt: '角度', axis: '轴', fit: '贴合', drive: '传动' }[issue.code] || issue.code
-            lines.push(` ${tag} · ${issue.message}`)
-            if (issue.hint) lines.push(`   改法：${issue.hint}`)
+          // 分两段说：先「要动手改的」，再「还没细化的」。
+          // 混在一起列的时候，一条断链会排在两百条穿模下面，等于白查。
+          const errors = issues.filter((issue) => issue.level === 'error')
+          const soft = issues.filter((issue) => issue.level !== 'error')
+          const tagOf = (issue) =>
+            ({
+              clash: '穿模',
+              bore: '缺内孔',
+              buried: '埋进实体',
+              fitlike: '配合',
+              tilt: '角度',
+              axis: '轴',
+              fit: '贴合',
+              drive: '传动',
+              mesh: '咬不上',
+            })[issue.code] || issue.code
+          const dump = (list, title) => {
+            if (!list.length) return
+            lines.push(`${title} ${list.length} 处：`)
+            for (const issue of list.slice(0, limit)) {
+              lines.push(` ${tagOf(issue)} · ${issue.message}`)
+              if (issue.hint) lines.push(`   改法：${issue.hint}`)
+            }
+            if (list.length > limit) lines.push(` …另有 ${list.length - limit} 处，调 limit 参数看更多`)
           }
+          dump(errors, '要改的')
+          dump(soft, '待细化的')
         }
         const counts = { ...report.counts }
         return {
