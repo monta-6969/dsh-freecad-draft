@@ -835,12 +835,13 @@ export function digestText(board, paths) {
   }
   // 缺特征那一类单独一行：它们是「还没细化」，不是「装错了」，
   // 和上面那行混在一起，用户分不清这版到底是画歪了还是没画完。
-  const unfinished = (tally.bore || 0) + (tally.buried || 0)
+  const unfinished = (tally.bore || 0) + (tally.buried || 0) + (tally.fasten || 0)
   if (unfinished > 0) {
     const bits = []
     if (tally.bore) bits.push(`缺内孔 ${tally.bore}`)
     if (tally.buried) bits.push(`埋进实体 ${tally.buried}`)
-    lines.push(`待细化：${bits.join(' · ')} —— 补 features 或 insert，不是撞了`)
+    if (tally.fasten) bits.push(`螺孔空着 ${tally.fasten}`)
+    lines.push(`待细化：${bits.join(' · ')} —— 补 features / insert / 螺钉，不是撞了`)
   }
   // 配合那种也不进「检查：」，但要说一句，否则用户会以为检查器漏看了：
   // 真实装配上几十上百处重叠本来就是轴穿孔、面贴合。

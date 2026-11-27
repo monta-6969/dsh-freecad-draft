@@ -5406,3 +5406,71 @@ test('自评：鼓包不会崩——零件数、材料、links 全缺也能算',
   assert.ok(value.next.length > 0)
 })
 }
+
+
+// ---- 紧固件对位（螺孔 ↔ 螺钉）-----------------------------
+{
+function fastenSpec(extra) {
+  return normalize({
+    parts: [
+      { id: 'plate', shape: 'box', dims: [100, 100, 10], at: [0, 0, 0], features: [{ kind: 'tap', spec: 'M6', at: [0, 0] }] },
+      ...extra,
+    ],
+  })
+}
+
+test('紧固件：画了 M6 的孔却一颗螺钉都没装 → 报 fasten', () => {
+  const result = fastenSpec([])
+  assert.equal(result.ok, true)
+  const report = inspectBoard(result.board)
+  assert.equal(report.counts.fasten, 1, '一个空螺孔应当计一处')
+  const issue = report.issues.find((item) => item.code === 'fasten')
+  assert.ok(issue, '应当有一条 fasten')
+  assert.match(issue.message, /M6/, `没说出螺孔规格：${issue.message}`)
+})
+
+test('紧固件：装了 M6 螺钉就清掉', () => {
+  const result = fastenSpec([{ id: 'screw', shape: 'bolt', dims: [6, 20, 6], at: [0, 0, 5] }])
+  assert.equal(result.ok, true)
+  assert.equal(inspectBoard(result.board).counts.fasten, 0)
+})
+
+test('紧固件：M8 拧进 M6 的孔不算配上', () => {
+  // 差 2mm 肉眼看不出来，但装配上就是装不进去——所以按公称直径判，不按「差不多」。
+  const result = fastenSpec([{ id: 'screw', shape: 'bolt', dims: [8, 20, 8], at: [0, 0, 5] }])
+  assert.equal(result.ok, true)
+  assert.equal(inspectBoard(result.board).counts.fasten, 1, 'M8 不该被当成配上了 M6')
+})
+
+test('紧固件：螺钉偏出孔口 50mm 不算装上', () => {
+  // 直径对、位置错：只比直径会放过这一种。
+  const result = fastenSpec([{ id: 'screw', shape: 'bolt', dims: [6, 20, 6], at: [50, 0, 5] }])
+  assert.equal(result.ok, true)
+  assert.equal(inspectBoard(result.board).counts.fasten, 1)
+})
+
+test('紧固件：用底孔直径去配螺钉永远是错的（M6 底孔是 ⌀5）', () => {
+  // 回归：feature.dia 存的是**底孔**（公称 − 螺距），拿它去配螺钉，每个孔都对不上。
+  const result = fastenSpec([])
+  const feature = result.board.parts[0].features[0]
+  assert.equal(feature.dia, 5, 'M6 的底孔应当是 ⌀5')
+  assert.equal(feature.spec, 'M6')
+  // 而配对的公称直径是 6：只有 ⌀5 的螺钉不该被认成配上了
+  const wrong = fastenSpec([{ id: 'screw', shape: 'bolt', dims: [5, 20, 5], at: [0, 0, 5] }])
+  assert.equal(inspectBoard(wrong.board).counts.fasten, 1, '⌀5 的螺钉不该配上 M6 的孔')
+})
+
+test('紧固件：螺孔空着会进摘要的「待细化」，但不算 error', () => {
+  const result = fastenSpec([])
+  const digest = digestText(result.board, null)
+  assert.match(digest, /螺孔空着/, `摘要没提螺孔空着：${digest.split('\n').filter((l) => l.includes('待细化')).join('')}`)
+  assert.equal(inspectBoard(result.board).counts.errors, 0, '螺孔空着是没装完，不是装错了')
+})
+
+test('紧固件：空螺孔把自评推进「现实化」', () => {
+  const result = fastenSpec([])
+  const value = assess(result.board)
+  assert.equal(value.stage.key, 'realize', `应当进现实化，实际 ${value.stage.key}：${value.next}`)
+  assert.match(value.next, /M6/, `下一步没说清配多大的螺钉：${value.next}`)
+})
+}

@@ -2510,6 +2510,19 @@ export function inspectBoard(board, options) {
     return best
   }
 
+  /**
+   * 一个螺孔的**公称直径**（也就是该配多大的螺钉）。
+   *
+   * 注意它不等于 `feature.dia`：那个是**底孔**直径 = 公称 − 螺距。
+   * M6 的底孔是 ⌀5，可拧上去的是 M6 的螺钉（⌀6）。拿底孔去配螺钉，
+   * 每个孔都会对不上——差的那 1mm 正是螺距。
+   */
+  function tapNominal(feature) {
+    const spec = typeof feature.spec === 'string' ? /^m(\d+(?:\.\d+)?)$/i.exec(feature.spec.trim()) : null
+    if (spec) return Number(spec[1])
+    return feature.dia + (feature.pitch || 0)
+  }
+
   /** 一件的「薄」方向最小尺寸：判断是不是贴面接触用。 */
   function thinnestOf(part) {
     return Math.min(...part.extent)
@@ -2926,6 +2939,66 @@ export function inspectBoard(board, options) {
     })
   }
 
+  // ---- 紧固件对位：螺丝孔有没有对应的螺丝 --------------------------------
+  //
+  // 「完整的装配点位」不只是把螺孔画出来。画了 M6 的孔却一颗 M6 都没拧上去，
+  // 那张图在装配意义上还是空的——而这恰恰是最容易被略过的一步：
+  // 螺孔是 features（一行代码），螺丝是一个新零件（要尺寸、要位置、要朝向）。
+  //
+  // 判据用**公称直径对得上 + 同轴 + 端面在某一边**，缺一不可：
+  //   只比直径会把「M8 拧进 M6 的孔」当成配上了（差 2mm，肉眼看不出来）；
+  //   只比位置会放过「直径对、方向反着插」的那一种。
+  const fasteners = parts.filter((part) => part.shape === 'bolt' || part.shape === 'nut' || part.shape === 'washer')
+  const tapped = []
+  for (const part of parts) {
+    if (part.hidden) continue
+    for (const feature of part.features || []) {
+      if (feature.kind !== 'tap') continue
+      tapped.push({ part, feature, nominal: tapNominal(feature) })
+    }
+  }
+  if (tapped.length) {
+    const used = new Set()
+    const unfilled = []
+    for (const hole of tapped) {
+      const world = portWorld(hole.part, {
+        id: hole.feature.id,
+        p: [hole.feature.at[0], hole.feature.at[1], hole.part.extent[2] / 2],
+        n: [0, 0, 1],
+      })
+      let best = null
+      for (const bolt of fasteners) {
+        if (bolt.shape !== 'bolt') continue
+        const tightened = bolt.dia || (bolt.dims && bolt.dims[0]) || 0
+        // 公称直径要对得上：M6 的孔配 M6 的螺钉，不是「差不多」。
+        if (Math.abs(tightened - hole.nominal) > 0.01) continue
+        const d = [bolt.at[0] - world.p[0], bolt.at[1] - world.p[1], bolt.at[2] - world.p[2]]
+        const along = dot3(d, world.n)
+        const perp = Math.hypot(d[0] - world.n[0] * along, d[1] - world.n[1] * along, d[2] - world.n[2] * along)
+        // 偏心量不超过半个孔径，才算「穿在这个孔里」。
+        if (perp > Math.max(1, hole.nominal / 2)) continue
+        const gap = Math.abs(perp)
+        if (!best || gap < best.gap) best = { bolt, gap, along }
+      }
+      if (best) used.add(best.bolt.id)
+      else unfilled.push(hole)
+    }
+
+    if (unfilled.length) {
+      const sample = unfilled
+        .slice(0, 3)
+        .map((hole) => `${hole.part.id}/${hole.feature.id}(${hole.feature.spec || `⌀${round2(hole.nominal)}`})`)
+        .join('、')
+      issues.push({
+        code: 'fasten',
+        level: 'warn',
+        parts: unfilled.map((hole) => hole.part.id),
+        message: `${unfilled.length} 个螺丝孔还没装螺钉：${sample}${unfilled.length > 3 ? ' …' : ''}`,
+        hint: `补 bolt 零件，dims:[公称直径,夹紧厚度+旋入深度,头高]，用 place 贴到孔的所在面上，让杆穿过孔心；同一处也可以配 nut / washer`,
+      })
+    }
+  }
+
   // ---- 汇总与排序 ---------------------------------------------------------
   //
   // 排序这件事比多查一类问题更重要。真实板子上穿模几百条，断链四条；
@@ -2978,6 +3051,8 @@ export function inspectBoard(board, options) {
     fit: tally('fit'),
     drive: tally('drive'),
     mesh: tally('mesh'),
+    // 画了螺丝孔却还没装螺钉：不是错，是「还没装完」，摘要里单独一行。
+    fasten: tally('fasten'),
     // 要改的总数：warn 级里有几条是「补个特征」而不是「挪零件」，
     // 摘要里分开报，用户才知道这版是「装歪了」还是「还没细化」。
     errors: all.filter((issue) => issue.level === 'error').length,

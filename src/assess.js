@@ -87,6 +87,10 @@ export function stageOf(board, report, sim) {
   // 等于把唯一一条真问题盖掉了。
   if ((counts.bore || 0) > 0) return STAGES[3]
 
+  // 空着的螺孔同理：它已经是「这颗孔该拧什么尺寸的螺钉」这么具体的事了，
+  // 跟板子上有 1 件还是 100 件无关。
+  if ((counts.fasten || 0) > 0) return STAGES[5]
+
   // 摆形状：件数太少，或者全都是没关系的自由件（第一版）
   if (parts.length < 3) return STAGES[0]
 
@@ -100,9 +104,10 @@ export function stageOf(board, report, sim) {
   // 严格检查：还有 error
   if (hardErrors > 0) return STAGES[4]
 
-  // 现实化：装得上但没紧固件
+  // 现实化：装得上但没紧固件，或者画了螺孔却一颗螺钉都没装
   const fasteners = parts.filter((part) => ['bolt', 'nut', 'washer'].includes(part.shape)).length
   const frames = parts.filter((part) => ['yoke', 'bracket'].includes(part.shape)).length
+  if ((counts.fasten || 0) > 0) return STAGES[5]
   if (parts.length >= 8 && fasteners === 0) return STAGES[5]
   if (parts.length >= 12 && frames === 0 && fasteners === 0) return STAGES[5]
 
@@ -192,8 +197,16 @@ export function assess(board) {
       reasons.push(`传动副 ${mechsOf(board).length} 处，未接端口 ${brief.length} 个`)
     }
   } else if (stage.key === 'realize') {
-    next = '补紧固件：机架上的安装点写 features:[{kind:"tap", spec:"M6", at:[x,y]}]，配 bolt/nut/washer；轴端支座用 yoke，L 形支架用 bracket'
-    reasons.push('板子已经装得上，但一颗螺钉都没有——现实里这装不起来')
+    if ((counts.fasten || 0) > 0) {
+      const missing = report.issues.filter((issue) => issue.code === 'fasten')[0]
+      next = missing
+        ? `${missing.message}。${missing.hint}`
+        : '补螺钉：给每个螺孔配 bolt，dims:[公称直径,夹紧厚度+旋入深度,头高]'
+      reasons.push(`画了螺丝孔却没装螺钉 ${counts.fasten} 处——这是装配意义上还没装完，不是装错了`)
+    } else {
+      next = '补紧固件：机架上的安装点写 features:[{kind:"tap", spec:"M6", at:[x,y]}]，配 bolt/nut/washer；轴端支座用 yoke，L 形支架用 bracket'
+      reasons.push('板子已经装得上，但一颗螺钉都没有——现实里这装不起来')
+    }
   } else if (stage.key === 'verify' && sim) {
     if (sim.unreached.length) {
       next = `把 ${sim.unreached.slice(0, 3).join('、')} 接进传动链——它们在转的件里，但被带不动`
