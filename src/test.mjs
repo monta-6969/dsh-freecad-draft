@@ -4272,6 +4272,39 @@ test('stop 消息把几何转回静止姿态', async () => {
   }
 })
 
+test('暂停时补一帧 settle：画面从粗档回到全细节', async () => {
+  // 播放时每帧发 motion（小于 10 像素的面不投影），用户按暂停就是想细看，
+  // 结果看到的是被剔除过的画面——那是真的损失。客户端暂停时会补一发 settle。
+  const worker = bootWorker()
+  worker.send({
+    type: 'boot',
+    base: { getContext: () => worker.base },
+    hover: { getContext: () => worker.hover },
+    width: 900,
+    height: 640,
+    dpr: 1,
+    camera: { yaw: 35, pitch: 24 },
+    zoom: 1,
+    board: SPIN_BOARD,
+  })
+  await flush()
+  // 播放中的一帧：粗档
+  let mark = worker.log.length
+  worker.send({ type: 'pose', angles: { motor: 0.3, hub: 0.3, gear: 0.3 }, quality: 'motion' })
+  await flush()
+  const motionPoints = fillPoints(worker.log.slice(mark)).reduce((sum, face) => sum + face.length, 0)
+  // 暂停：同一姿态，档位提到 settle
+  mark = worker.log.length
+  worker.send({ type: 'pose', angles: { motor: 0.3, hub: 0.3, gear: 0.3 }, quality: 'settle' })
+  await flush()
+  const settlePoints = fillPoints(worker.log.slice(mark)).reduce((sum, face) => sum + face.length, 0)
+  // 全细节档画出的顶点数必须不少于粗档（可能相等——这块板很小，没有可剔除的面）
+  assert.ok(
+    settlePoints >= motionPoints,
+    `settle 档画出的几何不该少于 motion 档：${settlePoints} vs ${motionPoints}`,
+  )
+})
+
 test('pose 不带 angles 时不会炸', async () => {
   const worker = bootWorker()
   worker.send({

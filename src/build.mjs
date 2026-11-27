@@ -168,8 +168,11 @@ self.onmessage = (event) => {
     // 主线程算好了这一帧每件转多少度，送过来画。
     case 'pose': {
       state.angles = msg.angles || null
+      // 照客户端说的档位画。谁发什么就画什么，不在这里猜状态：
+      // 播放时客户端每帧发 motion，暂停后补一帧 settle，
+      // 之后客户端不再发 pose，普通重绘走 view（档位由拖动状态决定）。
       if (msg.quality) state.quality = msg.quality
-      // 动画帧不做合并：合并了就是掉帧。
+      // 动画帧不做合并：合并了就是掉帧。暂停补帧那一发也走这里（只一帧，几十毫秒可接受）。
       workerPaint()
       break
     }

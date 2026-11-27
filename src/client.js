@@ -7361,14 +7361,29 @@ window.__ModuleLoader__.load({
         if (!anim || anim.playable === false) return undefined
         let last = 0
         let stop = false
+        // 暂停时是不是已经补过高清帧。播放→暂停只该补一次；补完再补就是每帧 80ms 白烧。
+        let settled = false
         const step = (now) => {
           if (stop) return
           animRafRef.current = window.requestAnimationFrame(step)
           const current = animRef.current
           if (!current || !current.playing) {
+            // 暂停了。这一帧的几何还停在「粗档」上（播放时一直用 motion：小于 10 像素的
+            // 面直接不投影）。用户按暂停就是想细看，结果看到的是被剔除过的画面——
+            // 那是**真的损失**，不是「看不见所以无所谓」。所以暂停后补一帧 settle 全细节，
+            // 只补一次，之后的普通重绘会走 settle 档本身。
+            if (!settled && current && animRef.current) {
+              settled = true
+              const target = workerRef.current
+              if (target) {
+                // 角度不变，只把 quality 提上去：几何已经在原位，不必再推进时间。
+                target.postMessage({ type: 'pose', angles: advanceAngles(current, 0), quality: 'settle' })
+              }
+            }
             last = now
             return
           }
+          settled = false
           const dt = last ? Math.min(0.05, (now - last) / 1000) : 0
           last = now
           const angles = advanceAngles(current, dt)
