@@ -263,6 +263,7 @@ import {
   inspectBoard,
   LEVEL_LABEL,
   linkReport,
+  driveText,
   mechText,
   mechsOf,
   roleCounts,
@@ -771,6 +772,9 @@ export function digestText(board, paths) {
       .filter(Boolean)
       .join('、')
     lines.push(`传动：${text}${mechs.length > 6 ? ' …' : ''}`)
+    // 给了转速的那一件是源，这条线上一转，下游每一件的转速和转向都是算出来的。
+    const drive = driveText(board)
+    if (drive) lines.push(`转速：${drive}`)
   }
 
   if (report.open.length) {
@@ -793,7 +797,7 @@ export function digestText(board, paths) {
   // 模型不用专门调一次 draft_check 才知道自己画歪了。
   const checked = inspectBoard(board)
   const tally = checked.counts
-  const total = tally.clash + tally.tilt + tally.axis + tally.fit + tally.bore
+  const total = tally.clash + tally.tilt + tally.axis + tally.fit + tally.bore + (tally.drive || 0)
   if (total > 0) {
     const bits = []
     if (tally.clash) bits.push(`穿模 ${tally.clash}`)
@@ -801,6 +805,7 @@ export function digestText(board, paths) {
     if (tally.tilt) bits.push(`角度 ${tally.tilt}`)
     if (tally.axis) bits.push(`轴不平行 ${tally.axis}`)
     if (tally.fit) bits.push(`没贴住 ${tally.fit}`)
+    if (tally.drive) bits.push(`传动对不上 ${tally.drive}`)
     lines.push(`检查：${bits.join(' · ')} —— 详细调 draft_check`)
     // 头两条直接给出来：多数时候看这两条就能改完。
     for (const issue of checked.issues.slice(0, 2)) lines.push(` · ${issue.message}`)

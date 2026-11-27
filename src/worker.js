@@ -1218,6 +1218,11 @@ function normalize(input, options) {
       insert,
       place: placeSpec,
       oblique: raw.oblique === true,
+      // 转速（rpm）：正数 = 绕自身轴按右手定则正转。写了它就是这一路传动的「源」，
+      // 下游每一件的转速、转向都由齿数/直径比算出来，不是一行文字。
+      spin: finiteNumber(raw.spin) && raw.spin !== 0 ? round2(raw.spin) : undefined,
+      // 螺旋方向：只影响蜗杆传出去的正反转，不改外形（渲染那圈旋向是示意）。
+      hand: shape === 'worm' || shape === 'screw' ? (raw.hand === 'left' ? 'left' : 'right') : undefined,
       rotGiven: raw.rot !== undefined,
       // 这一件的尺寸原本是算式：存着它，下一版改 params 才能整块跟着变。
       expr: raw.expr && typeof raw.expr === 'object' && Object.keys(raw.expr).length ? raw.expr : undefined,
@@ -2462,6 +2467,20 @@ function inspectBoard(board, options) {
     }
   }
 
+  // ---- 传动链的转速与转向 ------------------------------------------------
+  // 传动比不是一句「i 1.5」的注释：给了 spin 之后每一件的转速、转向都由它算出来。
+  // 一个件被两条路带动、算出来不同的转速 = 过约束（多半是齿数配错或链路重复声明）。
+  const drive = spinsOf(board)
+  for (const loop of drive.loops) {
+    issues.push({
+      code: 'drive',
+      level: 'error',
+      parts: loop.parts,
+      message: loop.message,
+      hint: '同一条传动链从两头算过来必须一致；齿数/直径比配错，或者同一对零件被声明了两次不同关系的传动副',
+    })
+  }
+
   // 缺内孔那条排在最前面：它比「挪开」更接近真问题，也最容易改。
   const all = missingBore.concat(issues)
   const tally = (code) => all.filter((issue) => issue.code === code).length
@@ -2472,6 +2491,7 @@ function inspectBoard(board, options) {
     tilt: tally('tilt'),
     axis: tally('axis'),
     fit: tally('fit'),
+    drive: tally('drive'),
   }
   return { ok: true, counts, issues: all }
 }
@@ -3992,11 +4012,13 @@ function solveWorm(pair, byId) {
     wheel.axisSolved = true
   }
 
-  // 蜗杆是基准；蜗轮摆到中心距上。方向沿用上一版记下的方位，没有就挑一个水平方向——
+  // 蜗杆是基准；蜗轮摆到中心距上。方向必须是**两轴公垂线**方向——
   // 蜗杆横放（轴沿 −Y）时，蜗轮该往水平面里摆开，不能挑到竖直方向上去，
   // 否则蜗轮会悬在蜗杆正上方、看着像两件不相干的东西。默认取 +X，与自动排布同向。
+  const cross = crossNorm(wormAxis, wheelAxis)
   const guess =
     pair.side ||
+    cross ||
     crossNorm(wormAxis, [0, 0, 1]) ||
     crossNorm(wormAxis, [1, 0, 0]) ||
     crossNorm(wormAxis, [0, 1, 0]) ||
@@ -4083,6 +4105,202 @@ function mechText(mech, parts) {
   }
   if (mech.kind === 'rack') return `齿条 ${name(a)}×${name(b)}`
   return `蜗杆 ${name(a)}×${name(b)}`
+}
+
+// ---------------------------------------------------------------------------
+// 转速与转向：传动比不该只是摘要里的一行字
+// ---------------------------------------------------------------------------
+//
+// 给了 spin（rpm）的那一件是「源」，下游每一件的转速都从齿数/直径比推出来：
+//
+//   mesh（外啮合）  n_B = −n_A · z_A / z_B      转向相反，这就是「换向」
+//   mesh（内啮合）  n_B = +n_A · z_A / z_B      转向相同
+//   belt 开口      n_B = +n_A · d_A / d_B      同向
+//   belt 交叉      n_B = −n_A · d_A / d_B      反向，交叉带的意义就在这儿
+//   chain          n_B = +n_A · z_A / z_B      同向
+//   rack           v   =  n_A · πd_A / 60      直线速度 mm/s（齿条不转）
+//   worm           蜗杆转 q 圈蜗轮才转 1 圈：i = z_wheel / 头数，转向由蜗杆旋向决定
+//
+// 「转向」在这里就是 spin 的符号：绕这一件自己的轴，按右手定则。
+// 换句话说「反」的意思始终是「与驱动它的那一件反向」，而不是「从世界坐标看是逆时针」——
+// 两根轴朝向差 180° 的齿轮都写 +1，物理上确实是反向，但那要拿轴向去折算，
+// 而用户关心的是「这一级换没换向」，所以按相对转向来说最不容易看错。
+//
+// 一个件被两条路同时驱动、算出来的转速冲突 → 这是过约束，报出来。串联时两边一致就没事。
+
+/**
+ * 从 from 传到 to，转速要乘多少、要不要换向。
+ *
+ * 传动比本身是**有方向**的：z_wheel / starts 说的是「蜗杆转 i 圈、蜗轮转 1 圈」，
+ * 反着推就要乘回去。写成「一条边的比」而不是「一种副的比」，
+ * 就是因为同一对零件从哪个方向遍历过来都得算对——否则蜗轮一转，
+ * 回头把蜗杆重算成 2.5rpm，凭空报一个不存在的过约束。
+ */
+function stepOf(mech, from, to) {
+  const A = roundOf(from)
+  const B = roundOf(to)
+  if (mech.kind === 'rack') return null
+  if (mech.kind === 'worm') {
+    // 头数是**蜗杆**的参数，不能从遍历的起点拿：每个零件都有默认 starts:1，
+    // 从蜗轮往回推时若读齿轮的 starts，2 头蜗杆会被当成 1 头，转速直接差一倍。
+    const worm = from.shape === 'worm' ? from : to.shape === 'worm' ? to : null
+    if (!worm) return null
+    const starts = Math.max(1, Math.round(worm.starts || 1))
+    const wheel = worm === from ? to : from
+    const teeth = Math.round(wheel.teeth || 0)
+    if (!teeth) return null
+    // i = 齿数 / 头数，是「蜗杆转 i 圈、蜗轮才转 1 圈」的减速比。
+    // 这里的 ratio 是除数（下一件 = 这一件 / ratio），所以蜗杆带蜗轮时除 i，
+    // 反着从蜗轮推回蜗杆时乘 i（即除以 1/i）。
+    const i = teeth / starts
+    const ratio = worm === from ? i : 1 / i
+    return { ratio, sign: worm.hand === 'left' ? -1 : 1 }
+  }
+  if (mech.kind === 'mesh') {
+    const teethFrom = Math.round(from.teeth || 0)
+    const teethTo = Math.round(to.teeth || 0)
+    if (!teethFrom || !teethTo) return null
+    return { ratio: teethTo / teethFrom, sign: reversesOf(mech, from, to) ? -1 : 1 }
+  }
+  // 带 / 链：按分度圆（带轮就是外径）比。
+  if (!A || !B || !(A.pitch > 0) || !(B.pitch > 0)) return null
+  return { ratio: B.pitch / A.pitch, sign: reversesOf(mech, from, to) ? -1 : 1 }
+}
+
+/** 这条传动副换不换向：true = 从动件与主动件转向相反。 */
+function reversesOf(mech, a, b) {
+  if (mech.kind === 'belt') return mech.crossed === true
+  if (mech.kind === 'chain') return false
+  if (mech.kind === 'rack') return false
+  if (mech.kind === 'worm') {
+    const worm = a.shape === 'worm' ? a : b.shape === 'worm' ? b : null
+    // 右旋蜗杆配右旋蜗轮时，蜗杆正转 → 蜗轮按「从蜗杆这侧看」也是正转；
+    // 左旋的就反过来。这是蜗杆唯一能改转向的地方。
+    return worm ? worm.hand === 'left' : false
+  }
+  // 外啮合反向；内啮合（中心距 = |r1 − r2|）同向。
+  const A = roundOf(a)
+  const B = roundOf(b)
+  if (!A || !B) return true
+  const gap = centerGap(a, b, A.axis).planar
+  const outer = A.pitch + B.pitch
+  const inner = Math.abs(A.pitch - B.pitch)
+  if (inner > 1e-6 && Math.abs(gap - inner) < Math.abs(gap - outer)) return false
+  return true
+}
+
+/**
+ * 把 spin 沿着传动副推下去，得到每一件的转速与转向。
+ *
+ * 返回 { spins: Map<id,{rpm,depth,from}>, racks: Map<id,{speed}>, loops: [...] }。
+ * spins 里 rpm 的符号就是转向；racks 是齿条这类直线运动的件，给 mm/s。
+ *
+ * 有几个源（或者一个源都没有）都照解：每个源各推一遍，某件被两条路推到同一个值就是
+ * 一串正常传动，推到不同的值就是过约束——那才是真要报的错。
+ */
+function spinsOf(board) {
+  const parts = Array.isArray(board && board.parts) ? board.parts : []
+  const byId = new Map(parts.map((part) => [part.id, part]))
+  const mechs = mechsOf(board)
+  const spins = new Map()
+  const racks = new Map()
+  const loops = []
+
+  // 邻接表：一个件连着哪些传动副。
+  const edges = new Map()
+  for (const part of parts) edges.set(part.id, [])
+  for (const mech of mechs) {
+    if (!edges.has(mech.a) || !edges.has(mech.b)) continue
+    edges.get(mech.a).push(mech)
+    edges.get(mech.b).push(mech)
+  }
+
+  const seeds = parts.filter((part) => finiteNumber(part.spin) && part.spin !== 0)
+  for (const seed of seeds) {
+    if (spins.has(seed.id)) continue
+    const queue = [{ id: seed.id, rpm: seed.spin, depth: 0 }]
+    spins.set(seed.id, { rpm: seed.spin, depth: 0, from: null })
+    while (queue.length) {
+      const current = queue.shift()
+      const node = byId.get(current.id)
+      if (!node) continue
+      for (const mech of edges.get(current.id) || []) {
+        const otherId = mech.a === current.id ? mech.b : mech.a
+        if (otherId === current.id) continue
+        const other = byId.get(otherId)
+        if (!other) continue
+        // 齿条：不转，只按主动轮的圆周速度走。主动端是齿轮、从动端是齿条才解。
+        if (mech.kind === 'rack') {
+          const gear = node.shape === 'rack' ? other : node
+          const rack = gear === node ? other : node
+          if (rack.shape !== 'rack' || gear.shape === 'rack') continue
+          const info = roundOf(gear)
+          if (!info) continue
+          const speed = (current.rpm * Math.PI * info.pitch * 2) / 60
+          const known = racks.get(rack.id)
+          if (known && Math.abs(known.speed - speed) > Math.max(0.02, Math.abs(speed) * 0.001)) {
+            loops.push({
+              parts: [rack.id, gear.id],
+              message: `${labelOf(rack)} 被两条路驱动，速度 ${round2(known.speed)} 与 ${round2(speed)} mm/s 对不上`,
+            })
+          } else if (!known) {
+            racks.set(rack.id, { speed: round2(speed), from: gear.id, depth: current.depth + 1 })
+          }
+          continue
+        }
+        // 主动件必须是这一支里的「转的」那一端：齿条←齿轮 反过来不解。
+        if (node.shape === 'rack') continue
+        const step = stepOf(mech, node, other)
+        if (!step) continue
+        // 符号就是「相对驱动件」的转向：外啮合/交叉带回 −1，其余 +1。
+        const rpm = (current.rpm / step.ratio) * step.sign
+        const known = spins.get(otherId)
+        if (known) {
+          const tolerance = Math.max(1e-6, Math.abs(rpm) * 1e-6)
+          if (Math.abs(known.rpm - rpm) > tolerance) {
+            loops.push({
+              parts: [current.id, otherId],
+              message: `${labelOf(other)} 被两条路带动，转速 ${round2(known.rpm)} 与 ${round2(rpm)} rpm 对不上（过约束）`,
+            })
+          }
+          continue
+        }
+        spins.set(otherId, { rpm, depth: current.depth + 1, from: current.id })
+        queue.push({ id: otherId, rpm, depth: current.depth + 1 })
+      }
+    }
+  }
+  return { spins, racks, loops, seeds: seeds.map((part) => part.id) }
+}
+
+/** 传动链的文字：i、转速、转向。摘要里用它，不再是「i 1.5」一行字。 */
+function driveText(board) {
+  const parts = Array.isArray(board && board.parts) ? board.parts : []
+  if (!parts.length) return ''
+  const { spins, racks, loops, seeds } = spinsOf(board)
+  if (!seeds.length) return ''
+  const byId = new Map(parts.map((part) => [part.id, part]))
+  const bits = []
+  for (const id of seeds) {
+    const record = spins.get(id)
+    if (!record) continue
+    bits.push(`${labelOf(byId.get(id))} ${round2(record.rpm)}rpm`)
+  }
+  // 从动件按层数排，一眼看出「经过几级」。
+  const driven = [...spins.entries()]
+    .filter(([id]) => !seeds.includes(id))
+    .sort((a, b) => a[1].depth - b[1].depth)
+    .map(([id, record]) => {
+      const part = byId.get(id)
+      const dir = record.rpm > 0 ? '正' : '反'
+      return `${labelOf(part)} ${Math.abs(round2(record.rpm))}rpm ${dir}`
+    })
+  if (driven.length) bits.push(`→ ${driven.join('、')}`)
+  for (const [id, record] of racks) {
+    bits.push(`${labelOf(byId.get(id))} ${Math.abs(record.speed)}mm/s`)
+  }
+  if (loops.length) bits.push(`过约束 ${loops.length} 处`)
+  return bits.join(' ')
 }
 
 function wrapAngle(value) {
@@ -5097,6 +5315,7 @@ function summarize(board) {
     links: report.links.length,
     open: report.open.length,
     mechs: mechsOf(board).length,
+    sources: spinsOf(board).seeds.length,
   }
 }
 

@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard } from './core.js'
+import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText } from './host.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -1690,6 +1690,217 @@ test('齿条/蜗杆都画得出来（不再是有标注没几何）', () => {
   assert.equal(wormGeom.overlays[0].kind, 'worm')
   assert.equal(wormGeom.circles.length, 4, '两个分度圆各双线')
   assert.equal(wormGeom.skipped.length, 0)
+})
+
+test('蜗杆：蜗轮落在两轴公垂线上，两分度圆真的相切', () => {
+  // 旧实现把蜗轮摆在蜗杆**轴的延长线**上：中心距 60 是对的，可两个分度圆相距 20 mm，
+  // 根本没咬上。蜗杆横放（轴沿 −Y）时，蜗轮该沿 Z 摆开——那是两轴唯一的公垂线方向。
+  const result = normalize({
+    parts: [
+      { id: 'w1', shape: 'worm', dims: [40, 120], starts: 2, at: [0, 0, 0], rot: [90, 0, 0] },
+      { id: 'g2', shape: 'gear', dims: [80, 14], teeth: 40 },
+    ],
+    links: [{ a: 'w1', b: 'g2', kind: 'worm' }],
+  })
+  const worm = result.board.parts[0]
+  const wheel = result.board.parts[1]
+  const axisOf = (part) => {
+    const DEG = Math.PI / 180
+    const rot = part.rot || [0, 0, 0]
+    const rx = rot[0] * DEG
+    const ry = rot[1] * DEG
+    const rz = rot[2] * DEG
+    const cx = Math.cos(rx), sx = Math.sin(rx)
+    const cy = Math.cos(ry), sy = Math.sin(ry)
+    const cz = Math.cos(rz), sz = Math.sin(rz)
+    return [
+      cz * sy * cx + sz * sx,
+      sz * sy * cx - cz * sx,
+      cy * cx,
+    ]
+  }
+  const wa = axisOf(worm)
+  const ga = axisOf(wheel)
+  const delta = [wheel.at[0] - worm.at[0], wheel.at[1] - worm.at[1], wheel.at[2] - worm.at[2]]
+  const length = Math.hypot(...delta)
+  const plumb = delta.map((value) => value / length)
+  // 连心线必须与两根轴都垂直：那才是公垂线。
+  assert.ok(Math.abs(plumb[0] * wa[0] + plumb[1] * wa[1] + plumb[2] * wa[2]) < 0.02, '连心线要垂直蜗杆轴')
+  assert.ok(Math.abs(plumb[0] * ga[0] + plumb[1] * ga[1] + plumb[2] * ga[2]) < 0.02, '连心线要垂直蜗轮轴')
+  // 两个分度圆相切 = 蜗杆分度圆上任意点到蜗轮轴的距离，最接近蜗轮分度圆半径时正好等于它。
+  const rw = roundOf(worm).pitch
+  const rg = roundOf(wheel).pitch
+  let closest = Infinity
+  for (let step = 0; step < 360; step += 1) {
+    const angle = (step / 360) * Math.PI * 2
+    const seed = Math.abs(wa[2]) > 0.9 ? [1, 0, 0] : [0, 0, 1]
+    const u = [seed[1] * wa[2] - seed[2] * wa[1], seed[2] * wa[0] - seed[0] * wa[2], seed[0] * wa[1] - seed[1] * wa[0]]
+    const ul = Math.hypot(...u)
+    u[0] /= ul; u[1] /= ul; u[2] /= ul
+    const v = [wa[1] * u[2] - wa[2] * u[1], wa[2] * u[0] - wa[0] * u[2], wa[0] * u[1] - wa[1] * u[0]]
+    const p = [
+      worm.at[0] + (Math.cos(angle) * u[0] + Math.sin(angle) * v[0]) * rw,
+      worm.at[1] + (Math.cos(angle) * u[1] + Math.sin(angle) * v[1]) * rw,
+      worm.at[2] + (Math.cos(angle) * u[2] + Math.sin(angle) * v[2]) * rw,
+    ]
+    const q = [p[0] - wheel.at[0], p[1] - wheel.at[1], p[2] - wheel.at[2]]
+    const along = q[0] * ga[0] + q[1] * ga[1] + q[2] * ga[2]
+    const perp = Math.hypot(q[0] - along * ga[0], q[1] - along * ga[1], q[2] - along * ga[2])
+    closest = Math.min(closest, Math.abs(perp - rg))
+  }
+  assert.ok(closest < 0.5, `两分度圆要相切，实际最近只到 ${closest.toFixed(2)} mm`)
+})
+
+test('转速：给了 spin，下游每一件的转速与转向都算出来', () => {
+  // z20 转 100rpm 带 z40：外啮合反向、转速减半 → −50。
+  const pair = normalize({
+    parts: [
+      { id: 'g1', shape: 'gear', dims: [60, 14], teeth: 20, at: [0, 0, 7], spin: 100 },
+      { id: 'g2', shape: 'gear', dims: [120, 14], teeth: 40 },
+    ],
+    links: [{ a: 'g1', b: 'g2', kind: 'mesh' }],
+  })
+  const spins = spinsOf(pair.board).spins
+  assert.equal(spins.get('g1').rpm, 100)
+  assert.equal(spins.get('g2').rpm, -50, '外啮合反向，且按齿数比减速')
+  assert.match(driveText(pair.board), /g1 100rpm/)
+  assert.match(driveText(pair.board), /g2 50rpm 反/)
+
+  // 三级串联：正—反—正—反，转速按齿数一步步传下去。
+  const chain = normalize({
+    parts: [
+      { id: 'a', shape: 'gear', dims: [60, 14], teeth: 20, at: [0, 0, 7], spin: 100 },
+      { id: 'b', shape: 'gear', dims: [120, 14], teeth: 40 },
+      { id: 'c', shape: 'gear', dims: [60, 14], teeth: 20 },
+      { id: 'd', shape: 'gear', dims: [180, 14], teeth: 60 },
+    ],
+    links: [
+      { a: 'a', b: 'b', kind: 'mesh' },
+      { a: 'b', b: 'c', kind: 'mesh' },
+      { a: 'c', b: 'd', kind: 'mesh' },
+    ],
+  })
+  const line = spinsOf(chain.board).spins
+  assert.equal(line.get('b').rpm, -50)
+  assert.equal(line.get('c').rpm, 100, '两级之后转回正向，转速还原')
+  assert.equal(Math.round(line.get('d').rpm * 100) / 100, -33.33)
+
+  // 没有 spin 就什么都不算——不能凭空编一个转速出来。
+  const silent = normalize({
+    parts: [
+      { id: 'g1', shape: 'gear', dims: [60, 14], teeth: 20, at: [0, 0, 7] },
+      { id: 'g2', shape: 'gear', dims: [120, 14], teeth: 40 },
+    ],
+    links: [{ a: 'g1', b: 'g2', kind: 'mesh' }],
+  })
+  assert.equal(spinsOf(silent.board).spins.size, 0)
+  assert.equal(driveText(silent.board), '')
+})
+
+test('转速：交叉带换向、开口带同向，齿条变成直线速度', () => {
+  const belt = (crossed) => normalize({
+    parts: [
+      { id: 'p1', shape: 'pulley', dims: [80, 26], at: [0, 0, 0], spin: 600 },
+      { id: 'p2', shape: 'pulley', dims: [160, 26], at: [230, 0, 0] },
+    ],
+    links: [crossed ? { a: 'p1', b: 'p2', kind: 'belt', crossed: true } : { a: 'p1', b: 'p2', kind: 'belt' }],
+  })
+  assert.equal(spinsOf(belt(false).board).spins.get('p2').rpm, 300, '开口带同向、按直径比减速')
+  assert.equal(spinsOf(belt(true).board).spins.get('p2').rpm, -300, '交叉带的意义就是换向')
+
+  // 齿轮齿条：齿条不转，速度 = π·d·n/60（d 是分度圆直径）。
+  const rack = normalize({
+    parts: [
+      { id: 'r1', shape: 'rack', dims: [200, 24, 20], teeth: 16, at: [0, 0, 0] },
+      { id: 'g1', shape: 'gear', dims: [60, 14], teeth: 20, spin: 60 },
+    ],
+    links: [{ a: 'g1', b: 'r1', kind: 'rack' }],
+  })
+  const { racks, spins } = spinsOf(rack.board)
+  assert.equal(spins.has('r1'), false, '齿条不转')
+  assert.equal(racks.get('r1').speed, 188.5, 'π×60×60/60 = 188.5 mm/s')
+})
+
+test('转速：蜗杆按「齿数/头数」减速，左旋换向', () => {
+  const wormWith = (hand, spin) => normalize({
+    parts: [
+      { id: 'w1', shape: 'worm', dims: [40, 120], starts: 2, at: [0, 0, 0], rot: [90, 0, 0], spin, hand },
+      { id: 'g2', shape: 'gear', dims: [80, 14], teeth: 40 },
+    ],
+    links: [{ a: 'w1', b: 'g2', kind: 'worm' }],
+  })
+  // i = 40 齿 / 2 头 = 20，1000rpm 进 → 50rpm 出。
+  const right = spinsOf(wormWith('right', 1000).board)
+  assert.equal(right.spins.get('g2').rpm, 50)
+  assert.equal(right.loops.length, 0, '串联不能凭空报过约束')
+  // 左旋：同样转速，转向反过来。
+  assert.equal(spinsOf(wormWith('left', 1000).board).spins.get('g2').rpm, -50)
+})
+
+test('转速：两条路算出不同转速时报「传动对不上」', () => {
+  // a 转 100；a→b（z20→z40）得 b = −50；a→c（z20→z20）得 c = −100。
+  // 再声明 b×c 的话，从 b 推 c 会得出 −50，与 −100 冲突——这就是过约束。
+  const result = normalize({
+    parts: [
+      { id: 'a', shape: 'gear', dims: [60, 14], teeth: 20, at: [0, 0, 7], spin: 100 },
+      { id: 'b', shape: 'gear', dims: [120, 14], teeth: 40, at: [90, 0, 7] },
+      { id: 'c', shape: 'gear', dims: [60, 14], teeth: 20, at: [45, 80, 7] },
+    ],
+    links: [
+      { a: 'a', b: 'b', kind: 'mesh' },
+      { a: 'a', b: 'c', kind: 'mesh' },
+      { a: 'b', b: 'c', kind: 'mesh' },
+    ],
+  })
+  assert.ok(spinsOf(result.board).loops.length > 0, '必须认出冲突')
+  const issue = inspectBoard(result.board).issues.find((item) => item.code === 'drive')
+  assert.ok(issue, '检查器要报成 drive，不是默默算一个值')
+  assert.match(issue.message, /对不上/)
+
+  // 少一条边就是正常串联，不许报。
+  const plain = normalize({
+    parts: [
+      { id: 'a', shape: 'gear', dims: [60, 14], teeth: 20, at: [0, 0, 7], spin: 100 },
+      { id: 'b', shape: 'gear', dims: [120, 14], teeth: 40, at: [90, 0, 7] },
+      { id: 'c', shape: 'gear', dims: [60, 14], teeth: 20, at: [45, 80, 7] },
+    ],
+    links: [
+      { a: 'a', b: 'b', kind: 'mesh' },
+      { a: 'b', b: 'c', kind: 'mesh' },
+    ],
+  })
+  assert.equal(inspectBoard(plain.board).counts.drive, 0)
+})
+
+test('转速：能被 params 驱动，也能存盘读回', () => {
+  // spin 在 NUMERIC_KEYS 里，所以它可以写成 "rpm" 这种算式——转速也是参数。
+  const first = normalize({
+    params: { rpm: 1440, z1: 20, z2: 60 },
+    parts: [
+      { id: 'a', shape: 'gear', dims: ['z1*3', 14], teeth: 'z1', spin: 'rpm', at: [0, 0, 7] },
+      { id: 'b', shape: 'gear', dims: ['z2*3', 14], teeth: 'z2' },
+    ],
+    links: [{ a: 'a', b: 'b', kind: 'mesh' }],
+  })
+  assert.equal(first.board.parts[0].spin, 1440)
+  const faster = normalize(applyEdits(first.board, { params: { rpm: 2880 } }).spec)
+  assert.equal(faster.board.parts[0].spin, 2880, '改一个参数，转速跟着走')
+  assert.equal(spinsOf(faster.board).spins.get('b').rpm, -960, '60/20 减速、外啮合反向')
+
+  // 存盘读回不能丢：转速是这块板的属性，不是这一次调用的临时值。
+  const back = normalize(JSON.parse(draftFileText(first.board)))
+  assert.equal(back.board.parts[0].spin, 1440)
+
+  // hand 只对蜗杆/丝杠有意义，别的形状上不写。
+  const mixed = normalize({
+    parts: [
+      { id: 'w', shape: 'worm', dims: [40, 120], hand: 'left' },
+      { id: 'g', shape: 'gear', dims: [80, 14], teeth: 40, hand: 'left' },
+    ],
+    links: [{ a: 'w', b: 'g', kind: 'worm' }],
+  })
+  assert.equal(mixed.board.parts[0].hand, 'left')
+  assert.equal(mixed.board.parts[1].hand, undefined, '齿轮没有旋向这回事')
 })
 
 test('回归：.draftboard 存盘再读回，落位不能丢', () => {

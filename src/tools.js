@@ -130,7 +130,7 @@ const MECH_CATALOG = [
     shape: 'worm',
     desc: '两轴垂直交错，一级就能做到很大的减速比，还能自锁（蜗杆带动蜗轮，反向带不动）。',
     how: '{shape:"worm", dims:[分度圆直径, 长], starts:头数} 与 gear（当蜗轮）垂直放置',
-    note: '蜗杆要 rot:[90,0,0] 或 [0,90,0] 让它横过来，与蜗轮轴成 90°；kind:"worm" 记录这层关系。',
+    note: '蜗杆要 rot:[90,0,0] 或 [0,90,0] 让它横过来，与蜗轮轴成 90°；kind:"worm" 记录这层关系，蜗轮会自动摆到两轴公垂线上（两个分度圆正好相切）。在蜗杆上写 spin 再配 hand:"left"/"right" 就定下传出去的转速与转向。',
     ratio: 'i = z2/z1（z1 = 蜗杆头数，通常 1–4）',
   },
   {
@@ -303,8 +303,9 @@ const DRAFT_DESCRIPTION = [
   '**参数化**：params:{m:2.5, z1:20} + dims:["m*z1",16] / teeth:"z1"——改一个参数整块板跟着变，不用重算一串数字。齿轮也可以只写 module+teeth 让直径自己算。',
   '**固定点位**：机架上的安装点写 features:[{kind:"tap", spec:"M6", at:[x,y]}]——底孔按公称−螺距自动算，沉孔写 counter:14；每个螺孔都会变成可对接的端口。',
   '**关系自动成几何**：links 里 a/b 直接写零件 id（不带 /端口）就是传动副——kind:"belt" 会在两个带轮之间自动绕出带子，kind:"chain" 绕出链条，kind:"mesh" 画分度圆并算传动比；齿轮分度圆正好相切时不写也会自动认成啮合。',
+  '**转速是算出来的**：给主动件写 spin:1440（rpm），下游每一件的转速和转向都按齿数/直径比推出来，摘要里有一行「转速：」；交叉带自动反向，蜗杆按手数减速、hand:"left" 换向。同一个件被两条路算出不同转速时，检查会报「传动对不上」——那多半是齿数配错了。',
   '画法是三级阶梯：L0 先摆形状；L1 给零件加特征（孔 features bore、螺孔 tap、凸台 boss、槽 slot）和连接点；L2 加接头 links、传动副与镶套/落位。板上会自动标出当前等级。',
-  '每次改完摘要里都有一行「检查：」——穿模、角度、轴不平行、没贴住，逐条原因调 draft_check。',
+  '每次改完摘要里都有一行「检查：」——穿模、角度、轴不平行、没贴住、传动对不上，逐条原因调 draft_check。',
   '件数不设上限：一块板想画 5 件就 5 件，想细到 200 件、每件再叠孔和凸台也可以——注意力集中在哪一处，就只写那一处。',
   '每次改完都会把整块板写成一个私有格式文件（工作区 drafts/*.draftboard，路径见摘要的「文件：」行）；交付时把这个路径 present 出去，用户点开就是可转可缩的草稿。',
   '每次调用都是**增量编辑**：不带 id 的零件是新增；带已有 id 的零件默认按 patch 只改你提到的字段（features/ports 追加、同 id 覆盖），没提到的保持原样。所以第二版只写要加细的那几件。',
@@ -562,6 +563,8 @@ export function apply(ctx, rawConfig) {
               module: { type: 'number', description: '模数（齿轮）：给了它和 teeth 就按 d=m·z 算分度圆直径，dims[0] 可以省。' },
               helix: { type: 'number', description: '螺旋角（度），只对 helical/herringbone 有意义：常用 8–20°，不给按 20°/30°。' },
               starts: { type: 'number', description: '头数（worm/screw），默认 1。' },
+              hand: { type: 'string', enum: ['right', 'left'], description: '螺旋方向（worm/screw），默认 right。左旋的蜗杆传出去转向相反——这是蜗杆唯一能改转向的地方。' },
+              spin: { type: 'number', description: '转速 rpm（绕自身轴，右手定则，负数=反转）。给主动件写一个，下游每一件的转速与转向都由齿数/直径比算出来，摘要里有一行「转速：」。' },
               slots: { type: 'number', description: '槽数（geneva），默认 4。' },
               oblique: { type: 'boolean', description: 'true = 这一件是有意斜放的，角度检查不再提示它。' },
               dims: {
@@ -901,8 +904,8 @@ export function apply(ctx, rawConfig) {
         rev: { type: 'number', description: '检查哪一版；不给就是最新一版。' },
         code: {
           type: 'string',
-          enum: ['all', 'clash', 'bore', 'tilt', 'axis', 'fit'],
-          description: '只看某一类：穿模 / 缺内孔 / 角度 / 轴 / 贴合。默认全看。',
+          enum: ['all', 'clash', 'bore', 'tilt', 'axis', 'fit', 'drive'],
+          description: '只看某一类：穿模 / 缺内孔 / 角度 / 轴 / 贴合 / 传动。默认全看。',
         },
       },
     },
@@ -944,7 +947,7 @@ export function apply(ctx, rawConfig) {
           lines.push(`查出 ${issues.length} 处：`)
           for (const issue of issues) {
             const tag =
-              { clash: '穿模', bore: '缺内孔', tilt: '角度', axis: '轴', fit: '贴合' }[issue.code] || issue.code
+              { clash: '穿模', bore: '缺内孔', tilt: '角度', axis: '轴', fit: '贴合', drive: '传动' }[issue.code] || issue.code
             lines.push(` ${tag} · ${issue.message}`)
             if (issue.hint) lines.push(`   改法：${issue.hint}`)
           }
