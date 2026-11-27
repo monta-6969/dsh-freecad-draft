@@ -4540,6 +4540,46 @@ window.__ModuleLoader__.load({
     //
     // 一个件被两条路同时驱动、算出来的转速冲突 → 这是过约束，报出来。串联时两边一致就没事。
     
+    /** 间歇机构：转过一圈，从动件才动一格，其余时间是停着的。 */
+    function isIntermittent(part) {
+      return !!part && (part.shape === 'cam' || part.shape === 'geneva' || part.shape === 'ratchet')
+    }
+    
+    /**
+     * 间歇运动的「此刻转到哪了」。
+     *
+     * 匀速转动是 `ω·t`；间歇机构的从动件不是这样：
+     *   - 槽轮：主动拨盘转一圈，从动槽轮转过 360/N 度，拨盘其余时间从动件**不动**。
+     *   - 凸轮：升程段推、回程段退，中间有停（这里用简化的「一半时间在动、一半停」）。
+     *   - 棘轮：同上，单向一格一格走。
+     *
+     * 关键差别在「幅度」：匀速模型下从动件永远在动，看起来像齿轮；
+     * 真实机构是「咔、咔、咔」。这就是「动作幅度自动决定」里
+     * 最容易被忽略、又最影响观感的一项。
+     *
+     * 返回的是「在这一时刻，从动件等效转过的角度」，仍然从 t 重算，不累积。
+     */
+    function intermittentAngle(part, driveAngle) {
+      if (!isIntermittent(part)) return null
+      const slots = Math.max(3, Math.round(part.teeth || (part.shape === 'geneva' ? 4 : 6)))
+      // 主动件转一整圈，从动件走一格。
+      const stepAngle = (Math.PI * 2) / slots
+      const turns = driveAngle / (Math.PI * 2)
+      const whole = Math.floor(turns)
+      const phase = turns - whole
+      // 每圈的「动」占多大比例：槽轮大约 1/slots，凸轮取 0.5（推程+回程）。
+      const active = part.shape === 'cam' ? 0.5 : 1 / slots
+      let fraction = 0
+      if (phase < active) {
+        // 在这段里平滑地走过去：余弦缓动，起停都不突兀。
+        const u = phase / active
+        fraction = 0.5 - 0.5 * Math.cos(Math.PI * u)
+      } else {
+        fraction = 1
+      }
+      return (whole + fraction) * stepAngle
+    }
+    
     /**
      * 从 from 传到 to，转速要乘多少、要不要换向。
      *
@@ -4571,6 +4611,15 @@ window.__ModuleLoader__.load({
       if (mech.kind === 'mesh') {
         const teethFrom = Math.round(from.teeth || 0)
         const teethTo = Math.round(to.teeth || 0)
+        // 凸轮和槽轮不是齿轮：它们的从动件做**间歇运动**，不是匀速转。
+        // 传动比仍然按轮廓数（凸轮有几个凸起、槽轮有几道槽）算平均，
+        // 但「什么时候动、动多久」由 intermittentOf 在这之后覆盖。
+        if (isIntermittent(from) || isIntermittent(to)) {
+          const driverTeeth = Math.round((isIntermittent(from) ? from : to).teeth || 0)
+          const followerTeeth = Math.round((isIntermittent(from) ? to : from).teeth || 0)
+          if (!driverTeeth || !followerTeeth) return { ratio: 1, sign: 1 }
+          return { ratio: followerTeeth / driverTeeth, sign: 1 }
+        }
         if (!teethFrom || !teethTo) return null
         return { ratio: teethTo / teethFrom, sign: reversesOf(mech, from, to) ? -1 : 1 }
       }
@@ -4783,7 +4832,21 @@ window.__ModuleLoader__.load({
         const a = parts.find((part) => part.id === mech.a)
         const b = parts.find((part) => part.id === mech.b)
         if (!a || !b) continue
-        if (mech.kind === 'rack') continue
+        // 齿条不参与「转速」的传递（它不转），但必须进边表——
+        // 否则它连「被带起来了」都不算，动画里齿轮飞转、齿条纹丝不动。
+        // 这里给它一条 ratio=1 的边让遍历能走到它，真正的线速度在 simulate 里按
+        // 配对齿轮的圆周速度算（v = ω·r）。
+        if (mech.kind === 'rack') {
+          const gearPart = a.shape === 'rack' ? b : a
+          const rackPart = gearPart === a ? b : a
+          add(gearPart.id, rackPart.id, 'rack', 1, roundOf(gearPart) ? roundOf(gearPart).axis : axisOfPart(gearPart), {
+            sign: 1,
+            confidence: mech.auto === true ? 0.85 : 1,
+            declared: mech.auto !== true,
+            why: '齿条：转速不传，按配对齿轮的圆周速度走直线',
+          })
+          continue
+        }
         const step = stepOf(mech, a, b)
         if (!step) continue
         const axis = roundOf(a) ? roundOf(a).axis : axisOfPart(a)
@@ -5227,13 +5290,49 @@ window.__ModuleLoader__.load({
       const finalOmega = omega
       const targetOmega = steadyOmega(stallTorque, omega0, loadTorque, friction)
     
-      // ---- 落到每一件 ---------------------------------------------------------
+      // ---- 现算每一件的转速 / 线速度 ------------------------------------------
+      // 齿条不转，它沿轴向平移：v = π·d·n / 60（d 是配对齿轮的分度圆直径）。
+      // 之前它既不在 speeds 里也不在 omega 里，于是动画中「齿轮飞快、齿条纹丝不动」——
+      // 那正是「动作幅度和速度自动决定」最该覆盖、却完全没有的一类。
       const speeds = []
+      const slides = []
       for (const part of parts) {
-        if (!SPIN_SHAPES.includes(part.shape)) continue
         if (!ratioTo.has(part.id)) continue
         const ratio = ratioTo.get(part.id)
         const sign = signTo.get(part.id) || 1
+        if (part.shape === 'rack') {
+          // 配对齿轮：同一条边上的另一个端点，取它的分度圆半径。
+          const mate = parts.find((other) => {
+            if (other.id === part.id) return false
+            const edge = edges.find(
+              (item) =>
+                (item.from === part.id && item.to === other.id) || (item.to === part.id && item.from === other.id),
+            )
+            return !!edge && GEAR_SHAPES.includes(other.shape)
+          })
+          const mateR = mate && roundOf(mate) ? roundOf(mate).pitch : 0
+          // 齿条的平移方向是**它自己的长度方向**（本地 +X），不是它的「轴」。
+          // axisOfPart 对齿条返回的是回转轴（+Z），那是齿条齿的朝向，拿它当运动方向
+          // 会让齿条朝着齿轮撞过去——那个方向在物理上根本动不了。
+          const rot = rotationMatrix(part.rot || [0, 0, 0])
+          const travel = [rot[0][0], rot[1][0], rot[2][0]]
+          // 齿条的线速度来自配对齿轮的圆周速度：v = ω_mate · r_mate。
+          // ω_mate 已经是「电机转速 × 它自己的传动比」，所以这里直接用它的转速。
+          const mateOmega = mate ? finalOmega * ratioTo.get(mate.id) || 0 : finalOmega * ratio
+          const perSec = Math.abs(mateOmega) * mateR
+          slides.push({
+            id: part.id,
+            label: labelOf(part),
+            // mm/s。方向：跟着配对的转向走，正负只是「往哪头」。
+            speed: Math.sign(mateOmega || 1) * perSec,
+            // 沿齿条自己的长度方向走（本地 +X 转成世界坐标）。
+            axis: travel,
+            mate: mate ? mate.id : null,
+            stage: (pathTo.get(part.id) || []).length - 1,
+          })
+          continue
+        }
+        if (!SPIN_SHAPES.includes(part.shape)) continue
         speeds.push({
           id: part.id,
           label: labelOf(part),
@@ -5243,6 +5342,7 @@ window.__ModuleLoader__.load({
         })
       }
       speeds.sort((a, b) => a.stage - b.stage || a.id.localeCompare(b.id))
+      slides.sort((a, b) => a.stage - b.stage || a.id.localeCompare(b.id))
     
       // ---- 自锁 ---------------------------------------------------------------
       const lockers = parts
@@ -5269,6 +5369,8 @@ window.__ModuleLoader__.load({
           stalled: finalOmega < Math.max(1, omega0 * 0.01),
         },
         speeds,
+        // 平移件（齿条）：转不起来，但它在走。动画和报告都要它。
+        slides,
         lockers,
         unreached,
         suspects: edges.suspects || [],
@@ -5350,17 +5452,54 @@ window.__ModuleLoader__.load({
         board,
         sim,
         omega,
+        // 平移件（齿条）：id → { speed(mm/s), axis }。它不转，但每一帧要沿轴挪 vt。
+        slides: new Map((sim.slides || []).map((item) => [item.id, item])),
         t: 0,
         playing: true,
         speed: finiteNumber(opts.speed) ? opts.speed : 1,
         // 每件的初始相位：齿轮啮合要错开半齿，否则首帧两个齿顶对着顶。
         phase: new Map(),
       }
+      // 相位按「谁被谁咬」来定，两个来源都算上：
+      //   1. mechsOf：links 里声明的传动副
+      //   2. inferDrive：从几何认出来的（两件挨得正好）
+      // 只用第 1 个的话，一块没写 links、但齿轮清清楚楚咬着的板，首帧就是齿顶顶齿顶——
+      // 看着像画错了。这件事和「动作幅度自动决定」是同一类：关系认得出来，就该自动用上。
+      const bite = (drivenId) => {
+        const driven = (board.parts || []).find((part) => part.id === drivenId)
+        if (driven && finiteNumber(driven.teeth) && driven.teeth > 0) {
+          state.phase.set(driven.id, Math.PI / driven.teeth)
+        }
+      }
       for (const mech of mechsOf(board)) {
         if (mech.kind !== 'mesh') continue
-        const driven = board.parts.find((part) => part.id === mech.b)
-        if (driven && driven.teeth) state.phase.set(driven.id, Math.PI / driven.teeth)
+        bite(mech.b)
       }
+      for (const edge of inferDrive(board)) {
+        if (edge.kind !== 'mesh' || edge.declared) continue
+        bite(edge.to)
+      }
+      // 间歇机构：找出「谁在推谁」。从动件每帧按间歇曲线走，不再匀速。
+      //
+      // 「谁是主动」不能按「谁不是间歇件」判——凸轮和槽轮都是间歇件（都在 isIntermittent 里），
+      // 一对凸轮×槽轮时两边都命中，于是哪边都不算从动，间歇永远挂不上。
+      // 正确的判据是「谁被谁驱动」：用传动边的方向（edge.from → edge.to），
+      // 后面那个就是从动件；它是不是间歇件才决定要不要用间歇曲线。
+      const intermittent = new Map()
+      const byId = new Map((board.parts || []).map((part) => [part.id, part]))
+      const noteIntermittent = (driverId, followerId) => {
+        const follower = byId.get(followerId)
+        if (!follower || !isIntermittent(follower)) return
+        if (!state.omega.has(driverId) || !state.omega.has(followerId)) return
+        // 凸轮自己作为主动件时**不该**走间歇曲线（它本来就是匀速转的）：
+        // 只有当它被别的东西带、并且它在链条后端时，才按间歇走。
+        intermittent.set(followerId, { driver: driverId, part: follower, sign: 1 })
+      }
+      for (const edge of inferDrive(board)) {
+        if (edge.kind !== 'mesh') continue
+        noteIntermittent(edge.from, edge.to)
+      }
+      state.intermittent = intermittent
       return state
     }
     
@@ -5382,7 +5521,37 @@ window.__ModuleLoader__.load({
       if (!animation) return out
       for (const [id, speed] of animation.omega) {
         const phase = animation.phase.get(id) || 0
+        // 间歇机构（凸轮 / 槽轮 / 棘轮）：它们不是匀速转，而是「转一圈、咔一格、停住」。
+        // 主动件匀速转过的角度是 speed·t，从动件按间歇曲线走——
+        // 匀速模型下这类机构看起来和齿轮没区别，那才是「动作幅度不由参数决定」的根源。
+        const source = animation.intermittent && animation.intermittent.get(id)
+        if (source) {
+          const driveAngle = (animation.omega.get(source.driver) || 0) * animation.t
+          const stepped = intermittentAngle(source.part, driveAngle)
+          if (stepped !== null) {
+            // 注意**不加 phase**：那半齿的相位是给齿轮避开齿顶顶齿顶用的，
+            // 间歇件的格位本来就是由槽数定死的整数格，叠上半个相位就永远停在格子中间
+            // （实测 6 槽槽轮停在 1.5 格上，正是这个原因）。
+            out[id] = stepped * (source.sign || 1)
+            continue
+          }
+        }
         out[id] = phase + speed * animation.t
+      }
+      return out
+    }
+    
+    /**
+     * 这一帧每一件沿自身轴平移了多少毫米（齿条用）。
+     *
+     * 和角度一样是「速度 × 时间」，不在上一帧上累加：掉帧、暂停、变速都不会走偏。
+     * 位移和转角分开两套，因为齿条转不了——它就是沿轴走直线。
+     */
+    function offsetsAt(animation) {
+      const out = {}
+      if (!animation || !animation.slides) return out
+      for (const [id, slide] of animation.slides) {
+        out[id] = { distance: (slide.speed || 0) * animation.t, axis: slide.axis || [0, 0, 1] }
       }
       return out
     }
@@ -5396,12 +5565,15 @@ window.__ModuleLoader__.load({
     function frameAt(animation, dt) {
       advance(animation, dt)
       const angles = anglesAt(animation)
+      const offsets = offsetsAt(animation)
       const moving = Object.keys(angles).filter((id) => Math.abs(animation.omega.get(id) || 0) > 0)
       return {
         t: animation.t,
         playing: animation.playing,
         angles,
+        offsets,
         moving,
+        sliding: Object.keys(offsets).filter((id) => Math.abs(offsets[id].distance) > 0),
         still: animation.sim.unreached.slice(),
       }
     }
@@ -5781,6 +5953,12 @@ window.__ModuleLoader__.load({
           // 动画要用的三样：绕哪根轴转、转心在哪、这件转不转得动。
           // 存的是**世界坐标下的原始顶点**（rest），每帧在它上面重新算，避免误差累积。
           spin: SPIN_SHAPES.includes(part.shape) ? { axis: axisOfPart(part), center: at } : null,
+          // 平移件（齿条）走直线的方向：它自己的长度方向（本地 +X）。
+          // 有这个字段，poseBoard 就知道这件该平移而不是旋转——哪怕这一帧没给位移
+          // （复位时要能把顶点放回去，不能因为「没有 move」就跳过）。
+          slide: part.shape === 'rack'
+            ? { axis: [rotationMatrix(part.rot || [0, 0, 0])[0][0], rotationMatrix(part.rot || [0, 0, 0])[1][0], rotationMatrix(part.rot || [0, 0, 0])[2][0]] }
+            : null,
           rest: null,
         })
       }
@@ -6396,10 +6574,41 @@ window.__ModuleLoader__.load({
      * 顶点始终从 rest 上算，不在上一帧的结果上叠加：转 10 分钟也不会积累浮点误差。
      * 调用一次会把编译结果就地改掉，返回同一个对象（省一次 5 万顶点的分配）。
      */
-    function poseBoard(compiled, angles) {
+    function poseBoard(compiled, angles, offsets) {
       if (!compiled || !Array.isArray(compiled.parts)) return compiled
       const map = angles || {}
+      const moves = offsets || {}
       for (const part of compiled.parts) {
+        // 平移件（齿条）：它没有 spin，但要沿轴挪。位移同样从 rest 上算，不累积。
+        //
+        // 注意这里是 `part.slide || moves[part.id]`，不是只看 moves：
+        // 复位时传进来的是空对象（表示「每件走 0mm」），如果只认 moves，
+        // 已经挪过去的齿条就再也不回来了——和当年 `if (!angle) continue` 是同一个坑。
+        const move = moves[part.id]
+        if (part.slide) {
+          if (!part.rest) {
+            part.rest = part.verts.map((v) => [v[0], v[1], v[2]])
+            part.restNormals = part.faces.map((face) => [face.normal[0], face.normal[1], face.normal[2]])
+          }
+          const axis = (move && move.axis) || part.slide.axis || [0, 0, 1]
+          const dir = normalize3(axis)
+          const shift = move && finiteNumber(move.distance) ? move.distance : 0
+          const verts = part.verts
+          const rest = part.rest
+          for (let index = 0; index < rest.length; index += 1) {
+            verts[index][0] = rest[index][0] + dir[0] * shift
+            verts[index][1] = rest[index][1] + dir[1] * shift
+            verts[index][2] = rest[index][2] + dir[2] * shift
+          }
+          // 平移不改法线，但 rest 可能刚建好，把法线放回去以防上一帧转过。
+          for (let index = 0; index < part.faces.length; index += 1) {
+            const n = part.restNormals[index]
+            part.faces[index].normal[0] = n[0]
+            part.faces[index].normal[1] = n[1]
+            part.faces[index].normal[2] = n[2]
+          }
+          continue
+        }
         if (!part.spin) continue
         // 注意不能写 `if (!angle) continue`：角度为 0 正是「转回原位」，
         // 跳过它就再也回不去了——实测转 90° 再转回 0，顶点会停在 90° 的位置。
@@ -7165,8 +7374,28 @@ window.__ModuleLoader__.load({
       return anglesAt(animation)
     }
 
+    /**
+     * 这一帧的完整姿态：转角 + 平移。
+     *
+     * 齿条不转，它沿轴走直线。之前只发 angles，于是齿条一帧都不动——
+     * 「齿轮飞快、齿条纹丝不动」在画面上就是个 bug，不是「还没做」。
+     */
+    function currentPose(animation, dt) {
+      if (!animation) return { angles: {}, offsets: {} }
+      advance(animation, dt)
+      return { angles: anglesAt(animation), offsets: offsetsAt(animation) }
+    }
+
     /** 可选的播放倍率：慢放用来盯住一个刀盘，快放用来看整机联动。 */
     const ANIM_SPEEDS = [0.05, 0.1, 0.25, 0.5, 1, 2, 5]
+
+    /**
+     * 执行机构阻力的可选值（N·m）。
+     *
+     * 跨度拉到三个数量级：0.1 是空载试转，0.6 是切竹子的量级，
+     * 20 往上是「卡死了」——用户拉到那一档能亲眼看到堵转，比读一行文字有用。
+     */
+    const LOAD_CHOICES = [0.1, 0.3, 0.6, 1.5, 4, 10, 20]
 
     function canUseWorker() {
       try {
@@ -7376,8 +7605,9 @@ window.__ModuleLoader__.load({
               settled = true
               const target = workerRef.current
               if (target) {
-                // 角度不变，只把 quality 提上去：几何已经在原位，不必再推进时间。
-                target.postMessage({ type: 'pose', angles: advanceAngles(current, 0), quality: 'settle' })
+                // 姿态不变，只把 quality 提上去：几何已经在原位，不必再推进时间。
+                const pose = currentPose(current, 0)
+                target.postMessage({ type: 'pose', angles: pose.angles, offsets: pose.offsets, quality: 'settle' })
               }
             }
             last = now
@@ -7386,10 +7616,10 @@ window.__ModuleLoader__.load({
           settled = false
           const dt = last ? Math.min(0.05, (now - last) / 1000) : 0
           last = now
-          const angles = advanceAngles(current, dt)
+          const pose = currentPose(current, dt)
           const target = workerRef.current
           if (target) {
-            target.postMessage({ type: 'pose', angles, quality: 'motion' })
+            target.postMessage({ type: 'pose', angles: pose.angles, offsets: pose.offsets, quality: 'motion' })
             return
           }
           // 没有 Worker（退回主线程）：退化成「不转」，但至少视角还能拖。
@@ -7651,6 +7881,10 @@ window.__ModuleLoader__.load({
       // animTick 只是个「挤一下重渲染」的开关，让按钮上的字跟着变。
       const [animTick, setAnimTick] = React.useState(0)
       const animRef = React.useRef(null)
+      // 执行机构的固定阻力系数（N·m）和电机功率（W）。
+      // 默认 0.6 N·m 是「刀片切竹子」的量级，和 core 里的默认值一致。
+      const [animLoad, setAnimLoad] = React.useState(0.6)
+      const [animPower, setAnimPower] = React.useState(0)
 
       React.useEffect(() => {
         const rev = Number(state.rev) || 0
@@ -7722,25 +7956,39 @@ window.__ModuleLoader__.load({
       const [classesOpen, setClassesOpen] = React.useState(false)
 
       // ---- 动画 ----------------------------------------------------------
-      // 换板/换版本才重建动画（重建要跑一次仿真，几十毫秒，别每帧都跑）。
+      // 换板/换版本/换阻力才重建动画（重建要跑一次仿真，几十毫秒，别每帧都跑）。
       // 播放/暂停/变速只改对象上的字段，不重建。
+      //
+      // 阻力和功率是「执行机构设定固定阻力系数」那一项：同一个模型，
+      // 阻力调大稳态就降、调够大就堵转。之前这两个值只有 draft_animate 工具能传，
+      // 右栏没有入口——用户看不到「改这个数，机器就转不动了」这件事。
       const anim = React.useMemo(() => {
         if (isEmpty || !drawSource.parts || !drawSource.parts.length) return null
         try {
-          const built = createAnimation(drawSource, { duration: 2 })
+          const built = createAnimation(drawSource, {
+            duration: 2,
+            load: animLoad,
+            ...(animPower ? { power: animPower } : {}),
+          })
           const sim = built.sim
-          const playable = built.omega.size > 0
+          // 会转的不算全部：齿条不转但在走。只看 omega.size 的话，
+          // 一块「齿轮 + 齿条」的板会被判成「没什么可动的」，按钮直接置灰。
+          const playable = built.omega.size > 0 || (built.slides && built.slides.size > 0)
           return Object.assign(built, {
             playable,
             motorLabel: sim.motor ? sim.motor.label : '',
-            moving: built.omega.size,
+            moving: built.omega.size + (built.slides ? built.slides.size : 0),
             still: sim.unreached.length,
             playing: false,
+            // 稳态和堵转直接放在对象上，按钮的 title 里就能说清楚「现在这份阻力下转多快」。
+            rpm: sim.result.rpm,
+            stalled: sim.result.stalled,
+            settle: sim.result.settleSeed,
           })
         } catch {
           return null
         }
-      }, [drawSource, isEmpty])
+      }, [drawSource, isEmpty, animLoad, animPower])
       animRef.current = anim
       // animTick 只是让按钮重渲染；真正的状态在 anim 上。
       void animTick
@@ -7877,7 +8125,9 @@ window.__ModuleLoader__.load({
                   className: 'draftb-toggle',
                   'data-on': anim.playing ? '1' : '0',
                   title: anim.playable
-                    ? `从「${anim.motorLabel || '动力源'}」出发：会动的 ${anim.moving} 件，带不动的 ${anim.still} 件`
+                    ? `从「${anim.motorLabel || '动力源'}」出发：会动的 ${anim.moving} 件，带不动的 ${anim.still} 件` +
+                      `；阻力 ${animLoad} N·m 下稳态 ${anim.rpm} rpm` +
+                      (anim.stalled ? '（堵转：顶不动这份负载）' : '')
                     : '这块板上没认出能转的传动件，画不出动作',
                   disabled: !anim.playable,
                   onClick: () => {
@@ -7903,6 +8153,27 @@ window.__ModuleLoader__.load({
                 },
                 ANIM_SPEEDS.map((value) => h('option', { key: value, value }, `${value}×`)),
               )
+            : null,
+          // 执行机构的固定阻力：同一个模型，调大稳态就降、调够大就堵转。
+          // 这是「按材质和体积估算重力 / 设定固定阻力系数到速度平稳点」那条需求的入口——
+          // 之前只有 draft_animate 能传，右栏看不见也调不了。
+          anim && anim.playable
+            ? h(
+                'select',
+                {
+                  className: 'draftb-toggle',
+                  'data-stalled': anim.stalled ? '1' : '0',
+                  title: `执行机构阻力（N·m）。现在稳态 ${anim.rpm} rpm${
+                    anim.settle !== null && anim.settle !== undefined ? `，${anim.settle}s 到位` : ''
+                  }${anim.stalled ? ' —— 已经堵转，电机顶不动这份负载' : ''}`,
+                  value: animLoad,
+                  onChange: (event) => setAnimLoad(Number(event.target.value) || 0),
+                },
+                LOAD_CHOICES.map((value) => h('option', { key: value, value }, `阻 ${value}N·m`)),
+              )
+            : null,
+          anim && anim.playable && anim.stalled
+            ? h('span', { className: 'draftb-sub', key: 'stalled', title: '电机给的力矩顶不动这份阻力' }, '堵转')
             : null,
           h(
             'button',

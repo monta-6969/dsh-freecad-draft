@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, advance, anglesAt, frameAt, poseBoard, massOf, volumeOf, densityOf, inertiaOf, wormSelfLocking, MATERIALS, hideRoles, partClasses } from './core.js'
+import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, inertiaOf, wormSelfLocking, MATERIALS, hideRoles, partClasses } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText } from './host.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -3355,6 +3355,72 @@ test('右栏标签正文渲染得出来，空内容也不会抛', () => {
   assert.ok(classesOf(tree).includes('draftb-head'), '标签页要画出头部')
 })
 
+test('右栏有阻力控件：调大阻力稳态下降，调够大就堵转', async () => {
+  const KEY = 'dsh-freecad-draft.hiddenRoles'
+  sandbox.window.localStorage.removeItem(KEY)
+  const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
+  const normalized = normalize({
+    parts: [
+      { id: 'motor', label: '主电机', shape: 'worm', dims: [20, 60], starts: 4, at: [0, 0, 0], spin: 1500 },
+      { id: 'hub', shape: 'cylinder', dims: [20, 40], at: [0, 0, 50] },
+      { id: 'pulley', label: '带轮', shape: 'pulley', dims: [80, 20], at: [0, 0, 90] },
+    ],
+    links: [],
+  })
+  assert.equal(normalized.ok, true)
+  const state = {
+    ok: true,
+    rev: 9,
+    board: 'sess-tree-root',
+    title: '能调阻力的板',
+    view: 'iso',
+    level: 2,
+    count: 3,
+    parts: normalized.board.parts,
+    links: [],
+    revs: [],
+    boards: [{ key: 'sess-tree-root', title: '能调阻力的板', rev: 9, count: 3, conversation: '测试', updatedAt: new Date().toISOString() }],
+  }
+  const realFetch = sandbox.fetch
+  sandbox.fetch = async () => {
+    sandbox.__loaded = true
+    return { ok: true, json: async () => state }
+  }
+  try {
+    for (const source of sandbox.__sources) {
+      const listener = source.listeners.get('rev')
+      if (listener) listener({})
+    }
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      if (sandbox.__loaded) break
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    const tree = mount(react.createElement(Panel, { useTabInfo: () => ({ tab: { actions: { close() {} } } }) }))
+    const flat = flatten(tree)
+    // 找到阻力下拉框（选项文字是「阻 N N·m」）
+    const loadSelect = flat.find((element) => {
+      if (element.type !== 'select') return false
+      const options = flatten(element.props && element.props.children)
+        .filter((child) => child.type === 'option')
+        .map((child) => String(child.props.children))
+      return options.some((text) => text.startsWith('阻 '))
+    })
+    assert.ok(loadSelect, '该有阻力下拉框')
+    const options = flatten(loadSelect.props.children)
+      .filter((child) => child.type === 'option')
+      .map((child) => Number(child.props.value))
+    assert.ok(options.length >= 3, `该有几个阻力档位：${options}`)
+    assert.ok(options.includes(0.6), '默认档 0.6 N·m 该在选项里')
+    // 跨三个数量级，才看得到「卡死」
+    assert.ok(Math.max(...options) / Math.min(...options) >= 100, `档位跨度该够大：${options}`)
+  } finally {
+    sandbox.fetch = realFetch
+    sandbox.window.localStorage.removeItem(KEY)
+  }
+})
+
 test('右栏下拉框标出子代理的署名：谁的草稿一眼分得清', async () => {
   const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
   assert.ok(Panel)
@@ -3925,6 +3991,155 @@ test('动画：帧描述里有会动的和没被带起来的', () => {
   }
 })
 
+test('齿条不转但在走：线速度等于配对齿轮的圆周速度', () => {
+  // 之前齿条既不在 speeds 也不在 omega 里，动画中「齿轮飞快、齿条纹丝不动」。
+  // 齿条是按 v = ω·r 走直线的，方向是它自己的长度方向（不是回转轴）。
+  const { board } = build({
+    parts: [
+      { id: 'g', shape: 'gear', dims: [80, 14], teeth: 40, at: [0, 0, 0], spin: 60 },
+      { id: 'r', shape: 'rack', dims: [200, 20, 20], at: [50, 0, 0] },
+    ],
+    links: [{ a: 'g', b: 'r', kind: 'rack', mech: true }],
+  })
+  const sim = simulate(board, { duration: 1 })
+  const gear = sim.speeds.find((item) => item.id === 'g')
+  assert.ok(gear, '齿轮该转')
+  assert.equal(sim.slides.length, 1, '齿条该被认成平移件')
+  const rack = sim.slides[0]
+  assert.equal(rack.id, 'r')
+  assert.equal(rack.mate, 'g')
+  // 手算：ω = rpm·2π/60，v = ω·r，r = 分度圆半径 40
+  const omega = (gear.rpm * Math.PI * 2) / 60
+  const want = Math.abs(omega * 40)
+  assert.ok(Math.abs(Math.abs(rack.speed) - want) < 1, `齿条速度该是 ${want.toFixed(1)}，实际 ${rack.speed}`)
+  // 方向是长度方向（本地 +X），不是回转轴 +Z
+  assert.ok(Math.abs(rack.axis[0]) > 0.9, `齿条该沿 X 走，实际 ${JSON.stringify(rack.axis)}`)
+  // 齿条不该出现在「会转」的名单里，也不该被算成「没被带起来」
+  assert.equal(sim.speeds.some((item) => item.id === 'r'), false)
+  assert.equal(sim.unreached.includes('r'), false, '齿条被带起来了，只是走直线')
+})
+
+test('齿条转 90° 之后，走的方向跟着转', () => {
+  const { board } = build({
+    parts: [
+      { id: 'g', shape: 'gear', dims: [80, 14], teeth: 40, at: [0, 0, 0], spin: 60 },
+      { id: 'r', shape: 'rack', dims: [200, 20, 20], at: [50, 0, 0], rot: [0, 0, 90] },
+    ],
+    links: [{ a: 'g', b: 'r', kind: 'rack', mech: true }],
+  })
+  const rack = simulate(board, { duration: 1 }).slides[0]
+  assert.ok(Math.abs(rack.axis[1]) > 0.9, `转 90° 后该沿 Y 走，实际 ${JSON.stringify(rack.axis)}`)
+})
+
+test('齿条在动画里真的会动，而且从 rest 上算不累积', () => {
+  const { board } = build({
+    parts: [
+      { id: 'g', shape: 'gear', dims: [80, 14], teeth: 40, at: [0, 0, 0], spin: 60 },
+      { id: 'r', shape: 'rack', dims: [200, 20, 20], at: [50, 0, 0] },
+    ],
+    links: [{ a: 'g', b: 'r', kind: 'rack', mech: true }],
+  })
+  const compiled = compileBoard(board)
+  const rackPart = compiled.parts.find((part) => part.id === 'r')
+  const before = rackPart.verts.map((v) => v.slice())
+  const anim = createAnimation(board, { duration: 1 })
+  assert.ok(anim.slides.size > 0, '动画对象里该有平移件')
+
+  advance(anim, 1)
+  const offsets = offsetsAt(anim)
+  assert.ok(offsets.r, '这一帧该有齿条的位移')
+  assert.ok(offsets.r.distance > 100, `1 秒该走出可观的距离，实际 ${offsets.r.distance}`)
+
+  poseBoard(compiled, anglesAt(anim), offsets)
+  let moved = 0
+  for (let i = 0; i < before.length; i += 1) moved = Math.max(moved, Math.abs(rackPart.verts[i][0] - before[i][0]))
+  assert.ok(moved > 100, `齿条顶点该真的挪了，实际 ${moved}`)
+
+  // 复位：空 offsets 让它回到起点
+  poseBoard(compiled, {}, {})
+  let back = 0
+  for (let i = 0; i < before.length; i += 1) back = Math.max(back, Math.abs(rackPart.verts[i][0] - before[i][0]))
+  assert.ok(back < 1e-9, `复位误差 ${back}`)
+})
+
+test('帧描述里同时有转角和位移', () => {
+  const { board } = build({
+    parts: [
+      { id: 'g', shape: 'gear', dims: [80, 14], teeth: 40, at: [0, 0, 0], spin: 60 },
+      { id: 'r', shape: 'rack', dims: [200, 20, 20], at: [50, 0, 0] },
+    ],
+    links: [{ a: 'g', b: 'r', kind: 'rack', mech: true }],
+  })
+  const anim = createAnimation(board, { duration: 1 })
+  const frame = frameAt(anim, 0.1)
+  assert.ok(frame.angles.g, '齿轮有转角')
+  assert.ok(frame.offsets.r, '齿条有位移')
+  assert.ok(Array.isArray(frame.sliding), 'frameAt 该报出哪些件在平移')
+  assert.ok(frame.sliding.includes('r'))
+})
+
+test('间歇运动：槽轮是「咔一格、停住」，不是匀速转', () => {
+  // 匀速模型下凸轮/槽轮看起来和齿轮没区别，那正是「动作幅度不由参数决定」。
+  // 真机构：拨盘转一圈，槽轮走一格，其余时间停着。
+  const { board } = build({
+    parts: [
+      { id: 'cam', shape: 'cam', dims: [80, 20], at: [0, 0, 0], spin: 60 },
+      { id: 'gen', shape: 'geneva', dims: [100, 10], teeth: 6, at: [150, 0, 0] },
+    ],
+    links: [{ a: 'cam', b: 'gen', kind: 'mesh', mech: true }],
+  })
+  const anim = createAnimation(board, { duration: 1 })
+  assert.ok(anim.intermittent.has('gen'), '槽轮该被认成间歇从动件')
+  assert.equal(anim.intermittent.has('cam'), false, '凸轮是主动件，它自己匀速转')
+
+  // 采样一整圈，看步长
+  const steps = []
+  let previous = anglesAt(anim).gen
+  for (let i = 0; i < 48; i += 1) {
+    advance(anim, 1 / 48)
+    const now = anglesAt(anim).gen
+    steps.push(now - previous)
+    previous = now
+  }
+  const stops = steps.filter((value) => Math.abs(value) < 1e-9)
+  assert.ok(stops.length > steps.length * 0.3, `该有相当长的停顿，实际停 ${stops.length}/${steps.length}`)
+  // 主动件必须是匀速的
+  const camSteps = []
+  let prevCam = anglesAt(anim).cam
+  for (let i = 0; i < 10; i += 1) {
+    advance(anim, 1 / 100)
+    const now = anglesAt(anim).cam
+    camSteps.push(now - prevCam)
+    prevCam = now
+  }
+  const spread = Math.max(...camSteps) - Math.min(...camSteps)
+  assert.ok(spread < 1e-9, `凸轮该匀速，实际步长差 ${spread}`)
+})
+
+test('间歇运动：槽数决定每格多大', () => {
+  const make = (teeth) =>
+    build({
+      parts: [
+        { id: 'cam', shape: 'cam', dims: [80, 20], at: [0, 0, 0], spin: 60 },
+        { id: 'gen', shape: 'geneva', dims: [100, 10], teeth, at: [150, 0, 0] },
+      ],
+      links: [{ a: 'cam', b: 'gen', kind: 'mesh', mech: true }],
+    }).board
+  // 停在格位上时，转过的角度该是 360/槽数 的整数倍。
+  // 注意取样点要落在**停顿段**里：动着的那一小段本来就在两格之间（u=0.5 时正是 1.5 格）。
+  // cam 转一圈 = 槽轮走一格，动的时间占 1/槽数，所以 0.75 圈处一定已经停住了。
+  for (const teeth of [4, 6, 8]) {
+    const anim = createAnimation(make(teeth), { duration: 1 })
+    const camRpm = anim.omega.get('cam')
+    const oneTurn = (Math.PI * 2) / camRpm // 主动件转一圈要多少秒
+    advance(anim, oneTurn * 0.75)
+    const angle = anglesAt(anim).gen
+    const stepAngle = (Math.PI * 2) / teeth
+    const steps = angle / stepAngle
+    assert.ok(Math.abs(steps - Math.round(steps)) < 0.05, `${teeth} 槽：角度该落在格位上，实际 ${steps.toFixed(3)} 格`)
+  }
+})
+
 test('姿态：转过去再转回 0，顶点回到原位（不累积误差）', () => {
   const compiled = compileBoard(animBoard())
   const before = compiled.parts.map((part) => part.verts.map((v) => v.slice()))
@@ -4340,4 +4555,5 @@ function boundsOf(faceList) {
   return box
 }
 }
+
 

@@ -73,8 +73,10 @@ const workerState = {
   lastMs: 0,
   // 动画：angles 是「这一刻每件转过的弧度」，主线程算好送进来；
   // 这是刻意的分工——动力学在主线程（要能被工具读到），画在这里（要每帧跑）。
+  // offsets 是平移件（齿条）沿轴走了多少毫米，和转角分开两套。
   animating: false,
   angles: null,
+  offsets: null,
   timer: null,
   lastTick: 0,
 }
@@ -93,7 +95,7 @@ function workerPaint() {
   if (!state.baseCtx || !state.compiled) return
   const started = Date.now()
   // 每一帧先把几何转到这一帧的姿态，再投影。poseBoard 只动可转件的顶点（这块板 0.3ms）。
-  if (state.angles) poseBoard(state.compiled, state.angles)
+  if (state.angles) poseBoard(state.compiled, state.angles, state.offsets)
   const frame = buildFrame(
     state.compiled,
     state.camera,
@@ -168,6 +170,7 @@ self.onmessage = (event) => {
     // 主线程算好了这一帧每件转多少度，送过来画。
     case 'pose': {
       state.angles = msg.angles || null
+      state.offsets = msg.offsets || null
       // 照客户端说的档位画。谁发什么就画什么，不在这里猜状态：
       // 播放时客户端每帧发 motion，暂停后补一帧 settle，
       // 之后客户端不再发 pose，普通重绘走 view（档位由拖动状态决定）。
@@ -181,9 +184,11 @@ self.onmessage = (event) => {
       // 光把 angles 置空是不够的：poseBoard 是在顶点上**就地**改的，
       // 置空只表示「以后不再转」，已经转过去的那 40° 还留在顶点里——
       // 于是停下来的板子停在半路，之后拖视角、改窗口大小，投影的都是这个歪掉的姿态。
-      // 空对象等于「每件转 0°」，poseBoard 会从 rest 上把顶点放回去。
-      if (state.angles && state.compiled) poseBoard(state.compiled, {})
+      // 空对象等于「每件转 0°、走 0mm」，poseBoard 会从 rest 上把顶点放回去。
+      // 平移件（齿条）同样要复位，所以 offsets 也要一起传空。
+      if ((state.angles || state.offsets) && state.compiled) poseBoard(state.compiled, {}, {})
       state.angles = null
+      state.offsets = null
       state.quality = 'settle'
       workerSchedule()
       break
@@ -245,3 +250,4 @@ if (process.argv.includes('--check')) {
 writeFileSync(clientPath, nextClient)
 writeFileSync(workerPath, nextWorker)
 console.log(`已生成 client.js 与 worker.js（core.js ${(core.length / 1024).toFixed(1)} KB）`)
+
