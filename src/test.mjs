@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { applyEdits, compileBoard, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard } from './core.js'
+import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText } from './host.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -1481,7 +1481,9 @@ test('回归：啮合是约束——主动轮挪了，从动轮下一版要跟�
 
   const second = normalize(applyEdits(first.board, { parts: [{ id: 'g1', op: 'patch', at: [500, 0, 7] }] }).spec)
   assert.equal(second.ok, true, second.ok ? '' : JSON.stringify(second.error))
-  assert.equal(second.board.parts[1].at[0], 425, '主动轮跟到 500，从动轮必须跟到 500-75')
+  // 从动轮在主动轮的 +X 侧 75 处（初版就摆在那里），主动轮挪到 500，它就该跟到 575。
+  assert.equal(second.board.parts[1].at[0], 575, '主动轮跟到 500，从动轮必须保持 +75 的方位')
+  assert.equal(second.board.parts[1].at[0] - second.board.parts[0].at[0], 75, '中心距还是 75')
   assert.equal(second.board.parts[1].meshed.driver, 'g1')
   assert.equal(inspectBoard(second.board).counts.fit, 0, '求解过就不该再报中心距不对')
 })
@@ -1542,6 +1544,152 @@ test('回归：用户亲手写死坐标的件，求解器不许悄悄搬走', ()
     links: [{ a: 'b1', b: 'b2', kind: 'mesh' }],
   })
   assert.deepEqual(bevel.board.parts[1].at, [0, 0, 60])
+})
+
+// ---------------------------------------------------------------------------
+// 回归：齿条 / 蜗杆 / 带 / 链 —— 也是约束，也每版重算
+// ---------------------------------------------------------------------------
+
+test('齿条：齿轮自己落到分度线上，且第二版跟着齿条走', () => {
+  // 齿条的齿朝本地 +Y。分度线在「高度/2 − 齿高/2」处，齿轮中心要离它一个分度圆半径。
+  const first = normalize({
+    parts: [
+      { id: 'r1', shape: 'rack', dims: [200, 24, 20], teeth: 16, at: [0, 0, 0] },
+      { id: 'g1', shape: 'gear', dims: [60, 14], teeth: 20 },
+    ],
+    links: [{ a: 'g1', b: 'r1', kind: 'rack' }],
+  })
+  assert.equal(first.ok, true, first.ok ? '' : JSON.stringify(first.error))
+  const rack = first.board.parts[0]
+  const gear = first.board.parts[1]
+  // 齿高 = min(24*0.32, (200/16)*0.62) = 7.68；分度线在 12 − 3.84 = 8.16。
+  assert.equal(Math.round(gear.at[1] * 100) / 100, 38.16, '8.16（分度线）+ 30（分度圆半径）')
+  assert.equal(gear.racked.rack, 'r1')
+  assert.equal(inspectBoard(first.board).counts.fit, 0, '解完就不该报分度线对不上')
+
+  // 齿条挪了，第二版齿轮要跟过去。
+  const second = normalize(applyEdits(first.board, { parts: [{ id: 'r1', op: 'patch', at: [0, 100, 0] }] }).spec)
+  assert.equal(second.ok, true, second.ok ? '' : JSON.stringify(second.error))
+  assert.equal(Math.round(second.board.parts[1].at[1] * 100) / 100, 138.16)
+})
+
+test('齿条：用户写死的齿轮位置不动，交给检查报', () => {
+  const bad = normalize({
+    parts: [
+      { id: 'r1', shape: 'rack', dims: [200, 24, 20], teeth: 16, at: [0, 0, 0] },
+      { id: 'g1', shape: 'gear', dims: [60, 14], teeth: 20, at: [0, 150, 0] },
+    ],
+    links: [{ a: 'g1', b: 'r1', kind: 'rack' }],
+  })
+  assert.deepEqual(bad.board.parts[1].at, [0, 150, 0])
+  const fit = inspectBoard(bad.board).issues.find((issue) => issue.code === 'fit')
+  assert.ok(fit, '离分度线 141.84、半径才 30，必须报')
+  assert.match(fit.message, /分度线到齿轮中心/)
+})
+
+test('蜗杆：蜗轮摆到中心距上，两轴垂直', () => {
+  const result = normalize({
+    parts: [
+      { id: 'w1', shape: 'worm', dims: [40, 120], starts: 2, at: [0, 0, 0], rot: [90, 0, 0] },
+      { id: 'g2', shape: 'gear', dims: [80, 14], teeth: 40 },
+    ],
+    links: [{ a: 'w1', b: 'g2', kind: 'worm' }],
+  })
+  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.error))
+  const worm = result.board.parts[0]
+  const wheel = result.board.parts[1]
+  assert.equal(wheel.wormed.worm, 'w1')
+  // 中心距 = 20 + 40
+  const gap = Math.hypot(wheel.at[0] - worm.at[0], wheel.at[1] - worm.at[1], wheel.at[2] - worm.at[2])
+  assert.equal(Math.round(gap * 100) / 100, 60)
+  // 两轴垂直：蜗杆横放时轴沿 −Y，蜗轮得立起来成 ±X。
+  const DEG = Math.PI / 180
+  const axisOf = (rot) => {
+    const rx = rot[0] * DEG
+    const rz = rot[2] * DEG
+    const cy = Math.cos(rx)
+    return [-Math.sin(rx) * Math.sin(rz), -Math.sin(rx) * Math.cos(rz), cy]
+  }
+  const wa = axisOf(worm.rot || [0, 0, 0])
+  const ga = axisOf(wheel.rot || [0, 0, 0])
+  assert.ok(Math.abs(wa[0] * ga[0] + wa[1] * ga[1] + wa[2] * ga[2]) < 0.02, '两轴必须垂直（交错轴）')
+  assert.equal(inspectBoard(result.board).counts.axis, 0)
+})
+
+test('蜗杆：两轴平行时报错，中心距不对也报错', () => {
+  const parallel = normalize({
+    parts: [
+      { id: 'w1', shape: 'worm', dims: [40, 120], at: [0, 0, 0], rot: [90, 0, 0] },
+      { id: 'g2', shape: 'gear', dims: [80, 14], teeth: 40, at: [60, 0, 0], rot: [90, 0, 0] },
+    ],
+    links: [{ a: 'w1', b: 'g2', kind: 'worm' }],
+  })
+  const axis = inspectBoard(parallel.board).issues.find((issue) => issue.code === 'axis')
+  assert.ok(axis, '蜗轮蜗杆两轴平行必须报')
+  assert.match(axis.message, /不垂直/)
+
+  const far = normalize({
+    parts: [
+      { id: 'w1', shape: 'worm', dims: [40, 120], at: [0, 0, 0], rot: [90, 0, 0] },
+      { id: 'g2', shape: 'gear', dims: [80, 14], teeth: 40, at: [300, 0, 0], rot: [90, 0, 90] },
+    ],
+    links: [{ a: 'w1', b: 'g2', kind: 'worm' }],
+  })
+  const fit = inspectBoard(far.board).issues.find((issue) => issue.code === 'fit')
+  assert.ok(fit, '中心距 300 ≠ 60 必须报')
+  assert.match(fit.message, /中心距 300/)
+})
+
+test('带/链：两轮套在一起要报出来', () => {
+  // 带没有固定中心距，但大轮套住小轮、带子要从实体里穿过去，这是错的。
+  const belt = normalize({
+    parts: [
+      { id: 'p1', shape: 'pulley', dims: [200, 30], at: [0, 0, 15] },
+      { id: 'p2', shape: 'pulley', dims: [60, 30], at: [10, 0, 15] },
+    ],
+    links: [{ a: 'p1', b: 'p2', kind: 'belt' }],
+  })
+  const fit = inspectBoard(belt.board).issues.find((issue) => issue.code === 'fit')
+  assert.ok(fit, '中心距 10 远小于半径差，必须报')
+  assert.match(fit.message, /套在一起/)
+
+  // 正常间距不报。
+  const ok = normalize({
+    parts: [
+      { id: 'p1', shape: 'pulley', dims: [200, 30], at: [0, 0, 15] },
+      { id: 'p2', shape: 'pulley', dims: [60, 30], at: [200, 0, 15] },
+    ],
+    links: [{ a: 'p1', b: 'p2', kind: 'belt' }],
+  })
+  assert.equal(inspectBoard(ok.board).counts.fit, 0)
+})
+
+test('齿条/蜗杆都画得出来（不再是有标注没几何）', () => {
+  const rack = normalize({
+    parts: [
+      { id: 'r1', shape: 'rack', dims: [200, 24, 20], teeth: 16, at: [0, 0, 0] },
+      { id: 'g1', shape: 'gear', dims: [60, 14], teeth: 20 },
+    ],
+    links: [{ a: 'g1', b: 'r1', kind: 'rack' }],
+  })
+  const rackGeom = compileMechs(rack.board)
+  assert.equal(rackGeom.overlays.length, 1, '齿条要画出分度线')
+  assert.equal(rackGeom.overlays[0].kind, 'rack')
+  assert.equal(rackGeom.circles.length, 2, '齿轮分度圆（双线）')
+  assert.equal(rackGeom.skipped.length, 0)
+
+  const worm = normalize({
+    parts: [
+      { id: 'w1', shape: 'worm', dims: [40, 120], at: [0, 0, 0], rot: [90, 0, 0] },
+      { id: 'g2', shape: 'gear', dims: [80, 14], teeth: 40 },
+    ],
+    links: [{ a: 'w1', b: 'g2', kind: 'worm' }],
+  })
+  const wormGeom = compileMechs(worm.board)
+  assert.equal(wormGeom.overlays.length, 1, '蜗杆要画出中心距指示线')
+  assert.equal(wormGeom.overlays[0].kind, 'worm')
+  assert.equal(wormGeom.circles.length, 4, '两个分度圆各双线')
+  assert.equal(wormGeom.skipped.length, 0)
 })
 
 test('回归：.draftboard 存盘再读回，落位不能丢', () => {

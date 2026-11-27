@@ -1287,6 +1287,10 @@ export function normalize(input, options) {
   // 清空之后「这件有没有 at」等价于「解出来了没有」，于是顺序问题自然消失：
   // 每轮只解依赖已就位的那些，解不动留到下一轮。落位件贴着被啮合求解过的齿轮时，
   // 拿到的就是齿轮解完之后的坐标，而不是半路上的旧值。
+  // 谁的位置是「用户手写的」：在外面记一遍再进求解。
+  // 后面的自动排布会给没坐标的件塞临时 at，那之后再问「有没有 at」就分不清了。
+  const givenAt = new Set(parts.filter((part) => Array.isArray(part.at)).map((part) => part.id))
+
   const autoLane = parts.filter((part) => !part.at && !part.insert && !part.place)
   const autoIndex = new Map(autoLane.map((part) => [part.id, part]))
   for (const part of autoLane) delete part.auto
@@ -1304,10 +1308,17 @@ export function normalize(input, options) {
 
   // 啮合要保留「用户把从动轮摆在哪一侧」——清空 at 之前先把方位记下来，
   // 否则每版都会按默认的垂直方向重新摆，用户挪到下面去的从动轮会跳回右边。
+  // 只要驱动件的位置可信就够了：从动轮的位置本来就是上一版算出来的，
+  // 正因为它要重算，才需要先记下「它上版在哪一侧」。
   const facing = meshesToSolve(links, byId, warnings, parts)
   for (const mesh of facing) {
     const driven = mesh.driven
-    if (!mesh.driver.at || !Array.isArray(driven.at)) continue
+    if (!givenAt.has(mesh.driver.id) || !Array.isArray(driven.at)) continue
+    // 方位只从两个来源取：
+    //   meshed —— 上一版解出来的「在这件哪一侧」，是意图；
+    //   givenAt —— 用户亲手摆了从动轮，位置就是意图。
+    // 自动排布塞的临时坐标两个都不是，跳过，让它按默认方向首摆。
+    if (!driven.meshed && !givenAt.has(driven.id)) continue
     const axis = applyMatrix(
       rotationMatrix(driven.rotGiven === true ? driven.rot || [0, 0, 0] : mesh.driver.rot || [0, 0, 0]),
       [0, 0, 1],
@@ -1322,18 +1333,69 @@ export function normalize(input, options) {
     if (length > 1e-6) mesh.side = [flat[0] / length, flat[1] / length, flat[2] / length]
   }
 
-  const pending = parts.filter((part) => part.insert || part.place || autoIndex.has(part.id))
+  const meshes = facing
+
+  // 齿条与蜗杆：同样是约束，同样每版重算。和啮合分开解，因为几何关系不一样——
+  // 齿条是「分度线相切」，蜗杆是「两轴垂直交错、蜗杆分度圆与蜗轮分度圆相切」。
+  const racks = racksToSolve(links, byId, parts)
+  const worms = wormsToSolve(links, byId, parts)
+
+  // 蜗杆：保留「用户把蜗轮摆在哪一侧」，否则每版都按默认方向重摆。
+  // 同样只认上一版真解过的位置，自动排布的临时坐标不算。
+  for (const pair of worms) {
+    if (!givenAt.has(pair.driver.id) || !Array.isArray(pair.driven.at)) continue
+    if (!pair.driven.wormed && !givenAt.has(pair.driven.id)) continue
+    const delta = [
+      pair.driven.at[0] - pair.driver.at[0],
+      pair.driven.at[1] - pair.driver.at[1],
+      pair.driven.at[2] - pair.driver.at[2],
+    ]
+    const length = Math.hypot(delta[0], delta[1], delta[2])
+    if (length > 1e-6) pair.side = [delta[0] / length, delta[1] / length, delta[2] / length]
+  }
+
+  // 齿条同理：记下齿轮在齿条哪一侧、沿线摆在哪一段。
+  // 只有「上一版真的解过这一次」才记——自动排布塞的临时坐标不算意图，
+  // 否则首版齿轮会被记在齿条下方，然后一直待在下面。
+  for (const pair of racks) {
+    if (!givenAt.has(pair.driver.id) || !Array.isArray(pair.driven.at)) continue
+    if (!pair.driven.racked && !givenAt.has(pair.driven.id)) continue
+    const line = rackPitchLine(pair.driver)
+    const delta = [
+      pair.driven.at[0] - line.point[0],
+      pair.driven.at[1] - line.point[1],
+      pair.driven.at[2] - line.point[2],
+    ]
+    pair.along = dot3(delta, line.tangent)
+    pair.side = dot3(delta, line.normal)
+  }
+
+  // 谁进求解队列：靠约束定位的件。手写 at 的件不在其中——那是明确的位置意图，
+  // 该由检查去报「中心距 200 ≠ 60」，而不是让求解器悄悄挪走。
+  const solvedIds = (list) => list.filter((item) => !givenAt.has(item.driven.id)).map((item) => item.driven.id)
+  const meshIds = new Set(solvedIds(meshes))
+  const rackIds = new Set(solvedIds(racks))
+  const wormIds = new Set(solvedIds(worms))
+
+  const pending = parts.filter(
+    (part) =>
+      part.insert ||
+      part.place ||
+      autoIndex.has(part.id) ||
+      meshIds.has(part.id) ||
+      rackIds.has(part.id) ||
+      wormIds.has(part.id),
+  )
   for (const part of pending) {
     delete part.at
     delete part.buriedIn
     delete part.placedOn
-    delete part.meshed
+    // meshed / racked / wormed 不删：它们是「这件由谁带出来」的意图记录，
+    // 不是坐标。上面已经用它们读过方位快照，求解完会重新写回。
     delete part.axisSolved
     delete part.phaseSolved
     if (part.rotGiven !== true) delete part.rot
   }
-
-  const meshes = facing
 
   /** 自动排布：按数组顺序沿 +X 把还没落地的件依次摆开。 */
   const autoPlace = (part) => {
@@ -1400,6 +1462,10 @@ export function normalize(input, options) {
     }
     const mesh = meshes.find((item) => item.driven.id === part.id)
     if (mesh) return solveMesh(mesh, byId) === true
+    const rackPair = racks.find((item) => item.driven.id === part.id)
+    if (rackPair) return solveRack(rackPair, byId) === true
+    const wormPair = worms.find((item) => item.driven.id === part.id)
+    if (wormPair) return solveWorm(wormPair, byId) === true
     return autoPlace(part)
   }
 
@@ -1516,11 +1582,13 @@ export function applyEdits(previous, request) {
         delete part.at
         if (part.rotGiven !== true) delete part.rot
       }
-      // 啮合同理：从动轮那个中心距是上一版解出来的，不是用户摆的。
-      // 留着它，第二版主动轮挪到哪从动轮都不跟——和落位踩过的坑一模一样。
-      if (part.meshed) {
+      // 啮合/齿条/蜗杆同理：从动件那个坐标是上一版解出来的，不是用户摆的。
+      // 留着它，第二版主动件挪到哪它都不跟——和落位踩过的坑一模一样。
+      //
+      // 但标记要留着：它记的是「这件是被谁带出来的」，是**意图**不是坐标。
+      // 下一版靠它决定「沿用上一版摆在哪一侧」，也靠它区分用户手写与求解结果。
+      if (part.meshed || part.racked || part.wormed) {
         delete part.at
-        delete part.meshed
         delete part.axisSolved
         delete part.phaseSolved
         if (part.rotGiven !== true) delete part.rot
@@ -2252,9 +2320,14 @@ export function inspectBoard(board, options) {
     const a = parts.find((part) => part.id === mech.a)
     const b = parts.find((part) => part.id === mech.b)
     if (!a || !b) continue
+    // 齿条不是圆盘，roundOf 对它返回 null，所以下面按 kind 分开处理时不能一刀切 continue。
     const A = roundOf(a)
     const B = roundOf(b)
-    if (!A || !B) continue
+    if (!A || !B) {
+      // 齿轮齿条这条只需要齿轮的分度圆，齿条那边用分度线，别处照旧跳过。
+      if (mech.kind === 'rack') checkRackGap(a, b, issues, roundOf)
+      continue
+    }
     const dot = Math.abs(dot3(A.axis, B.axis))
     // 蜗杆/锥齿本来就是交错的，不按平行要求。
     const parallelRequired = mech.kind === 'belt' || mech.kind === 'chain' || mech.kind === 'mesh'
@@ -2270,6 +2343,23 @@ export function inspectBoard(board, options) {
         hint: '带/链/啮合都要求两轴平行；两轴相交的是锥齿（bevel）或蜗杆（worm），用对了 kind 就不会报',
       })
     }
+    if (mech.kind === 'belt' || mech.kind === 'chain') {
+      // 带/链没有固定中心距（想放多远放多远），但两轮**不能互相插进去**：
+      // 中心距必须大于两半径之差，否则一盘嵌进另一盘，带子要从实体里穿过去。
+      const gap = centerGap(a, b, A.axis)
+      const clear = Math.abs(A.radius - B.radius)
+      if (gap.planar < clear - 0.5) {
+        issues.push({
+          code: 'fit',
+          level: 'error',
+          parts: [mech.a, mech.b],
+          message: `${{ belt: '带', chain: '链' }[mech.kind]} ${labelOf(a)}→${labelOf(b)} 的中心距 ${round2(
+            gap.planar,
+          )} 小于两轮半径差 ${round2(clear)}，两个轮子套在一起了`,
+          hint: '带/链的两轮要分开：中心距至少大于两半径之差（大轮在外、小轮在内那样同心是不成立的）',
+        })
+      }
+    }
     if (mech.kind === 'mesh') {
       const gap = centerGap(a, b, A.axis)
       const want = A.pitch + B.pitch
@@ -2282,6 +2372,42 @@ export function inspectBoard(board, options) {
           message: `啮合 ${labelOf(a)}×${labelOf(b)} 的中心距 ${round2(gap.planar)} ≠ 分度圆半径和 ${round2(want)}`,
           hint: '齿轮要真的咬上，中心距必须等于两分度圆半径之和；差得远就会一个咬不进去、一个悬空',
         })
+      }
+    }
+    if (mech.kind === 'rack') {
+      checkRackGap(a, b, issues, roundOf)
+    }
+    if (mech.kind === 'worm') {
+      // 蜗轮蜗杆：两轴必须垂直，中心距等于两分度圆半径之和。
+      const worm = a.shape === 'worm' ? a : b.shape === 'worm' ? b : null
+      if (!worm) continue
+      const wheel = worm === a ? b : a
+      const WA = roundOf(worm)
+      const WB = roundOf(wheel)
+      if (!WA || !WB) continue
+      const parallel = Math.abs(dot3(WA.axis, WB.axis))
+      if (parallel > 0.05) {
+        const off = Math.acos(Math.min(1, parallel)) * (180 / Math.PI)
+        issues.push({
+          code: 'axis',
+          level: 'error',
+          parts: [mech.a, mech.b],
+          message: `蜗轮蜗杆 ${labelOf(worm)}×${labelOf(wheel)} 的两轴不垂直，差了 ${round2(90 - off)}°`,
+          hint: '蜗杆和蜗轮是交错轴传动，两轴必须成 90°；把它俩摆成垂直的那一版才是蜗轮蜗杆',
+        })
+      }
+      if (Array.isArray(worm.at) && Array.isArray(wheel.at)) {
+        const want = WA.pitch + WB.pitch
+        const off = centerGap(worm, wheel, WA.axis).planar
+        if (Math.abs(off - want) > Math.max(2, want * MESH_GAP_TOL)) {
+          issues.push({
+            code: 'fit',
+            level: 'warn',
+            parts: [mech.a, mech.b],
+            message: `蜗轮蜗杆 ${labelOf(worm)}×${labelOf(wheel)} 的中心距 ${round2(off)} ≠ 分度圆半径和 ${round2(want)}`,
+            hint: '中心距要等于蜗杆和蜗轮的分度圆半径之和，否则一个悬空一个插进去',
+          })
+        }
       }
     }
   }
@@ -3431,6 +3557,11 @@ export function roundOf(part) {
       // 带绕在轮缘上，不是埋在 V 槽里；贴着外径画才看得见。
       diameter = part.dims[0] * 0.995
       break
+    case 'worm':
+    case 'screw':
+      // 蜗杆也是「Φ×长」的轴向件：它和蜗轮啮合，中心距按这两个分度圆半径算。
+      diameter = part.dims[0]
+      break
     default:
       return null
   }
@@ -3597,10 +3728,27 @@ function solveMesh(mesh, byId) {
   }
 
   const axis = applyMatrix(rotationMatrix(driven.rot || [0, 0, 0]), [0, 0, 1])
-  // 连心线方向：沿用清理前记下的方位（用户摆在从动轮哪一侧就留在哪一侧）。
-  // 没记到就挑一个垂直于轴的默认方向，别拿 NaN 去污染 at。
+  // 连心线方向：沿用快照里记下的方位（用户摆在从动轮哪一侧就留在哪一侧）。
+  // 没有快照就取主动轮自己的 +X 方向——那正是自动排布的走向，
+  // 否则首次摆放会莫名其妙落到主动轮左边（crossNorm 出来是 −X）。
   let u = mesh.side
-  if (!u) u = crossNorm(axis, [0, 1, 0]) || crossNorm(axis, [1, 0, 0]) || [1, 0, 0]
+  if (!u) {
+    // 链条上第二段往后：主动轮自己就是被上一级摆到 +X 侧的，
+    // 直接沿用「主动轮相对它上一级的方位」比重新推一遍稳得多。
+    const inherited = mesh.driver.meshed && mesh.driver.meshSide
+    if (inherited) {
+      u = mesh.driver.meshSide
+    } else {
+      const localX = applyMatrix(rotationMatrix(mesh.driver.rot || [0, 0, 0]), [1, 0, 0])
+      // 投影到「垂直于轴」的平面里，保证连心线真的横着。
+      const alongX = dot3(localX, axis)
+      const flatX = [localX[0] - axis[0] * alongX, localX[1] - axis[1] * alongX, localX[2] - axis[2] * alongX]
+      const lengthX = Math.hypot(flatX[0], flatX[1], flatX[2])
+      u = lengthX > 1e-6 ? [flatX[0] / lengthX, flatX[1] / lengthX, flatX[2] / lengthX] : [1, 0, 0]
+    }
+  }
+  // 记下这一级用的方位，链上下一级可以照抄，免得每级都独立推一次、越推越歪。
+  driven.meshSide = u.slice()
   // 从动轮此刻还没有 at（进求解前清掉了），所以轴向间距按上一版记下的方位算，
   // 新版第一次摆、没有方位时就落在同一端面上——平齐总比凭空错开一截好解释。
   const along = mesh.along || 0
@@ -3630,6 +3778,237 @@ function solveMesh(mesh, byId) {
       driven.phaseSolved = true
     }
   }
+  return true
+}
+
+// ---------------------------------------------------------------------------
+// 齿条 / 蜗杆：也是约束，也每版重算
+// ---------------------------------------------------------------------------
+
+/**
+ * 齿条：齿轮的分度圆要**切在齿条的分度线**上。
+ *
+ * 齿条的齿朝自身 +Y 边（见 rackProfile：齿槽沿 X 排开、齿顶在 +Y 那侧），
+ * 所以「分度线」就是齿条中心沿 +Y 偏移 高度/2 − 齿高 的那条线，
+ * 齿轮中心要落在它外面一个分度圆半径的地方。
+ *
+ * 和啮合一样：用户亲手写死坐标的件不动，交给检查去报。
+ */
+function racksToSolve(links, byId, parts) {
+  const rankOf = (part) => {
+    const at = (parts || []).indexOf(part)
+    return at < 0 ? Number.MAX_SAFE_INTEGER : at
+  }
+  const out = []
+  for (const link of links) {
+    if (link.mech !== true || link.kind !== 'rack') continue
+    const pa = byId.get(link.a)
+    const pb = byId.get(link.b)
+    if (!pa || !pb) continue
+    const gear = pa.shape === 'rack' ? pb : pa
+    const rack = pa.shape === 'rack' ? pa : pb
+    if (rack.shape !== 'rack') continue
+    if (gear.shape === 'rack') continue
+    const info = roundOf(gear)
+    if (!info) continue
+    out.push({ driver: rack, driven: gear, info, rank: rankOf(gear) })
+  }
+  // 一个齿轮只能被一条齿条驱动（多齿条就是过约束了）：取板上最靠前的那条，其余交检查。
+  out.sort((a, b) => a.rank - b.rank)
+  const seen = new Set()
+  return out.filter((item) => {
+    if (seen.has(item.driven.id)) return false
+    seen.add(item.driven.id)
+    return true
+  })
+}
+
+/**
+ * 检查齿轮齿条那一对：齿轮中心到齿条分度线的距离要等于分度圆半径。
+ * 齿条不是圆盘，roundOf 对它返回 null，所以这条检查不能挂在「两件都得有分度圆」那个前提上。
+ */
+function checkRackGap(a, b, issues, roundOfPart) {
+  const rack = a.shape === 'rack' ? a : b
+  const gear = rack === a ? b : a
+  if (rack.shape !== 'rack') return
+  const info = roundOfPart(gear)
+  if (!info || !Array.isArray(rack.at) || !Array.isArray(gear.at)) return
+  const line = rackPitchLine(rack)
+  const delta = [gear.at[0] - line.point[0], gear.at[1] - line.point[1], gear.at[2] - line.point[2]]
+  const off = Math.abs(dot3(delta, line.normal))
+  const want = info.pitch
+  if (off - want > Math.max(2, want * MESH_GAP_TOL)) {
+    issues.push({
+      code: 'fit',
+      level: 'warn',
+      parts: [rack.id, gear.id],
+      message: `齿条 ${labelOf(rack)}×${labelOf(gear)} 的分度线到齿轮中心 ${round2(off)} ≠ 分度圆半径 ${round2(want)}`,
+      hint: '齿条的分度线要和齿轮的分度圆相切；差得远就是一个悬空、一个插进去',
+    })
+  }
+}
+
+/** 齿条分度线：齿条本地 +Y 方向、离中心 高度/2 − 齿高 的那条线在世界里的位置。 */
+function rackPitchLine(rack) {
+  const width = rack.dims[1]
+  const length = rack.dims[0]
+  const teeth = Math.max(1, Math.round(rack.teeth || 16))
+  const pitch = length / teeth
+  const height = Math.min(width * 0.32, pitch * 0.62)
+  // 齿顶在 +Y，齿根在 +Y − 高度；分度线取齿高中线。
+  const offset = width / 2 - height / 2
+  const rotation = rotationMatrix(rack.rot || [0, 0, 0])
+  const normal = applyMatrix(rotation, [0, 1, 0])
+  return {
+    point: [
+      rack.at[0] + normal[0] * offset,
+      rack.at[1] + normal[1] * offset,
+      rack.at[2] + normal[2] * offset,
+    ],
+    normal,
+    tangent: applyMatrix(rotation, [1, 0, 0]),
+    axis: applyMatrix(rotation, [0, 0, 1]),
+  }
+}
+
+/**
+ * 解一条齿条约束：把齿轮摆到「分度圆切齿条分度线」的位置上。
+ *
+ * 齿条自己不动（它是基准）。齿轮只沿分度线的法向调整，沿线方向保持用户摆的位置——
+ * 那是「齿轮在齿条哪一段上」的意图，不该被求解器抹掉。
+ */
+function solveRack(pair, byId) {
+  const rack = byId.get(pair.driver.id)
+  const gear = byId.get(pair.driven.id)
+  if (!rack || !gear) return false
+  if (!Array.isArray(rack.at)) return false
+  const info = roundOf(gear)
+  if (!info) return true
+  const line = rackPitchLine(rack)
+  const radius = info.pitch
+  if (!(radius > 0)) return true
+
+  const gearAxis = applyMatrix(rotationMatrix(gear.rot || [0, 0, 0]), [0, 0, 1])
+  // 齿条分度线方向就是齿轮的轴线方向时，两者不是齿轮齿条关系（更像带/链），不解。
+  if (Math.abs(dot3(gearAxis, line.axis)) < 0.9) {
+    return true
+  }
+
+  // 沿线方向保留用户摆的位置：快照里记着「齿轮在齿条哪一段上」。没有快照就摆中间。
+  const alongTangent = pair.along || 0
+  // 齿轮在分度线的哪一侧就留在哪一侧，只把距离改成半径。
+  // 首版没有快照（pair.side 未定义）时落在齿顶那侧——那是「齿轮咬在齿条上」的正常样子。
+  const side = pair.side === undefined ? 1 : pair.side >= 0 ? 1 : -1
+  const base = [
+    line.point[0] + line.tangent[0] * alongTangent,
+    line.point[1] + line.tangent[1] * alongTangent,
+    line.point[2] + line.tangent[2] * alongTangent,
+  ]
+  gear.at = [
+    base[0] + line.normal[0] * radius * side,
+    base[1] + line.normal[1] * radius * side,
+    base[2] + line.normal[2] * radius * side,
+  ]
+  delete gear.auto
+  gear.racked = { rack: rack.id, radius: round2(radius) }
+  return true
+}
+
+/**
+ * 蜗杆：两轴垂直**交错**（不是相交），蜗杆的分度圆与蜗轮的分度圆相切。
+ *
+ * 蜗杆的轴是它自己的 +Z（wormMesh 绕 Z 长出螺旋），蜗轮的轴也是自己的 +Z；
+ * 两者要垂直。蜗杆中心到蜗轮中心的距离 = 蜗杆分度圆半径 + 蜗轮分度圆半径。
+ *
+ * 只解「蜗轮」的位置（蜗杆是主动件，通常用户先摆它）。两件事一起做：
+ *   1. 蜗轮轴摆成与蜗杆轴垂直；
+ *   2. 蜗轮中心摆到中心距上，落在垂直于蜗杆轴的平面里。
+ */
+function wormsToSolve(links, byId, parts) {
+  const rankOf = (part) => {
+    const at = (parts || []).indexOf(part)
+    return at < 0 ? Number.MAX_SAFE_INTEGER : at
+  }
+  const out = []
+  for (const link of links) {
+    if (link.mech !== true || link.kind !== 'worm') continue
+    const pa = byId.get(link.a)
+    const pb = byId.get(link.b)
+    if (!pa || !pb) continue
+    const worm = pa.shape === 'worm' ? pa : pb.shape === 'worm' ? pb : null
+    if (!worm) continue
+    const wheel = worm === pa ? pb : pa
+    if (wheel.shape === 'worm') continue
+    const info = roundOf(wheel)
+    if (!info) continue
+    out.push({ driver: worm, driven: wheel, rank: rankOf(wheel) })
+  }
+  out.sort((a, b) => a.rank - b.rank)
+  const seen = new Set()
+  return out.filter((item) => {
+    if (seen.has(item.driven.id)) return false
+    seen.add(item.driven.id)
+    return true
+  })
+}
+
+function solveWorm(pair, byId) {
+  const worm = byId.get(pair.driver.id)
+  const wheel = byId.get(pair.driven.id)
+  if (!worm || !wheel) return false
+  if (!Array.isArray(worm.at)) return false
+  const W = roundOf(worm)
+  const G = roundOf(wheel)
+  if (!W || !G) return true
+  const want = W.pitch + G.pitch
+  if (!(want > 0)) return true
+
+  // 蜗轮轴必须与蜗杆轴**垂直**（两轴交错，不是相交）。用户没自己写 rot 就摆正它。
+  //
+  // 约定（实测 rotationMatrix）：rot=[90,0,yaw] 把本地 +Z 转到 (sin yaw, −cos yaw, 0)。
+  // 蜗杆横放时轴沿 −Y，蜗轮要垂直 → 轴落在 XZ 平面。这里**先定目标轴再赋 rot**：
+  // 光看「当前 rot 和蜗杆轴垂不垂直」不行——rot 被清空后默认是 +Z，
+  // 恰好和 −Y 垂直，于是永远不解，蜗轮也就永远立不起来。
+  const wormAxis = normalize3(applyMatrix(rotationMatrix(worm.rot || [0, 0, 0]), [0, 0, 1]))
+  let wheelAxis
+  if (wheel.rotGiven === true) {
+    wheelAxis = applyMatrix(rotationMatrix(wheel.rot || [0, 0, 0]), [0, 0, 1])
+  } else {
+    const flat = [wormAxis[0], wormAxis[1], 0]
+    const flatLen = Math.hypot(flat[0], flat[1])
+    // 垂直于蜗杆轴的水平方向；蜗杆正好竖放时就随便挑一个。
+    const target = flatLen > 1e-6 ? [-flat[1] / flatLen, flat[0] / flatLen, 0] : [1, 0, 0]
+    wheelAxis = target
+    // target 在水平面里 → rot 取 [90,0,yaw]，yaw 由 (sin yaw, −cos yaw, 0) = target 反解。
+    if (Math.abs(wheelAxis[2]) < 0.98) {
+      const yaw = Math.atan2(target[0], -target[1]) * (180 / Math.PI)
+      wheel.rot = [90, 0, Math.round(yaw * 1000) / 1000]
+    } else {
+      // 目标轴几乎竖直：那蜗杆就是横的，不该走到这里——退回「轴朝 +Z」。
+      wheel.rot = [0, 0, 0]
+    }
+    wheel.axisSolved = true
+  }
+
+  // 蜗杆是基准；蜗轮摆到中心距上。方向沿用上一版记下的方位，没有就挑一个水平方向——
+  // 蜗杆横放（轴沿 −Y）时，蜗轮该往水平面里摆开，不能挑到竖直方向上去，
+  // 否则蜗轮会悬在蜗杆正上方、看着像两件不相干的东西。默认取 +X，与自动排布同向。
+  const guess =
+    pair.side ||
+    crossNorm(wormAxis, [0, 0, 1]) ||
+    crossNorm(wormAxis, [1, 0, 0]) ||
+    crossNorm(wormAxis, [0, 1, 0]) ||
+    [1, 0, 0]
+  // crossNorm 给的符号可能朝 −X，翻一下让首版落在 +X 那侧，和别处一致。
+  const forward = guess[0] !== 0 ? guess[0] > 0 : guess[2] >= 0
+  const direction = forward ? guess : [-guess[0], -guess[1], -guess[2]]
+  wheel.at = [
+    worm.at[0] + direction[0] * want,
+    worm.at[1] + direction[1] * want,
+    worm.at[2] + direction[2] * want,
+  ]
+  delete wheel.auto
+  wheel.wormed = { worm: worm.id, distance: round2(want) }
   return true
 }
 
@@ -3843,7 +4222,7 @@ function shadeFaces(color, verts, faces) {
   })
 }
 
-const MECH_COLOR = { belt: '#4c5563', chain: '#5b6472', mesh: '#8b5cf6' }
+const MECH_COLOR = { belt: '#4c5563', chain: '#5b6472', mesh: '#8b5cf6', rack: '#d97706', worm: '#0ea5e9' }
 
 /**
  * 传动副的世界空间几何：带/链是实体带，啮合是分度圆虚线圈。
@@ -3888,6 +4267,75 @@ export function compileMechs(board) {
         circles.push({ center: part.at, axis: info.axis, radius: info.pitch, color: MECH_COLOR.mesh })
         circles.push({ center: part.at, axis: info.axis, radius: info.pitch * 0.985, color: MECH_COLOR.mesh })
       }
+      continue
+    }
+    if (mech.kind === 'rack') {
+      // 齿轮齿条：画齿轮的分度圆 + 齿条的分度线，两条相切才叫真的咬上了。
+      const rack = a.shape === 'rack' ? a : b
+      const gear = rack === a ? b : a
+      if (rack.shape !== 'rack') continue
+      const info = roundOf(gear)
+      if (info) {
+        circles.push({ center: gear.at, axis: info.axis, radius: info.pitch, color: MECH_COLOR.rack })
+        circles.push({ center: gear.at, axis: info.axis, radius: info.pitch * 0.985, color: MECH_COLOR.rack })
+      }
+      const line = rackPitchLine(rack)
+      const reach = rack.dims[0] / 2
+      const thickness = Math.max(1.2, Math.min(4, rack.dims[1] * 0.08))
+      const half = rack.dims[2] / 2
+      // 分度线画成一根细长的扁条：沿齿条长度方向，宽度取齿条厚度。
+      const mesh = ribbonMesh(
+        [
+          [line.point[0] - line.tangent[0] * reach, line.point[1] - line.tangent[1] * reach, line.point[2] - line.tangent[2] * reach],
+          [line.point[0] + line.tangent[0] * reach, line.point[1] + line.tangent[1] * reach, line.point[2] + line.tangent[2] * reach],
+        ],
+        Math.max(2, half * 2),
+        thickness,
+        line.normal,
+      )
+      if (mesh) {
+        overlays.push({
+          id: `rack-${a.id}-${b.id}`,
+          kind: 'rack',
+          color: MECH_COLOR.rack,
+          alpha: 0.8,
+          verts: mesh.verts,
+          faces: shadeFaces(MECH_COLOR.rack, mesh.verts, mesh.faces),
+          edges: [],
+          dashed: false,
+        })
+      }
+      continue
+    }
+    if (mech.kind === 'worm') {
+      // 蜗轮蜗杆：两轮分度圆都画出来，外加一条中心距指示线——两轴垂直交错，
+      // 光看两个圆是看不出「它们在咬」的。
+      const worm = a.shape === 'worm' ? a : b.shape === 'worm' ? b : null
+      if (!worm) continue
+      const wheel = worm === a ? b : a
+      for (const part of [worm, wheel]) {
+        const info = roundOf(part)
+        if (!info) continue
+        circles.push({ center: part.at, axis: info.axis, radius: info.pitch, color: MECH_COLOR.worm })
+        circles.push({ center: part.at, axis: info.axis, radius: info.pitch * 0.985, color: MECH_COLOR.worm })
+      }
+      if (Array.isArray(worm.at) && Array.isArray(wheel.at)) {
+        const thickness = Math.max(1.2, Math.min(4, Math.min(roundOf(worm)?.pitch || 10, roundOf(wheel)?.pitch || 10) * 0.08))
+        const mesh = ribbonMesh([worm.at.slice(), wheel.at.slice()], 3, thickness, axisOfPart(worm))
+        if (mesh) {
+          overlays.push({
+            id: `worm-${a.id}-${b.id}`,
+            kind: 'worm',
+            color: MECH_COLOR.worm,
+            alpha: 0.7,
+            verts: mesh.verts,
+            faces: shadeFaces(MECH_COLOR.worm, mesh.verts, mesh.faces),
+            edges: [],
+            dashed: false,
+          })
+        }
+      }
+      continue
     }
   }
   return { overlays, circles, skipped }
