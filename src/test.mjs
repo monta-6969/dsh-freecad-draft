@@ -5700,3 +5700,81 @@ test('提示词：长度控制在预算内', () => {
   assert.ok(persona.length <= 3340, `提示词 ${persona.length} 字，超出 3340 的预算`)
 })
 }
+
+// ---- 轴够不够长（reach）-------------------------------------------
+{
+const wallSpec = (length, extra) => normalize({
+  parts: [
+    { id: 'base', shape: 'plate', dims: [620, 320, 12] },
+    {
+      id: 'wall1', shape: 'plate', dims: [220, 200, 12], rot: [0, 90, 0], place: { on: 'base/top', at: [-160, 0], mine: 'right' },
+      features: [{ kind: 'bore', dia: 22, at: [0, 0] }],
+    },
+    {
+      id: 'wall2', shape: 'plate', dims: [220, 200, 12], rot: [0, 90, 0], place: { on: 'base/top', at: [160, 0], mine: 'right' },
+      features: [{ kind: 'bore', dia: 22, at: [0, 0] }],
+    },
+    { id: 'shaft', shape: 'rod', dims: [20, length], mount: { on: 'wall1' }, ...(extra || {}) },
+  ],
+})
+
+test('轴长：轴太短、够不到第二块支板的孔 → 报 reach', () => {
+  // 这是装配里最安静的错：孔对得正正的，几何上什么都不撞，
+  // 板子上看着一切正常，画出来才发现轴根本没到那块板。
+  const result = wallSpec(460)
+  assert.equal(result.ok, true, JSON.stringify(result.error))
+  const report = inspectBoard(result.board)
+  const issue = report.issues.find((item) => item.code === 'reach')
+  assert.ok(issue, `轴短了却没报 reach：${report.issues.map((i) => i.code).join(',')}`)
+  assert.match(issue.hint, /dims\[1\]/, `提示没说该怎么加长：${issue.hint}`)
+})
+
+test('轴长：加长到够得着就不报了', () => {
+  const result = wallSpec(700)
+  const report = inspectBoard(result.board)
+  assert.equal(report.issues.filter((item) => item.code === 'reach').length, 0)
+})
+
+test('轴长：孔和轴不同轴时不报（那是巧合，不是本来要穿轴）', () => {
+  // 板子边上随手开的一个孔，轴从它旁边过去——不该被当成「轴没伸进去」。
+  const result = normalize({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [400, 300, 12] },
+      {
+        id: 'wall', shape: 'plate', dims: [200, 200, 12], rot: [0, 90, 0], place: { on: 'base/top', mine: 'right' },
+        features: [{ kind: 'bore', dia: 22, at: [60, 60] }],
+      },
+      { id: 'shaft', shape: 'rod', dims: [20, 200], at: [200, 0, 200] },
+    ],
+  })
+  assert.equal(result.ok, true, JSON.stringify(result.error))
+  const reach = inspectBoard(result.board).issues.filter((item) => item.code === 'reach')
+  assert.equal(reach.length, 0, `偏心孔被误报了：${reach.map((i) => i.message).join(' / ')}`)
+})
+
+test('轴长：孔比轴细的时候不报（那本来就不是给这根轴的孔）', () => {
+  const result = normalize({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [400, 300, 12] },
+      {
+        id: 'wall', shape: 'plate', dims: [200, 200, 12], rot: [0, 90, 0], place: { on: 'base/top', mine: 'right' },
+        features: [{ kind: 'bore', dia: 8, at: [0, 0] }],
+      },
+      // ⌀40 的轴，孔只有 ⌀8：不可能穿过去
+      { id: 'shaft', shape: 'rod', dims: [40, 200], at: [200, 0, 200] },
+    ],
+  })
+  assert.equal(result.ok, true, JSON.stringify(result.error))
+  assert.equal(inspectBoard(result.board).issues.filter((item) => item.code === 'reach').length, 0)
+})
+
+test('轴长：真实板子上零误报', () => {
+  // 164 件的真板，一块上几十根轴、几十个孔。这条检查要是会误报，
+  // 一上来就会刷出几十条假 error，把四条真断链埋掉。
+  const file = 'C:/Users/mota/Desktop/工程自动化/竹序/R10/drafts/竹管四刀正交分瓣机-·-A角传动单元（展开）.draftboard'
+  if (!existsSync(file)) return
+  const board = JSON.parse(readFileSync(file, 'utf8'))
+  const reach = inspectBoard(board).issues.filter((item) => item.code === 'reach')
+  assert.equal(reach.length, 0, `真板上出现了 reach 误报：${reach.slice(0, 3).map((i) => i.message).join(' / ')}`)
+})
+}

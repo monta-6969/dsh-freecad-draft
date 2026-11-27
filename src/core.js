@@ -3013,6 +3013,64 @@ export function inspectBoard(board, options) {
     }
   }
 
+  // ---- 轴没有伸到孔里 ----------------------------------------------------
+  //
+  // 「一根轴穿过两块支板的孔」是装配里最常见的结构，而它错起来最安静：
+  // 轴太短、孔对得正正的、几何上什么都不撞——板子上看上去一切正常，
+  // 只有画出来才发现轴根本没有到第二块板，那边的孔是空的。
+  //
+  // 判据：某个带孔的件，孔心线**与一根轴共线**、孔径也够，可轴的实体够不到那个孔。
+  // 三条同时成立才报，避免把「随手开的一个孔」也当成「本来要穿轴的」。
+  for (const part of parts) {
+    if (part.hidden) continue
+    // 只有「轴类」才谈得上伸不伸得到：盘状的、块状的没有这个长度问题。
+    const shaftLike = part.shape === 'cylinder' || part.shape === 'rod' || part.shape === 'screw' || part.shape === 'worm'
+    if (!shaftLike) continue
+    const axis = axisOfPart(part)
+    const half = part.extent[2] / 2
+    const ends = [
+      [part.at[0] - axis[0] * half, part.at[1] - axis[1] * half, part.at[2] - axis[2] * half],
+      [part.at[0] + axis[0] * half, part.at[1] + axis[1] * half, part.at[2] + axis[2] * half],
+    ]
+    const ownDia = Math.min(part.extent[0], part.extent[1])
+    for (const other of parts) {
+      if (other === part || other.hidden) continue
+      // 已经声明过套在它上面的件不算——那是套装关系，长度由它自己的 dims 定。
+      if (other.mount && other.mount.hostId === part.id) continue
+      for (const hole of holesOf(other)) {
+        // 孔径要装得下这根轴，否则本来就不是给它的孔。
+        if (ownDia > hole.radius * 2 * 1.05) continue
+        const delta = [part.at[0] - hole.c[0], part.at[1] - hole.c[1], part.at[2] - hole.c[2]]
+        const along = dot3(delta, hole.axis)
+        const perp = Math.hypot(
+          delta[0] - hole.axis[0] * along,
+          delta[1] - hole.axis[1] * along,
+          delta[2] - hole.axis[2] * along,
+        )
+        // 必须真的同轴：偏心超过孔半径就说明这个孔不是给这根轴的。
+        if (perp > hole.radius) continue
+        // 轴的轴向要和孔的轴向平行，否则「同轴」是巧合。
+        if (Math.abs(dot3(axis, hole.axis)) < 0.995) continue
+        // 孔心落在轴的哪一头、差多少。
+        const reach = ends.reduce((best, end) => Math.min(best, distance(end, hole.c)), Infinity)
+        const centerGap = distance(part.at, hole.c)
+        // 轴心已经越过孔 = 够得到；否则看最近的轴端离孔心还有多远。
+        const spanEnds = ends.map((end) => dot3([end[0] - hole.c[0], end[1] - hole.c[1], end[2] - hole.c[2]], hole.axis))
+        const covered = Math.min(...spanEnds) <= 0 && Math.max(...spanEnds) >= 0
+        if (covered) continue
+        // 孔在轴的延长线上，但轴够不到它。
+        if (centerGap <= half) continue // 孔心在轴身范围内，那是够的
+        issues.push({
+          code: 'reach',
+          level: 'error',
+          parts: [part.id, other.id],
+          message: `${labelOf(other)} 的孔 ⌀${round2(hole.radius * 2)} 对着 ${labelOf(part)}，但轴只到 ${round2(reach)}mm 外，没伸进去`,
+          hint: `把 ${part.id} 的 dims[1] 加长到至少 ${Math.round((centerGap + half) * 10) / 10}mm（现在是 ${round2(part.dims[1])}），或者把 ${other.id} 挪近 ${Math.round(reach)}mm`,
+        })
+      }
+    }
+  }
+
   // ---- 该贴的贴住了没有 --------------------------------------------------
   for (const part of parts) {
     if (!part.placedOn) continue
@@ -3051,12 +3109,28 @@ export function inspectBoard(board, options) {
     const dot = dot3(own.n, target.n)
     if (dot > -0.995) {
       const off = Math.acos(clamp(-dot, -1, 1)) * (180 / Math.PI)
+      // 「转不过去」这件事，模型最常见的错法是去改 rot——可这一件已经按用户给的
+      // rot 摆好了，问题是**用哪个面去贴**。所以这里要把「该写 mine:"哪个面"」算出来：
+      // 在零件的六个面里挑一个法线与宿主面最反平行的，那就是该写的那一个。
+      let bestFace = ''
+      let bestDot = -2
+      for (const key of Object.keys(FACE_DEFS)) {
+        const face = faceWorld(part, key)
+        if (!face) continue
+        const value = -dot3(face.n, target.n) // 越接近 +1 越是「正好朝住」
+        if (value > bestDot) {
+          bestDot = value
+          bestFace = key
+        }
+      }
       issues.push({
         code: 'fit',
         level: 'warn',
         parts: [part.id, host.id],
         message: `${labelOf(part)} 与 ${labelOf(host)} 的两个面不平行，夹角 ${round2(off)}°`,
-        hint: '贴面要求两面互相朝住；给了 rot 就会按你给的角度放，不再自动转',
+        hint: bestFace && bestDot > 0.995
+          ? `这一件转了 ${JSON.stringify(part.rot || [0, 0, 0])} 之后，贴 ${host.id} 的面已经不是${part.placedOn.own}了——写 place:{on:"${host.id}/${part.placedOn.face}", mine:"${bestFace}"}，或者干脆不写 mine 让它自己转`
+          : '贴面要求两面互相朝住；零件已经转了的时候，用 place.mine 指定拿哪个面去贴',
       })
     }
   }
