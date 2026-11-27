@@ -5637,3 +5637,66 @@ test('套装：mount 算出来的坐标不会被下一版当作用户手写的�
   assert.ok(Math.abs(gear.at[0] - 200) < 1e-6, `宿主挪到 x=200，齿轮应当跟过去，实际 ${gear.at}`)
 })
 }
+
+// ---- 提示词：七步流程必须和 assess 对得上 ---------------------------
+{
+const personaText = () => {
+  // 按**缩进**截取，不要用正则里的「遇到某个 key 就停」。
+  // YAML 的块标量（|-）没有结束标记，唯一的边界是「缩进退回上一层」；
+  // 拿正则去配 \w+: 会一路吃到下一个块，把整段别的配置也算进提示词里。
+  const yaml = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'cordis.patch.yml'), 'utf8')
+  const lines = yaml.split(/\r?\n/)
+  const start = lines.findIndex((line) => line.includes('prefix: |-'))
+  if (start < 0) return ''
+  const indentOf = (line) => /^(\s*)/.exec(line)[1].length
+  const base = indentOf(lines[start])
+  const body = []
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (!line.trim()) { body.push(''); continue }
+    if (indentOf(line) <= base) break
+    body.push(line)
+  }
+  return body.join('\n').trim()
+}
+
+test('提示词：七个步骤的名字和 assess 里的 STAGES 完全一致', () => {
+  // 提示词里写「7 仿真自查」，assess 输出「6/7 仿真自查」——两边一旦对不上，
+  // 模型读到的流程和运行时算出的状态就是两套东西，照着摘要做反而会走岔。
+  const persona = personaText()
+  assert.ok(persona.length > 500, '提示词没读到，测试本身失效了')
+  for (const stage of STAGES) {
+    assert.ok(persona.includes(stage.label), `提示词里没有「${stage.label}」这一步`)
+  }
+})
+
+test('提示词：三种落位方式都提到，且给出判据', () => {
+  // 「把齿轮装到轴上」曾经写不出来：place 是面贴面、insert 要宿主有孔，
+  // 而轴是实心件。提示词必须点明 mount，否则模型只会退回去手算 at。
+  const persona = personaText()
+  assert.match(persona, /place/, '提示词没提 place')
+  // 不能只断言「出现过 mount 这两个字」——它在别处（步骤表、判据行）也会出现，
+  // 于是「把 mount 的用法整个删掉」照样能过。要盯住**语法本身**：
+  // 模型照着写的是 mount:{on:"…"}，这才是它需要看见的东西。
+  assert.match(persona, /mount:\s*\{/, '提示词没给出 mount 的写法（mount:{on:"…"}）——模型会退回去手算 at')
+  assert.match(persona, /insert/, '提示词没提 insert')
+  assert.match(persona, /面对面.*place/, '提示词没给出三者的判据：面对面 → place')
+  assert.match(persona, /轴对轴.*mount/, '提示词没给出三者的判据：轴对轴 → mount')
+  assert.match(persona, /孔配孔.*insert/, '提示词没给出三者的判据：孔配孔 → insert')
+})
+
+test('提示词：说明 mount 时不要写 at', () => {
+  // 写了 at 会被约束顶掉——这正是模型最容易踩的那个坑。
+  const persona = personaText()
+  assert.match(persona, /别写\s*at/i, '提示词没说清 mount 时不要写 at')
+})
+
+test('提示词：长度控制在预算内', () => {
+  // 每轮对话都要付这份 token。超预算时宁可删例子，也不要让它悄悄涨回去。
+  const persona = personaText()
+  // 3175 是这一版实测的长度。此前摘要里记的「2100 字」是**数错了**：
+  // 那段正则没有正确截断 YAML 块标量，既少算了正文、又会把别的配置块算进来。
+  // 预算按实测上浮 5% 兜住——真要加内容，先删一段旧的再加。
+  assert.ok(persona.length <= 3340, `提示词 ${persona.length} 字，超出 3340 的预算`)
+})
+}
