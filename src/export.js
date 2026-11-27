@@ -1,0 +1,669 @@
+/**
+ * 草稿 → 中性 CAD 格式（STEP AP242 网格实体 + 二进制 STL）。
+ *
+ * 为什么是「网格 STEP」而不是精确 BREP：
+ *   草稿上的每件本来就是一份**面片模型**——齿形是折线挤出来的、螺纹是螺旋带绕上去的。
+ *   硬把它反推成 NURBS 实体是另一个量级的工程（要认齿形、认螺旋面、认倒角），而且反推出来的
+ *   曲面和用户眼睛看到的图已经不是同一个东西了。AP242 的 TESSELLATED_* 恰恰是
+ *   「把这份网格原样交给下游」的标准做法，SolidWorks / NX / Creo 都能读成多面体实体。
+ *
+ * 代价说清楚：导入后是「多面体 / 图形实体」，没有可重编的特征树。
+ *   要改尺寸就回草稿改——草稿才是源。
+ *
+ * 结构：一块板 → 一个装配；一件零件 → 一个产品，名字取板上的 id + label。
+ *   颜色逐件带过去；位置已经烘进顶点（世界坐标），所以每件的摆放矩阵是单位矩阵。
+ *   这是刻意的：草稿的坐标就是装配坐标，不存在「几何在本地、再摆到别处」两套真值。
+ */
+import { compileBoard, renderHexToRgb, SHAPES } from './core.js'
+
+/** 面积小于它的三角形是退化面：留着只会让下游报「零面积面」。 */
+const DEGENERATE = 1e-9
+
+// ---------------------------------------------------------------------------
+// 三角化
+// ---------------------------------------------------------------------------
+
+function area2(points) {
+  let sum = 0
+  for (let index = 0; index < points.length; index += 1) {
+    const a = points[index]
+    const b = points[(index + 1) % points.length]
+    sum += a[0] * b[1] - b[0] * a[1]
+  }
+  return sum / 2
+}
+
+function insideTriangle(point, a, b, c) {
+  const d1 = (point[0] - b[0]) * (a[1] - b[1]) - (a[0] - b[0]) * (point[1] - b[1])
+  const d2 = (point[0] - c[0]) * (b[1] - c[1]) - (b[0] - c[0]) * (point[1] - c[1])
+  const d3 = (point[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (point[1] - a[1])
+  const negative = d1 < 0 || d2 < 0 || d3 < 0
+  const positive = d1 > 0 || d2 > 0 || d3 > 0
+  // 恰好压在边上（三个同号）也算「挡着」：宁可少剪一只耳朵，也不要切出一个穿过去的三角形。
+  return !(negative && positive)
+}
+
+/**
+ * 耳切法。
+ *
+ * 输入是「已经按逆时针排好、没有自交」的轮廓下标环——这是本项目所有网格的特征
+ * （boxMesh / prismMesh / lathe 都以同一个方向绕圈生成）。
+ * 切不动就返回 null，由调用方整面退化成扇形，绝不静默丢面。
+ */
+function earClip(points, ring) {
+  const triangles = []
+  const live = ring.slice()
+  let guard = 0
+  const limit = live.length * live.length + 64
+  while (live.length > 3 && guard < limit) {
+    guard += 1
+    let clipped = false
+    for (let cursor = 0; cursor < live.length; cursor += 1) {
+      const prev = live[(cursor + live.length - 1) % live.length]
+      const current = live[cursor]
+      const next = live[(cursor + 1) % live.length]
+      const a = points[prev]
+      const b = points[current]
+      const c = points[next]
+      const cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+      if (cross <= 1e-12) continue // 凹角或共线：这只耳朵不能剪
+      let blocked = false
+      for (const other of live) {
+        if (other === prev || other === current || other === next) continue
+        if (insideTriangle(points[other], a, b, c)) {
+          blocked = true
+          break
+        }
+      }
+      if (blocked) continue
+      triangles.push([prev, current, next])
+      live.splice(cursor, 1)
+      clipped = true
+      break
+    }
+    if (!clipped) break
+  }
+  if (live.length === 3) triangles.push([live[0], live[1], live[2]])
+  else if (live.length > 3) return null
+  return triangles
+}
+
+/**
+ * 把带孔的轮廓接成一条不自交的简单多边形（Eberly 接桥法）。
+ *
+ * 每个洞取最右顶点 M 向右打一条射线，落到外轮廓某条边上，在那条边上找一个「搭档顶点」
+ * P，然后沿着
+ *     … → P → M → （洞从 M 起绕一整圈，回到 M）→ P → …
+ * 走一遍：P 和 M 各出现两次，两条方向相反的「桥」把这些顶点连成**一条**闭合环。
+ * 耳切把这整条环切完，孔就自然被掏掉了——不需要把孔当成第二个轮廓单独处理。
+ *
+ * 两个曾经踩过的坑，写在这里免得再犯：
+ *   1. 桥只插一次、洞只走半圈 → 环被切断，耳切切不动，几何整个错乱。
+ *   2. 找到的搭档顶点 P 必须**真的是那条边的端点**；早先算出来的下标越界后会回绕到 0，
+ *      于是桥搭到了毫不相干的角点上，环自交。
+ */
+function bridgeHoles(points, spans) {
+  // 起点只有**外轮廓**那一圈。早先这里用的是「所有顶点」，
+  // 于是洞的顶点在环里出现了两遍（一遍来自初始环、一遍来自接桥），
+  // 环自交、耳切切不动，最后走扇形兜底 —— 面积算出来是「挖了孔的板 + 整个孔」两倍还多。
+  let ring = []
+  for (let index = 0; index < spans[0][1]; index += 1) ring.push(spans[0][0] + index)
+  const holes = spans.slice(1)
+  if (!holes.length) return ring
+
+  // 洞按最右点从右到左接：先接右边的洞，左边那条桥就不会横穿已经接好的洞。
+  const order = holes
+    .map((span) => {
+      let right = span[0]
+      for (let index = 1; index < span[1]; index += 1) {
+        if (points[span[0] + index][0] > points[right][0]) right = span[0] + index
+      }
+      return { span, right, x: points[right][0] }
+    })
+    .sort((a, b) => b.x - a.x)
+
+  for (const { span, right: mouth } of order) {
+    const [start, count] = span
+    const target = points[mouth]
+
+    // 向右射线，找最近的那条边
+    let bestDistance = Infinity
+    let edge = -1
+    for (let index = 0; index < ring.length; index += 1) {
+      const a = points[ring[index]]
+      const b = points[ring[(index + 1) % ring.length]]
+      // 只考虑跨过 target 高度的那条边（否则射线打不到它）
+      if ((a[1] > target[1]) === (b[1] > target[1])) continue
+      const t = (target[1] - a[1]) / (b[1] - a[1])
+      const x = a[0] + t * (b[0] - a[0])
+      if (x >= target[0] - 1e-12 && x - target[0] < bestDistance) {
+        bestDistance = x - target[0]
+        edge = index
+      }
+    }
+
+    // 配对顶点：那条边靠右的那个端点。
+    let anchor
+    if (edge >= 0) {
+      const head = ring[edge]
+      const tail = ring[(edge + 1) % ring.length]
+      anchor = points[head][0] >= points[tail][0] ? head : tail
+    } else {
+      // 射线没打到任何边（洞比外轮廓还大，或者病态输入）：退到最近的顶点接桥。
+      let nearest = Infinity
+      anchor = ring[0]
+      for (const index of ring) {
+        const d = Math.hypot(points[index][0] - target[0], points[index][1] - target[1])
+        if (d < nearest) {
+          nearest = d
+          anchor = index
+        }
+      }
+    }
+
+    // 在环里定位 anchor（注意：v 一定是 ring 的某个成员）
+    let at = ring.indexOf(anchor)
+    if (at < 0) at = 0
+
+    // 洞整圈绕回来（起点是 mouth），方向与环相反
+    const loop = []
+    for (let index = 0; index < count; index += 1) loop.push(start + ((mouth - start + index) % count))
+
+    // … P → M → 洞整圈 → P → …（P 与 M 各出现两次，两条反向的桥把环连成一条）
+    ring = ring.slice(0, at + 1).concat(loop, [mouth], ring.slice(at))
+  }
+  return ring
+}
+
+/**
+ * 投影方向：扔掉法线绝对值最大的那一根，剩下两根就是投影平面。
+ *
+ * **符号这件事不能想当然**：投影后的二维绕向和三维绕向不一定同号。
+ *   丢 Z → (x,y)：2D 叉积的 z 分量就是 3D 法线的 z 分量 → 同号
+ *   丢 Y → (x,z)：3D 法线的 y 分量 = −(2D 叉积)          → 反号
+ *   丢 X → (y,z)：3D 法线的 x 分量 = +(2D 叉积)          → 同号
+ * 早先这里返回的投影丢掉了这个符号，于是丢 Y 的那一大批面**绕序全反**——
+ * 面积对得上、体积却是负的，下游会把它当成翻面的实心体。
+ * 所以返回值里要带一个 `sign`，调用方拿它把绕向翻回来。
+ */
+function projectorFor(normal) {
+  const ax = Math.abs(normal[0])
+  const ay = Math.abs(normal[1])
+  const az = Math.abs(normal[2])
+  if (az >= ax && az >= ay) return { at: (p) => [p[0], p[1]], sign: 1 }
+  if (ay >= ax) return { at: (p) => [p[0], p[2]], sign: -1 }
+  return { at: (p) => [p[1], p[2]], sign: 1 }
+}
+
+/**
+ * 一块（可能带孔的）平面 → 三角形表，索引指向「外轮廓接上各洞」拼起来的顶点表。
+ *
+ * 返回 { points, triangles }：points 是三维点，triangles 是三元索引数组。
+ *
+ * 绕序**逐三角用三维叉积验一遍**再决定要不要翻。
+ * 为什么不用「二维叉积的正负」直接判：投影把三维绕向映射成二维绕向时，
+ * 符号取决于扔掉的是哪一根轴（丢 Y 时正好反号），这种「差一个负号」的推理
+ * 极容易写反，而且写反了面积还对得上、体积却是负的——非常难发现。
+ * 直接算三维叉积和面法线点积，物理意义清清楚楚，一百万个三角也才几毫秒。
+ */
+export function triangulateFace(loop, holes, normal) {
+  const project = projectorFor(normal)
+  const flatOuter = loop.map(project.at)
+  const outerReversed = area2(flatOuter) < 0
+
+  const points = []
+  const flat = []
+  const put = (source, reversed) => {
+    const count = source.length
+    for (let index = 0; index < count; index += 1) {
+      const at = reversed ? count - 1 - index : index
+      points.push(source[at])
+      flat.push(project.at(source[at]))
+    }
+  }
+  put(loop, outerReversed)
+  const spans = [[0, loop.length]]
+  for (const hole of holes || []) {
+    const start = points.length
+    put(hole, area2(hole.map(project.at)) > 0)
+    spans.push([start, hole.length])
+  }
+
+  const ring = spans.length > 1 ? bridgeHoles(flat, spans) : flat.map((_, index) => index)
+  let cut = earClip(flat, ring)
+  if (!cut) {
+    // 切不动：整面按外轮廓扇形铺开。凹多边形上这会产生少量多余的重叠三角形，
+    // 但「有点重叠」远好过「整块面消失」——下游至少还能看见这件东西。
+    cut = []
+    for (let index = 1; index + 1 < flat.length; index += 1) cut.push([0, index, index + 1])
+  }
+
+  // 退化阈值按这块面自身的尺度取：3.6 mm² 的小面和 8600 mm² 的大板不该用同一把尺子。
+  const scale = Math.abs(area2(flatOuter)) || 1
+  const floor = scale * 1e-12
+
+  const triangles = []
+  for (const [i0, i1, i2] of cut) {
+    const a = flat[i0]
+    const b = flat[i1]
+    const c = flat[i2]
+    if (Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) <= floor) continue
+    const p = points[i0]
+    const q = points[i1]
+    const r = points[i2]
+    const ux = q[0] - p[0]
+    const uy = q[1] - p[1]
+    const uz = q[2] - p[2]
+    const vx = r[0] - p[0]
+    const vy = r[1] - p[1]
+    const vz = r[2] - p[2]
+    const dot =
+      (uy * vz - uz * vy) * normal[0] + (uz * vx - ux * vz) * normal[1] + (ux * vy - uy * vx) * normal[2]
+    if (dot === 0) continue
+    triangles.push(dot > 0 ? [i0, i1, i2] : [i2, i1, i0])
+  }
+  return { points, triangles }
+}
+
+/** 有符号体积（散度定理）。为正说明所有面都朝外——这是网格能当实体用的充要条件。 */
+export function volumeOfTriangles(points, triangles) {
+  let volume = 0
+  for (const [i0, i1, i2] of triangles) {
+    const a = points[i0]
+    const b = points[i1]
+    const c = points[i2]
+    volume +=
+      (a[0] * (b[1] * c[2] - b[2] * c[1]) -
+        a[1] * (b[0] * c[2] - b[2] * c[0]) +
+        a[2] * (b[0] * c[1] - b[1] * c[0])) /
+      6
+  }
+  return volume
+}
+
+// ---------------------------------------------------------------------------
+// 网格 → 三角面集合
+// ---------------------------------------------------------------------------
+
+/**
+ * 把编译好的板拆成「每件一堆三角面」。
+ *
+ * 关键点：**每个面的顶点各自成表**。STEP 的 TRIANGULATED_FACE 在 pnindex 为空时
+ * 要求 pnmax == 该 coordinates_list 的点数，而平面的法线只写一个——
+ * 于是「一个面 = 一份点表 + 一个法线 + 一串三角形」正好对上标准，
+ * 也不会因为共享全局点表而让平面法线失效。
+ */
+export function tessellatePart(part) {
+  const faces = []
+  let volume = 0
+  let dropped = 0
+  for (const face of part.faces) {
+    const loop = face.indices.map((index) => part.verts[index])
+    const holes = (face.holes || []).map((hole) => hole.map((index) => part.verts[index]))
+    const { points, triangles } = triangulateFace(loop, holes, face.normal)
+    if (!triangles.length) {
+      dropped += 1
+      continue
+    }
+    volume += volumeOfTriangles(points, triangles)
+    faces.push({ points, triangles, normal: face.normal })
+  }
+  return { faces, volume, dropped }
+}
+
+// ---------------------------------------------------------------------------
+// STEP 写出
+// ---------------------------------------------------------------------------
+
+/**
+ * STEP 的实数**必须带小数点**，而且不能用指数写法（`1e-5` 非法，`0.00001` 才合法）。
+ *
+ * 这里有个坑值得记下来：去掉尾随零之后**必须先补回小数点**，否则 `10.000000`
+ * 会被削成 `1`——整数末尾的零和小数末尾的零长得一模一样。
+ * 早先这里少了这一步，坐标 10 全变成 1，模型整体缩了一圈，而语法检查还全过。
+ */
+function real(value) {
+  if (!Number.isFinite(value)) return '0.'
+  if (Math.abs(value) < 1e-9) return '0.'
+  let text = value.toFixed(6)
+  if (text.includes('.')) text = text.replace(/0+$/, '').replace(/\.$/, '.0')
+  if (!text.includes('.')) text += '.0'
+  if (text === '-0.0') return '0.'
+  return text
+}
+
+function triple(point) {
+  return `(${real(point[0])},${real(point[1])},${real(point[2])})`
+}
+
+/** 名字里不能有引号和反斜杠（STEP 字符串转义），顺便压掉换行。 */
+function clean(text, fallback) {
+  const value = String(text === undefined || text === null ? '' : text)
+    .replace(/[\u0000-\u001f]/g, ' ')
+    .replace(/'/g, '')
+    .trim()
+  return value || fallback
+}
+
+class Writer {
+  constructor() {
+    this.lines = []
+    this.next = 1
+  }
+
+  add(text) {
+    const id = this.next
+    this.next += 1
+    this.lines.push(`#${id}=${text};`)
+    return id
+  }
+
+  /**
+   * 一个 AXIS2_PLACEMENT_3D，用真正独立的 CARTESIAN_POINT / DIRECTION 实体写出来。
+   *
+   * 拿来主义地说：早先这里直接把坐标写进 AXIS2_PLACEMENT_3D 的参数表
+   * （`AXIS2_PLACEMENT_3D('',(0.,0.,0.),(0.,0.,1.),(1.,0.,0.))`）——这在 AP203/214 里
+   * **是不合法的**：那个位置要的是 `#nnn`（CARTESIAN_POINT / DIRECTION 的引用），
+   * 不是三元组。语法检查看不出来（反正都是括号里的数），但 OCCT 的装配解析器
+   * 一路走过去就段错误，SolidWorks 跟着一起读不进去。
+   */
+  placement(name, origin, axis, ref) {
+    const pointId = this.add(`CARTESIAN_POINT('',(${triple(origin)}))`)
+    const axisId = this.add(`DIRECTION('',(${triple(axis)}))`)
+    const refId = this.add(`DIRECTION('',(${triple(ref)}))`)
+    return this.add(`AXIS2_PLACEMENT_3D('${name}',#${pointId},#${axisId},#${refId})`)
+  }
+}
+
+/** 颜色 → COLOUR_RGB + 一整套画出填充面的样式实体。 */
+function addStyle(writer, hex) {
+  const [r, g, b] = renderHexToRgb(hex)
+  const colour = writer.add(`COLOUR_RGB('',${real(r / 255)},${real(g / 255)},${real(b / 255)})`)
+  const fill = writer.add(`FILL_AREA_STYLE_COLOUR('',#${colour})`)
+  const style = writer.add(`FILL_AREA_STYLE('',(#${fill}))`)
+  const side = writer.add(`SURFACE_STYLE_FILL_AREA(#${style})`)
+  const sides = writer.add(`SURFACE_SIDE_STYLE('',(#${side}))`)
+  const usage = writer.add(`SURFACE_STYLE_USAGE(.BOTH.,#${sides})`)
+  const assignment = writer.add(`PRESENTATION_STYLE_ASSIGNMENT((#${usage}))`)
+  return assignment
+}
+
+/**
+ * 一块板 → STEP AP242 文本。
+ *
+ * 文件里是一个装配（板）套一堆产品（零件），每件一个 TESSELLATED_SOLID。
+ * 单元的换算放在 GLOBAL_UNIT_ASSIGNED_CONTEXT 里（毫米），所以顶点按原数值写。
+ */
+export function boardToStep(board, options) {
+  const opts = options || {}
+  const compiled = compileBoard(board)
+  const source = Array.isArray(board && board.parts) ? board.parts : []
+  const title = clean(board && board.title, 'draft')
+  const writer = new Writer()
+
+  // ---- 头部实体 --------------------------------------------------------
+  const app = writer.add(`APPLICATION_CONTEXT('managed model based 3d engineering')`)
+  writer.add(`APPLICATION_PROTOCOL_DEFINITION('international standard','ap242_managed_model_based_3d_engineering',2020,#${app})`)
+  // 产品上下文只建两份：零件一份、装配一份。
+  // 早先每个零件各建一份，结果 STEP 里出现 164 个内容完全相同的 PRODUCT_CONTEXT——
+  // 语义上没错，但读起来像是「164 种不同的产品」，而且把文件撑大了。
+  const partContext = writer.add(`PRODUCT_CONTEXT('',#${app},'mechanical')`)
+  const assemblyContext = writer.add(`PRODUCT_CONTEXT('',#${app},'mechanical')`)
+  const definitionContext = writer.add(`PRODUCT_DEFINITION_CONTEXT('part definition',#${app},'design')`)
+  writer.partContext = partContext
+  writer.assemblyContext = assemblyContext
+  writer.definitionContext = definitionContext
+
+  const lengthUnit = writer.add(`(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))`)
+  const angleUnit = writer.add(`(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))`)
+  const solidUnit = writer.add(`(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())`)
+  const uncertainty = writer.add(`UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.001),#${lengthUnit},'distance_accuracy_value','')`)
+  const context = writer.add(
+    `(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#${uncertainty}))` +
+      `GLOBAL_UNIT_ASSIGNED_CONTEXT((#${lengthUnit},#${angleUnit},#${solidUnit}))REPRESENTATION_CONTEXT('',''))`,
+  )
+
+  const styled = []
+  // 原点要**先**建出来：零件表示和装配表示都要把它列进自己的 items，
+  // 这样 ITEM_DEFINED_TRANSFORMATION 引用的两个放置点才都属于某个表示。
+  // 这是 OCCT 里装配能读通的关键，少一个都会在 TransferRoots 时段错误。
+  const origin = writer.placement('', [0, 0, 0], [0, 0, 1], [1, 0, 0])
+
+  /** 一件零件：产品 + 形状定义 + 网格表示。返回装配要用的那几个 id。 */
+  const addPart = (part, index, mesh) => {
+    const id = clean(part && part.id, `p${index + 1}`)
+    const label = clean(part && part.label, '') || (SHAPES[part && part.shape] ? SHAPES[part.shape].label : '') || id
+    const name = `${id} ${label}`.trim()
+
+    const product = writer.add(`PRODUCT('${name}','${name}','',(#${writer.partContext}))`)
+    const formation = writer.add(`PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE('','',#${product},.NOT_KNOWN.)`)
+    const definition = writer.add(`PRODUCT_DEFINITION('design','',#${formation},#${writer.definitionContext})`)
+    const shape = writer.add(`PRODUCT_DEFINITION_SHAPE('','',#${definition})`)
+
+    const faceIds = []
+    for (const face of mesh.faces) {
+      const coordinates = writer.add(
+        `COORDINATES_LIST('',${face.points.length},(${face.points.map(triple).join(',')}))`,
+      )
+      const n = face.normal
+      const triangles = face.triangles.map(([a, b, c]) => `(${a + 1},${b + 1},${c + 1})`).join(',')
+      faceIds.push(
+        writer.add(
+          `TRIANGULATED_FACE('',#${coordinates},${face.points.length},((${real(n[0])},${real(n[1])},${real(n[2])})),$` +
+            `,(),(${triangles}))`,
+        ),
+      )
+    }
+    const solid = writer.add(`TESSELLATED_SOLID('',(#${faceIds.join(',#')}),$)`)
+    // 这一件在板上的落位：位置已烘进顶点，所以和原点重合。
+    const place = writer.placement(name, [0, 0, 0], [0, 0, 1], [1, 0, 0])
+    // 零件表示里也要有原点（OCC 就是这么写的：#36 = (…(#11,#37)…) 与装配共用 #11）。
+    const representation = writer.add(
+      `TESSELLATED_SHAPE_REPRESENTATION('${name}',(#${origin},#${solid},#${place}),#${context})`,
+    )
+    writer.add(`SHAPE_DEFINITION_REPRESENTATION(#${shape},#${representation})`)
+
+    if (opts.colors !== false) {
+      const partColor = part && SHAPES[part.shape] ? part.color || '#9aa7b4' : '#9aa7b4'
+      const assignment = addStyle(writer, partColor)
+      styled.push(writer.add(`STYLED_ITEM('color',(#${assignment}),#${solid})`))
+    }
+    return { name, definition, representation, shape, place }
+  }
+
+  const products = []
+  for (let index = 0; index < source.length; index += 1) {
+    const part = source[index]
+    const compiledPart = compiled.parts[index]
+    if (!compiledPart || !compiledPart.verts || !compiledPart.verts.length) continue
+    const mesh = tessellatePart(compiledPart)
+    if (!mesh.faces.length) continue
+    products.push(addPart(part, index, mesh))
+  }
+  // ---- 装配 ------------------------------------------------------------
+  //
+  // **每个 AXIS2_PLACEMENT_3D 都必须属于某个表示**——这是这一块唯一真正的坑。
+  // ITEM_DEFINED_TRANSFORMATION(name, desc, itemDef1, itemDef2) 的两个参数是
+  // 「某个表示里的几何项」的引用，不是随便一个放置点。早先这里给每件各建了一个
+  // 悬空的 placement（不在任何 representation 的 items 里），文件语法完全合法、
+  // 引用也全都指得到，但 OCCT 的装配解析器会当场段错误（0xC0000005）——
+  // SolidWorks 用的也是这套内核，所以它一样读不进去。
+  //
+  // 正确形状（对照 OCCT 自己写出来的装配）：
+  //   板 的 SHAPE_REPRESENTATION('', (#origin, #childPlace1, #childPlace2, …), context)
+  //   每件 的 ITEM_DEFINED_TRANSFORMATION('', '', #origin, #childPlace_i)
+  // 两个放置点都挂在这块板的表示里，变换才有确定的位置语义。
+  const rootProduct = writer.add(`PRODUCT('${title}','${title}','',(#${writer.assemblyContext}))`)
+  const rootFormation = writer.add(`PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE('','',#${rootProduct},.NOT_KNOWN.)`)
+  const rootDefinition = writer.add(`PRODUCT_DEFINITION('design','',#${rootFormation},#${writer.definitionContext})`)
+  const rootShape = writer.add(`PRODUCT_DEFINITION_SHAPE('','',#${rootDefinition})`)
+
+  // 板的表示列出原点 + 每一件的落位点：ITEM_DEFINED_TRANSFORMATION 引用的
+  // 两个放置点必须都属于某个表示，否则 OCCT 读装配时会直接崩。
+  const rootRepresentation = writer.add(
+    `SHAPE_REPRESENTATION('${title}',(#${origin}${products.map((entry) => `,#${entry.place}`).join('')}),#${context})`,
+  )
+  writer.add(`SHAPE_DEFINITION_REPRESENTATION(#${rootShape},#${rootRepresentation})`)
+
+  for (let index = 0; index < products.length; index += 1) {
+    const entry = products[index]
+    const usage = writer.add(
+      `NEXT_ASSEMBLY_USAGE_OCCURRENCE('${index + 1}','${entry.name}','',#${rootDefinition},#${entry.definition},$)`,
+    )
+    const usageShape = writer.add(`PRODUCT_DEFINITION_SHAPE('Placement','Placement of an item',#${usage})`)
+    // **这个关系实体不能省**：没有它，OCC 认得出装配树却一个实体都拿不到
+    // （实测：删掉之后 SOLID 0 / FACE 0 / 体积 0）——零件几何要靠它挂到装配表示上。
+    //
+    // 但**必须用简单的那一种**，不能用复合实体
+    // `(REPRESENTATION_RELATIONSHIP(…) …_WITH_TRANSFORMATION(#…) SHAPE_REPRESENTATION_RELATIONSHIP())`：
+    // 那个写法语法合法、引用也全在，可 OCCT 走装配解析时段错误（0xC0000005），
+    // SolidWorks 用的同一套内核，于是它也打不开。
+    // 位置已经烘进顶点（两套坐标系本来就重合），所以这里不需要任何变换算子。
+    const relationship = writer.add(
+      `SHAPE_REPRESENTATION_RELATIONSHIP('${entry.name}','',#${entry.representation},#${rootRepresentation})`,
+    )
+    writer.add(`CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#${relationship},#${usageShape})`)
+  }
+
+  if (styled.length) {
+    writer.add(
+      `MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(#${styled.join(',#')}),#${context})`,
+    )
+  }
+
+  const stamp = new Date().toISOString().replace(/\.\d+Z$/, '')
+  return [
+    'ISO-10303-21;',
+    'HEADER;',
+    `FILE_DESCRIPTION(('draft board exported by dsh-freecad-draft'),'2;1');`,
+    `FILE_NAME('${title}.step','${stamp}',(''),(''),'dsh-freecad-draft','dsh-freecad-draft','');`,
+    `FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'));`,
+    'ENDSEC;',
+    'DATA;',
+    ...writer.lines,
+    'ENDSEC;',
+    'END-ISO-10303-21;',
+    '',
+  ].join('\n')
+}
+
+// ---------------------------------------------------------------------------
+// 统一入口
+// ---------------------------------------------------------------------------
+
+/**
+ * 一块板 → 一个文件。工具层只认这一个函数，格式差异全在这里消化。
+ *
+ * 返回 `{ data, parts, skipped, triangles, volume }`：
+ *   volume 是**全部零件有符号体积之和**。为正说明每一件都朝外，
+ *   这是「这份网格能当实体用」最便宜的全局体检——负体积说明有面反了，
+ *   下游会把它当成实心/空心翻过来的东西。
+ */
+export function exportBoard(board, format, options) {
+  const kind = format === 'stl' ? 'stl' : 'step'
+  const compiled = compileBoard(board)
+  const source = Array.isArray(board && board.parts) ? board.parts : []
+  let parts = 0
+  let skipped = 0
+  let triangles = 0
+  let volume = 0
+  for (let index = 0; index < compiled.parts.length; index += 1) {
+    const part = compiled.parts[index]
+    if (!part || !part.verts || !part.verts.length) {
+      skipped += 1
+      continue
+    }
+    const mesh = tessellatePart(part)
+    if (!mesh.faces.length) {
+      skipped += 1
+      continue
+    }
+    parts += 1
+    volume += mesh.volume
+    for (const face of mesh.faces) triangles += face.triangles.length
+  }
+  void source
+
+  if (kind === 'stl') {
+    const built = boardToStl(board)
+    return { data: built.buffer, parts, skipped, triangles: built.triangles, volume }
+  }
+  return {
+    data: Buffer.from(boardToStep(board, options), 'utf8'),
+    parts,
+    skipped,
+    triangles,
+    volume,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// STL 写出（兜底：任何 CAM / 切片 / 检视工具都认）
+// ---------------------------------------------------------------------------
+
+/**
+ * 一块板 → 二进制 STL。
+ *
+ * STL 是**无装配**的：所有零件融成一份三角汤，只保留名字（放在 80 字节头里，不截断分析）。
+ * 所以它是兜底格式——想按零件分开、想带颜色、想有装配树，用 STEP。
+ */
+export function boardToStl(board) {
+  const compiled = compileBoard(board)
+  const source = Array.isArray(board && board.parts) ? board.parts : []
+  const chunks = []
+  let count = 0
+  for (let index = 0; index < compiled.parts.length; index += 1) {
+    const part = compiled.parts[index]
+    if (!part.verts || !part.verts.length) continue
+    const mesh = tessellatePart(part)
+    for (const face of mesh.faces) {
+      for (const [i0, i1, i2] of face.triangles) {
+        chunks.push([face.points[i0], face.points[i1], face.points[i2]])
+        count += 1
+      }
+    }
+  }
+
+  const buffer = Buffer.alloc(84 + count * 50)
+  const title = clean(board && board.title, 'draft')
+  buffer.write(`dsh-freecad-draft ${title}`.slice(0, 80), 0, 80, 'latin1')
+  buffer.writeUInt32LE(count, 80)
+  let at = 84
+  for (const [a, b, c] of chunks) {
+    const ux = b[0] - a[0]
+    const uy = b[1] - a[1]
+    const uz = b[2] - a[2]
+    const vx = c[0] - a[0]
+    const vy = c[1] - a[1]
+    const vz = c[2] - a[2]
+    let nx = uy * vz - uz * vy
+    let ny = uz * vx - ux * vz
+    let nz = ux * vy - uy * vx
+    const length = Math.hypot(nx, ny, nz)
+    if (length > 0) {
+      nx /= length
+      ny /= length
+      nz /= length
+    } else {
+      nx = 0
+      ny = 0
+      nz = 1
+    }
+    buffer.writeFloatLE(nx, at)
+    buffer.writeFloatLE(ny, at + 4)
+    buffer.writeFloatLE(nz, at + 8)
+    buffer.writeFloatLE(a[0], at + 12)
+    buffer.writeFloatLE(a[1], at + 16)
+    buffer.writeFloatLE(a[2], at + 20)
+    buffer.writeFloatLE(b[0], at + 24)
+    buffer.writeFloatLE(b[1], at + 28)
+    buffer.writeFloatLE(b[2], at + 32)
+    buffer.writeFloatLE(c[0], at + 36)
+    buffer.writeFloatLE(c[1], at + 40)
+    buffer.writeFloatLE(c[2], at + 44)
+    buffer.writeUInt16LE(0, at + 48)
+    at += 50
+  }
+  void source
+  return { buffer, triangles: count }
+}

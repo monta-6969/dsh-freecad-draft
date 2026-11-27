@@ -53,6 +53,7 @@ import {
   simulateText,
   summarize,
 } from './core.js'
+import { exportBoard } from './export.js'
 
 export const name = 'draft-tools'
 // 只硬依赖 tools。subagents 用 ctx.get 按需取：没有它照样画草稿，只是没法把子代理
@@ -359,6 +360,18 @@ const DRAFT_DESCRIPTION = [
   '要整块重画（换方案）必须 reset:true，否则新零件会追加到旧板后面。',
   '改完的摘要里会列出「传动」「未接」：前者说明这版传得动不动，后者是下一版该补的连接点。画板在右下角实时更新；同样的图另存为 PNG 与 Markdown，没有这个工具的代理也能读到。',
   '多智能体协作时，子代理画的每一笔都落到**这棵子代理树的根会话**那块板上（不是子代理自己名下），摘要里「作者：」标出是谁画的——所以主代理 draft_peek 就能回读整队人的进度，用户右栏看到的也是同一块板。',
+].join('')
+
+const EXPORT_DESCRIPTION = [
+  '把这块草稿导出成 CAD 能打开的文件：step（默认，装配 + 颜色 + 逐件分产品）或 stl（三角汤兜底）。',
+  '**这是草稿的最后一站**：画到「检查干净了」再导，不要拿它当看图的替代。',
+  '**导出的是什么，说清楚**：草稿本来就是一层面片——齿形是折线挤出来的、螺纹是螺旋带绕上去的。',
+  '所以导出的 STEP 是 AP242 的**网格实体**（TESSELLATED_SOLID），SolidWorks / NX / Creo 都能读成多面体零件，',
+  '但不是能重编特征树的原生实体。要改尺寸回草稿改：草稿才是源，导出的文件是快照。',
+  '**装配是分开的**：每件一个产品，按板上的 id 命名，颜色逐件带过去，所以在 CAD 里是一棵装配树而不是一坨实体。',
+  '位置已经烘进顶点（草稿坐标就是装配坐标），零件之间不会互相错位。',
+  'STL 没有装配、没有颜色、没有单位：只适合打印/切片/快速看形状，要用它当交付物之前先想清楚。',
+  '导出是只读的，不改板、不加版本。落地在 drafts/exports/，路径会回在摘要里。',
 ].join('')
 
 const PEEK_DESCRIPTION = [
@@ -1176,6 +1189,101 @@ export function apply(ctx, rawConfig) {
         }
       } catch (error) {
         return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
+  /**
+   * 导出：草稿 → 能给 CAD 用的文件。
+   *
+   * 落盘策略和 .draftboard 一样：写进用户工作区的 `drafts/exports/`，
+   * 文件名跟板标题走。导出是**只读**操作——不改板、不加版本号。
+   */
+  ctx.tools.register({
+    name: 'draft_export',
+    description: EXPORT_DESCRIPTION,
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        format: {
+          type: 'string',
+          enum: ['step', 'stl'],
+          description: 'step（默认，带装配与颜色，SolidWorks/NX/Creo 可读）或 stl（三角汤，兜底用）。',
+        },
+        dir: { type: 'string', description: '导出到哪个目录；不给就落在工作区 drafts/exports/。' },
+        name: { type: 'string', description: '文件名（不含扩展名）；不给按板标题起。' },
+        colors: { type: 'boolean', description: 'step 是否带零件颜色，默认 true。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          format: { type: 'string' },
+          file: { type: 'string' },
+          bytes: { type: 'number' },
+          parts: { type: 'number' },
+          skipped: { type: 'number' },
+          triangles: { type: 'number' },
+          volume: { type: 'number' },
+          text: { type: 'string' },
+          error: { type: 'object' },
+        },
+      },
+      render(args, value) {
+        return [{ type: 'text', text: String((value && value.text) || '') }]
+      },
+    },
+    isConcurrencySafe: () => false,
+    timeoutMs: 60000,
+    async execute(args, exec) {
+      try {
+        const target = await boardOf(exec)
+        const board = await readBoard(target.dir)
+        if (!board) return errorValue({ code: 'DRAFT_EMPTY', message: '这块板还是空的，没东西可导出。' })
+        const format = args && args.format === 'stl' ? 'stl' : 'step'
+
+        let outDir = typeof args.dir === 'string' && args.dir.trim() ? path.resolve(args.dir.trim()) : ''
+        if (!outDir) {
+          const workdir = ctx.get('workingDirectory')
+          const cwd =
+            workdir && typeof workdir.ensure === 'function' && exec && exec.agent
+              ? await workdir.ensure(exec.agent).catch(() => '')
+              : ''
+          outDir = path.join(cwd || target.dir, 'drafts', 'exports')
+        }
+        await fs.mkdir(outDir, { recursive: true })
+        const base = (typeof args.name === 'string' && args.name.trim() ? args.name.trim() : draftSlug(board.title)) || 'draft'
+        const file = path.join(outDir, `${base}.${format}`)
+
+        const report = exportBoard(board, format, { colors: !(args && args.colors === false) })
+        await fs.writeFile(file, report.data)
+        const bytes = report.data.length || report.data.byteLength || 0
+        return {
+          ok: true,
+          format,
+          file,
+          bytes,
+          parts: report.parts,
+          skipped: report.skipped,
+          triangles: report.triangles,
+          volume: report.volume,
+          text: [
+            `导出 rev ${board.rev} → ${format.toUpperCase()}`,
+            ` 文件：${file}（${(bytes / 1024).toFixed(0)} KB）`,
+            ` 零件：${report.parts} 件${report.skipped ? `（跳过 ${report.skipped} 件空几何）` : ''} · 三角面 ${report.triangles}`,
+            report.volume ? ` 实体体积合计 ${(report.volume / 1000).toFixed(1)} cm³（为正说明面都朝外，是能当实体用的网格）` : '',
+            format === 'step'
+              ? ' 读法：SolidWorks「打开」直接选 .step；导入后是**多面体/图形实体**，没有特征树——要改尺寸回草稿改。'
+              : ' STL 没有装配和颜色：所有零件融成一份三角汤，只适合打印、切片、快速看形状。',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+        }
+      } catch (error) {
+        return errorValue({ code: 'DRAFT_EXPORT', message: error instanceof Error ? error.message : String(error) })
       }
     },
   })

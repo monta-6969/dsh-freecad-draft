@@ -7,7 +7,7 @@
 
 顶层只有三样：`package.json`、`README.md`、`src/`。
 
-## 四个工具
+## 六个工具
 
 | 工具 | 干什么 |
 |---|---|
@@ -16,6 +16,7 @@
 | `draft_check` | 只读检查装得对不对：穿模、摆放角度、传动的两轴不平行、该贴的没贴住。逐条给原因和改法。 |
 | `draft_mech` | 机构目录：怎么写直齿/斜齿/人字/锥齿轮、带、链、凸轮、槽轮、丝杠、轴承、轴套、螺孔……以及传动比公式。 |
 | `draft_animate` | 只读仿真：从动力源沿同轴、啮合、蜗杆副、带链把转速推下去，算出每一件转多快、多久到稳态、会不会堵转，并报出「谁没被带起来」。 |
+| `draft_export` | 把这块板导成 CAD 文件：`step`（装配树 + 颜色 + AP242 网格实体）或 `stl`。只读，不改板。 |
 
 零件分四层：`shell` 壳 / `fix` 固定机构 / `drive` 传动 / `act` 执行机构。画板底部按层分组，点一下就能隐藏某一层。
 
@@ -238,7 +239,7 @@ parts: [
 dsh plugin install link:C:\Users\mota\Desktop\工程自动化\插件\dsh-freecad草稿
 ```
 
-装好后启用 `@local/dsh-freecad-draft`，预设「freecad 草稿」就有了四个工具和右栏预览。
+装好后启用 `@local/dsh-freecad-draft`，预设「freecad 草稿」就有了六个工具和右栏预览。
 数据落在 `$DSH_HOME/draft/boards/<会话>/`（`current.json`、`history/`、`render/`、`digest.md`），
 根目录下旧的单板布局会在启动时自动搬进它自己的会话文件夹。
 
@@ -246,9 +247,10 @@ dsh plugin install link:C:\Users\mota\Desktop\工程自动化\插件\dsh-freecad
 
 ```
 index.js            Host 半边：HTTP 路由（state / events / worker.js / board / image）+ 文件监视 + SSE
-tools.js            五个工具的 schema 与行为（只在预设作用域注册）
+tools.js            六个工具的 schema 与行为（只在预设作用域注册）
 core.js             内核：几何（形状 / 投影 / 装配 / 落位 / 检查）+ 传动推断 + 仿真 + 渲染。三处共用的唯一真源
 host.js             Host 侧：PNG 光栅化 + 落盘 + 摘要
+export.js           导出：三角化 + STEP AP242 网格实体 + 二进制 STL
 client.js           ← build.mjs 生成：浏览器半边（右栏标签页 + 预览 + 动画循环）
 worker.js           ← build.mjs 生成：渲染 Worker（投影 + 绘制 + 命中测试 + 逐帧姿态）
 build.mjs           把 core.js 注入 client.js、拼出 worker.js
@@ -273,8 +275,54 @@ icon.svg · locale/  插件列表里的图标、名字和一句话介绍
 ```sh
 node src/build.mjs           # 改了 src/core.js 之后必须跑：重写 client.js 与 worker.js
 node src/build.mjs --check   # 只校验，不一致退出码 1
-node --test src/test.mjs     # 213 个测试
+node --test src/test.mjs     # 222 个测试
 ```
 
 `src/client.js` 和 `src/worker.js` 是产物，不要手改——手改会在下次 `build.mjs` 时被覆盖。
 
+
+## 导出到 CAD（STEP / STL）
+
+画到「检查干净了」就可以导：`draft_export` 写一个文件到工作区 `drafts/exports/`。
+
+| 格式 | 内容 | 什么时候用 |
+|---|---|---|
+| `step`（默认） | 装配树 + 每件一个产品 + 逐件颜色 + AP242 网格实体 | 交给 SolidWorks / NX / Creo 继续用 |
+| `stl` | 三角汤，无装配无颜色 | 打印、切片、快速看形状 |
+
+**导出的到底是什么，说清楚**：草稿上的每一件本来就是一份面片模型——齿形是折线挤出来的、
+螺纹是螺旋带绕上去的。所以导出的是 AP242 的**网格实体**（`TESSELLATED_SOLID` /
+`TRIANGULATED_FACE` / `COORDINATES_LIST`），不是能重编特征树的原生实体。
+要改尺寸回草稿改：草稿才是源，导出的文件是快照。
+
+位置已经烘进顶点（草稿坐标就是装配坐标），所以装配里每件的变换是恒等变换，
+零件之间不会互相错位。颜色逐件带过去。
+
+### 这个格式踩过的三个坑（都有回归测试盯着）
+
+1. **`AXIS2_PLACEMENT_3D` 只能引用实体，不能写裸坐标。**
+   塞 `(0.,0.,0.)` 进去语法检查看不出来（反正都是括号里的数），
+   但读文件的一方在解析装配时直接段错误。
+   正确写法是引用 `CARTESIAN_POINT` / `DIRECTION`。
+
+2. **装配关系不能用带变换的复合实体。**
+   `(REPRESENTATION_RELATIONSHIP(…) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#…)
+   SHAPE_REPRESENTATION_RELATIONSHIP())` 这个写法参数全对、引用全在，
+   但 OCCT 读到就崩（`0xC0000005`）。改用简单的
+   `SHAPE_REPRESENTATION_RELATIONSHIP('','',#零件表示,#装配表示)` 就正常。
+   **这个关系实体本身不能删**——删了装配树还在，但一个实体都拿不到（实测 SOLID 0）。
+
+3. **实数必须带小数点，去尾零不能吃掉整数位。**
+   `10.000000` 去尾零会变成 `1`——整数末尾的零和小数末尾的零长得一样。
+   坐标 10 全变 1，模型整体缩水，而语法检查全过。
+
+### 怎么验证的
+
+用 OpenCASCADE（Python 的 `cadquery-ocp`）独立读一遍，因为它和 SolidWorks 是同一套内核：
+
+```
+164 件 → COMPOUND 里 164 个不同的 SOLID / 46112 个面
+体积 13,960,778 mm³（草稿自身算出来 13,952,038 mm³，差 0.06%，是三角化的近似）
+```
+
+导出的三角形绕序全部朝外——逐件有符号体积为正，这是网格能当实体用的充要条件。

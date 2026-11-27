@@ -8,6 +8,7 @@ import path from 'node:path'
 import vm from 'node:vm'
 import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, inertiaOf, wormSelfLocking, MATERIALS, hideRoles, partClasses, shapeLabel } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText } from './host.js'
+import { boardToStep, boardToStl, exportBoard, tessellatePart, triangulateFace } from './export.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
@@ -5083,3 +5084,193 @@ function boundsOf(faceList) {
 }
 
 
+
+
+// ---- 导出（STEP / STL）------------------------------------
+{
+function boardOf(parts, extra) {
+  return build({ title: '导出测试', parts, ...(extra || {}) }).board
+}
+
+test('STEP：每件一个产品、一条装配，悬空引用为零', () => {
+  const board = boardOf([
+    { id: 'p1', shape: 'box', dims: [40, 30, 10], at: [0, 0, 0] },
+    { id: 'p2', shape: 'cylinder', dims: [20, 30], at: [0, 0, 40], rot: [0, 0, 0] },
+  ])
+  const text = boardToStep(board)
+  // 头部与结构
+  assert.match(text, /^ISO-10303-21;/)
+  assert.match(text, /AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF/)
+  assert.match(text, /\nDATA;\n/)
+  assert.match(text, /END-ISO-10303-21;\s*$/)
+  // 两件零件 + 一块板 = 3 个 PRODUCT；装配占 0 个实体，产品数 = 零件数 + 1
+  const products = text.match(/^\#\d+=PRODUCT\(/gm) || []
+  assert.equal(products.length, 3, `期望 3 个 PRODUCT，得到 ${products.length}`)
+  const occurrences = text.match(/^\#\d+=NEXT_ASSEMBLY_USAGE_OCCURRENCE\(/gm) || []
+  assert.equal(occurrences.length, 2, '两件零件要有两条装配占用')
+  const solids = text.match(/^\#\d+=TESSELLATED_SOLID\(/gm) || []
+  assert.equal(solids.length, 2)
+  // 引用完整性：一个悬空引用就会让下游整个文件读不进去
+  const body = text.split('DATA;')[1].split('ENDSEC;')[0]
+  const defined = new Set()
+  for (const line of body.split('\n')) {
+    const m = /^#(\d+)=/.exec(line.trim())
+    if (m) defined.add(Number(m[1]))
+  }
+  let dangling = 0
+  for (const line of body.split('\n')) {
+    for (const ref of line.matchAll(/#(\d+)/g)) if (!defined.has(Number(ref[1]))) dangling += 1
+  }
+  assert.equal(dangling, 0, `有 ${dangling} 处悬空引用`)
+})
+
+test('STEP：实数一定带小数点，且绝不写指数形式', () => {
+  const board = boardOf([
+    // 10 和 100 这两个是回归用的：早先去尾零会把 10.000000 削成 1
+    { id: 'p1', shape: 'box', dims: [10, 100, 1], at: [10, 0, 0] },
+    { id: 'p2', shape: 'sphere', dims: [0.00001] },
+  ])
+  const text = boardToStep(board)
+  assert.ok(!/[0-9]e[+-]?[0-9]/i.test(text), 'STEP 不许出现指数写法')
+  // 只检查 COORDINATES_LIST 里的点：三角形索引是整数，本来就该是整数，
+  // 把它们一起扫进来会把 `(4,1,2)` 误判成非法实数。
+  let checked = 0
+  for (const line of text.split('\n')) {
+    if (!line.includes('COORDINATES_LIST')) continue
+    for (const triple of line.match(/\((-?[\d.]+),(-?[\d.]+),(-?[\d.]+)\)/g) || []) {
+      for (const part of triple.slice(1, -1).split(',')) {
+        assert.match(part, /^-?\d+\.\d*$/, `坐标 ${part} 不是合法的 STEP 实数`)
+      }
+      checked += 1
+    }
+  }
+  assert.ok(checked > 10, `应当检查到大量坐标，实际 ${checked}`)
+  // 回归用：10 和 100 早先被去尾零削成了 1 和 1
+  // （方块 10 wide 在 at.x=10 上 → x ∈ {5, 15}；100 deep → y ∈ {±50}）
+  assert.match(text, /\(5\.0,-?50\.0,/)
+  assert.match(text, /\(15\.0,-?50\.0,/)
+})
+
+test('STEP：三角形绕序全部朝外（逐件有符号体积为正）', () => {
+  const board = boardOf([
+    { id: 'p1', shape: 'box', dims: [40, 30, 10] },
+    { id: 'p2', shape: 'cylinder', dims: [20, 30], at: [60, 0, 0] },
+    { id: 'p3', shape: 'gear', dims: [80, 12], teeth: 20, at: [0, 60, 0] },
+  ])
+  const compiled = compileBoard(board)
+  for (const part of compiled.parts) {
+    const mesh = tessellatePart(part)
+    assert.ok(mesh.faces.length > 0, `${part.id} 没有切出任何面`)
+    // 散度定理：闭合且所有面朝外时，有符号体积为正
+    assert.ok(mesh.volume > 0, `${part.id} 的有符号体积是 ${mesh.volume}，说明有面反了`)
+  }
+})
+
+test('STEP：绕序与面法线同向（含 Y 向平面——投影会翻符号的那一类）', () => {
+  // 这一条专门盯 projectorFor 的坑：投影丢 Y 时二维绕向和三维绕向反号。
+  // 用一个只在 Y 方向有面的零件（薄板正面朝 ±Y）来压这条路径。
+  const loop = [[0, 0, 0], [10, 0, 0], [10, 0, 8], [0, 0, 8]]
+  const normal = [0, -1, 0]
+  const flat = triangulateFace(loop, [], normal)
+  assert.equal(flat.triangles.length, 2)
+  for (const [i0, i1, i2] of flat.triangles) {
+    const a = flat.points[i0]
+    const b = flat.points[i1]
+    const c = flat.points[i2]
+    const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    const v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+    const dot =
+      (u[1] * v[2] - u[2] * v[1]) * normal[0] +
+      (u[2] * v[0] - u[0] * v[2]) * normal[1] +
+      (u[0] * v[1] - u[1] * v[0]) * normal[2]
+    assert.ok(dot > 0, '三角形绕序和法线反了')
+  }
+})
+
+test('STEP：带孔的面按「外轮廓减孔」切，总面积对得上', () => {
+  // 40×40 的方板，挖一个 ⌀20 的圆孔：面积 = 1600 − π·10²
+  const outer = [[-20, 0, -20], [20, 0, -20], [20, 0, 20], [-20, 0, 20]]
+  const hole = []
+  for (let i = 0; i < 64; i += 1) {
+    const angle = (i / 64) * Math.PI * 2
+    hole.push([Math.cos(angle) * 10, 0, Math.sin(angle) * 10])
+  }
+  const { points, triangles } = triangulateFace(outer, [hole], [0, -1, 0])
+  let area = 0
+  for (const [i0, i1, i2] of triangles) {
+    const a = points[i0]
+    const b = points[i1]
+    const c = points[i2]
+    const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    const v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+    area += Math.hypot(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]) / 2
+  }
+  const want = 1600 - Math.PI * 100
+  assert.ok(Math.abs(area - want) / want < 0.02, `带孔面积 ${area.toFixed(1)} 应接近 ${want.toFixed(1)}`)
+})
+
+test('STL：二进制头与三角数一致，长度正好 84+50n', () => {
+  const board = boardOf([{ id: 'p1', shape: 'box', dims: [40, 30, 10] }])
+  const built = boardToStl(board)
+  assert.equal(built.triangles, 12, '一个方块是 12 个三角形')
+  assert.equal(built.buffer.length, 84 + built.triangles * 50)
+  assert.equal(built.buffer.readUInt32LE(80), built.triangles)
+})
+
+test('导出入口：step 与 stl 都能出，体积为正、件数对', () => {
+  const board = boardOf([
+    { id: 'p1', shape: 'box', dims: [40, 30, 10] },
+    { id: 'p2', shape: 'cylinder', dims: [20, 30], at: [60, 0, 0] },
+  ])
+  for (const format of ['step', 'stl']) {
+    const out = exportBoard(board, format)
+    assert.equal(out.parts, 2, `${format} 应当导出 2 件`)
+    assert.equal(out.skipped, 0)
+    assert.ok(out.triangles > 0)
+    assert.ok(out.volume > 0, `${format} 体积为 ${out.volume}，说明网格翻面了`)
+    assert.ok(out.data.length > 100)
+  }
+})
+}
+
+test('STEP：装配关系不用复合变换实体（OCCT 读它会段错误）', () => {
+  // 回归：早先用的是
+  //   (REPRESENTATION_RELATIONSHIP(...) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#..) SHAPE_REPRESENTATION_RELATIONSHIP())
+  // 语法完全合法、引用也全在，但 OCCT 解析装配时段错误（0xC0000005），
+  // SolidWorks 用的同一套内核，于是它也打不开。现在改用简单的关系实体。
+  const board = build({ title: '装配测试', parts: [
+    { id: 'p1', shape: 'box', dims: [40, 30, 10] },
+    { id: 'p2', shape: 'cylinder', dims: [20, 30], at: [60, 0, 0] },
+  ] }).board
+  const text = boardToStep(board)
+  assert.ok(!text.includes('REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION'), '不许用带变换的复合实体')
+  assert.ok(text.includes('SHAPE_REPRESENTATION_RELATIONSHIP('), '要用简单的关系实体把零件挂到装配上')
+  // 关系实体必须有：没有它 OCC 一个实体都拿不到（实测 SOLID 0 / 体积 0）
+  const rel = (text.match(/^\#\d+=SHAPE_REPRESENTATION_RELATIONSHIP\(/gm) || []).length
+  assert.equal(rel, 2, `两件零件要两条关系，得到 ${rel}`)
+})
+
+test('STEP：AXIS2_PLACEMENT_3D 只引用实体，不写裸坐标', () => {
+  // AP203/214 里 AXIS2_PLACEMENT_3D 的定位参数是 CARTESIAN_POINT / DIRECTION 的引用。
+  // 直接塞三元组语法检查看不出来（都是括号里的数），但读文件的一方会崩。
+  const board = build({ title: '定位测试', parts: [{ id: 'p1', shape: 'box', dims: [40, 30, 10] }] }).board
+  const text = boardToStep(board)
+  const placements = text.match(/AXIS2_PLACEMENT_3D\([^;]*\);/g) || []
+  assert.ok(placements.length > 0, '应当有定位实体')
+  for (const line of placements) {
+    // 名字之后必须紧跟 #nnn（CARTESIAN_POINT 的引用），不能是 (x,y,z) 这种裸三元组。
+    // 注意别写成「空名字也放行」的那种正则——`''` 会无条件匹配，等于什么也没检查。
+    assert.match(line, /^AXIS2_PLACEMENT_3D\('[^']*',#\d+,#\d+,#\d+\);$/, `定位参数必须是实体引用：${line}`)
+  }
+  // 每个 AXIS2_PLACEMENT_3D 引用到的点/方向实体都要真的存在
+  const defined = new Set()
+  for (const line of text.split('\n')) {
+    const m = /^\#(\d+)=/.exec(line.trim())
+    if (m) defined.add(Number(m[1]))
+  }
+  for (const line of placements) {
+    for (const ref of line.matchAll(/#(\d+)/g)) {
+      assert.ok(defined.has(Number(ref[1])), `定位实体引用了不存在的 #${ref[1]}`)
+    }
+  }
+})
