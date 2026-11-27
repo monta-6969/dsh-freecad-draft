@@ -7477,6 +7477,7 @@ window.__ModuleLoader__.load({
 .draftb-role[data-on="0"] { opacity:.4; text-decoration:line-through; }
 /* 分类细分：默认收起一行，展开后按层分组、每组换行。 */
 .draftb-classes { flex:0 0 auto; display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:6px 8px 0; }
+.draftb-detail-label { font-size:11px; color:var(--dsw-alias-label-secondary); opacity:.75; margin-right:1px; }
 .draftb-classgroup { display:flex; flex-wrap:wrap; align-items:center; gap:5px; width:100%; }
 .draftb-classgroup > .draftb-sub { flex:0 0 auto; min-width:28px; }
 .draftb-class { appearance:none; font:inherit; cursor:pointer; }
@@ -8291,6 +8292,41 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /**
+     * 显示模式：原理 / 真实。
+     *
+     * 这不是「画质」开关，是**同一张图的两种说法**：
+     *   原理 —— 螺钉是杆+头+内六角，面少，一百多颗也不卡；
+     *   真实 —— 杆上真的旋出螺纹、螺母孔里真有内螺纹，面数是原理的三四倍。
+     * 它只改几何细节，不改尺寸、位置、装配关系和干涉判定栏——所以随时可以来回切，
+     * 不会因为切了一下就发现「装不上了」。
+     *
+     * 存在本机而不是存进板子：这是**看图的偏好**，不是设计内容。
+     * 存进板子的话，两个人看同一块草稿会互相改掉对方的视图。
+     */
+    const DETAIL_KEY = 'dsh-freecad-draft.detail'
+    const DETAIL_MODES = [
+      { key: 'principle', label: '原理', title: '画原理：螺钉是杆+头+内六角。面少、一百多颗也不卡。' },
+      { key: 'real', label: '真实', title: '画真的：杆上真的旋出螺纹。面数是原理的三四倍，件多会明显变慢。' },
+    ]
+
+    function readDetail() {
+      try {
+        const raw = window.localStorage.getItem(DETAIL_KEY)
+        return raw === 'real' ? 'real' : 'principle'
+      } catch {
+        return 'principle'
+      }
+    }
+
+    function writeDetail(value) {
+      try {
+        window.localStorage.setItem(DETAIL_KEY, value === 'real' ? 'real' : 'principle')
+      } catch {
+        /* ignore */
+      }
+    }
+
     function BoardPanel(props) {
       const onClose = props && props.onClose ? props.onClose : () => {}
       // 收在右栏 tab 里时没有「放大/缩小」这回事：栏本身就能拖宽、能拆。
@@ -8304,6 +8340,11 @@ window.__ModuleLoader__.load({
       const [explode, setExplode] = React.useState(false)
       // 分层显示：按 壳/固定/传动/执行 隐藏某一层，选择记在本机。
       const [hiddenRoles, setHiddenRoles] = React.useState(() => readRoleFilter())
+      // 显示模式：原理 / 真实。同样记在本机（这是看图的偏好，不是设计内容）。
+      const [detail, setDetail] = React.useState(() => readDetail())
+      React.useEffect(() => {
+        writeDetail(detail)
+      }, [detail])
       const [hover, setHover] = React.useState(-1)
       const [scrub, setScrub] = React.useState(0)
       const [past, setPast] = React.useState(null)
@@ -8399,12 +8440,21 @@ window.__ModuleLoader__.load({
               at: Array.isArray(part.at) ? part.at.map((value) => value * 1.25) : part.at,
             }))
           : parts
+        // 显示模式：整块板按当前档位重画。零件自己写了 detail 就以零件为准，
+        // 没写的跟着右栏这个开关走——layer 优于零件、零件优于默认。
+        const detailed =
+          detail === 'real' || prepared.some((part) => part.detail === 'real')
+            ? prepared.map((part) => (part.detail ? part : { ...part, detail }))
+            : prepared
         // 分层/分类/单件的隐藏：只打标记不删零件，下标不变，图例和悬停还能对上。
         // 这里曾经漏掉这一步——芯片会变色、状态也存进了 localStorage，唯独画布不变，
         // 整个「分类隐藏」看着就是个摆设。文件预览那份反而写了，两份实现要一起改。
-        const flagged = hiddenRoles && Object.keys(hiddenRoles).length ? hideRoles(prepared, Object.keys(hiddenRoles)) : prepared
+        const flagged =
+          hiddenRoles && Object.keys(hiddenRoles).length
+            ? hideRoles(detailed, Object.keys(hiddenRoles))
+            : detailed
         return { parts: flagged, links: shown.links || [] }
-      }, [shown, explode, hiddenRoles])
+      }, [shown, explode, hiddenRoles, detail])
 
       const compiled = React.useMemo(() => {
         try {
@@ -8893,6 +8943,35 @@ window.__ModuleLoader__.load({
                 }
                 return chips
               })(),
+            )
+          : null,
+        // 显示模式：原理 / 真实。
+        //
+        // 放在分层芯片下面单独一行，因为它和「看哪一层」是两回事：分层是筛选，
+        // 这个是**同一批零件画得多细**。混在一排芯片里会被当成又一个筛选开关。
+        // 件数多的时候真实模式会明显变慢，所以标签上带件数提示，让人自己掂量。
+        !isEmpty
+          ? h(
+              'div',
+              { className: 'draftb-classes', key: 'detail' },
+              h('span', { className: 'draftb-detail-label' }, '显示'),
+              ...DETAIL_MODES.map((mode) =>
+                h(
+                  'button',
+                  {
+                    key: mode.key,
+                    type: 'button',
+                    className: 'draftb-chip draftb-role',
+                    'data-on': detail === mode.key ? '1' : '0',
+                    title:
+                      mode.key === 'real' && shown.parts && shown.parts.length > 40
+                        ? `${mode.title}这块板 ${shown.parts.length} 件，切过去可能要等一下`
+                        : mode.title,
+                    onClick: () => setDetail(mode.key),
+                  },
+                  mode.label,
+                ),
+              ),
             )
           : null,
         // 分类细分：一层里可能同时有齿轮、带轮、轴承，想单看啮合就得能按形状切。
