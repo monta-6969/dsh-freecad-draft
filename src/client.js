@@ -5194,6 +5194,43 @@ window.__ModuleLoader__.load({
           add('mesh', a.id, b.id, { auto: true })
         }
       }
+    
+      // 蜗杆副也按几何认：两轴垂直、公垂线距离 = 两分度圆半径和。
+      //
+      // 这一段以前**没有**，于是只有 links 里显式写了 kind:"worm" 的才算传动副。
+      // 后果很具体：一块板上四个蜗杆副摆得一点不差（32.00 就是 32.00），
+      // mechsOf 一条都认不出来，spinsOf 于是只有动力源自己在转、下游 86 个回转件全不动，
+      // 摘要却还理直气壮地说「传动副 0 处」——检查器看着一块装好的板子说它没装。
+      //
+      // inferDrive 里早就有这套判据了，只是它算的是「推测」，没进 mechsOf。
+      // 判据放在这里、和齿轮啮合并列，才能让转速、动画、检查器共用同一套传动关系。
+      for (let index = 0; index < parts.length; index += 1) {
+        const a = parts[index]
+        if (a.shape !== 'worm' && a.shape !== 'screw') continue
+        const A = roundOf(a)
+        if (!A) continue
+        for (let other = 0; other < parts.length; other += 1) {
+          if (other === index) continue
+          const b = parts[other]
+          // 蜗杆只和齿盘配（gear 系），不会和带轮/凸轮成副。
+          if (!GEAR_SHAPES.includes(b.shape)) continue
+          const B = roundOf(b)
+          if (!B) continue
+          // 两轴必须近乎垂直（交错轴传动）。
+          const dot = Math.abs(A.axis[0] * B.axis[0] + A.axis[1] * B.axis[1] + A.axis[2] * B.axis[2])
+          if (dot > 0.08) continue
+          // 公垂线距离：两异面直线的距离 = delta 在两轴叉积方向上的投影。
+          const cross = crossNorm(A.axis, B.axis)
+          if (!cross) continue
+          const d = [b.at[0] - a.at[0], b.at[1] - a.at[1], b.at[2] - a.at[2]]
+          const distance = Math.abs(dot3(d, cross))
+          const want = A.pitch + B.pitch
+          if (!(want > 0)) continue
+          // 容差和齿轮啮合同档：绝对 1.2mm 或相对 10%，取大的。
+          if (Math.abs(distance - want) > Math.max(1.2, want * 0.1)) continue
+          add('worm', a.id, b.id, { auto: true })
+        }
+      }
       return mechs
     }
     
@@ -5330,6 +5367,13 @@ window.__ModuleLoader__.load({
         if (!teethFrom || !teethTo) return null
         return { ratio: teethTo / teethFrom, sign: reversesOf(mech, from, to) ? -1 : 1 }
       }
+      // 同轴串联：同一根轴上的两件，转速**一模一样**（传动比 1、同向）。
+      //
+      // 这一支必须单独写。以前 coaxial 掉进了下面「带/链」那条兜底，
+      // 按分度圆半径比算传动比——于是 ⌀60 的电机带动 ⌀50 的联轴器时算出 1800rpm，
+      // 而它们明明拧在同一根轴上、只能同速。再往下传一级，齿轮又被除一次，
+      // 一块板上每个同轴串联点都乘一次错的比例，转速很快就飞到没边的数。
+      if (mech.kind === "coaxial") return { ratio: 1, sign: 1 }
       // 带 / 链：按分度圆（带轮就是外径）比。
       if (!A || !B || !(A.pitch > 0) || !(B.pitch > 0)) return null
       return { ratio: B.pitch / A.pitch, sign: reversesOf(mech, from, to) ? -1 : 1 }
@@ -5366,10 +5410,98 @@ window.__ModuleLoader__.load({
      * 有几个源（或者一个源都没有）都照解：每个源各推一遍，某件被两条路推到同一个值就是
      * 一串正常传动，推到不同的值就是过约束——那才是真要报的错。
      */
+    /**
+     * 转速传播用的边表：传动副 + 同轴串联。
+     *
+     * 为什么不能直接用 mechsOf：mechsOf 只有**啮合类**关系（齿轮啮合、蜗杆副、带链）。
+     * 一条真实的传动链里，刀盘和蜗轮之间不是啮合、是**同一根轴**——两个件同轴串着，
+     * 转速当然一样。这类关系只存在于几何里，links 里没有，mechsOf 认不出来。
+     *
+     * 结果很分裂：simulate 走 inferDrive（含同轴边），带动 86 件里的 69 件；
+     * spinsOf 走 mechsOf，只带动 8 件。同一块板、同一份数据，两个函数差八倍，
+     * 而摘要把两边的数都印出来。
+     *
+     * 分组**不能按轴向**：一块板上，方向相同的轴有很多根，彼此平行但互不相干
+     * （实测 x=30 上有四个蜗杆，方向都是 +X，位置却差着几十毫米）。
+     * 要按**轴线**分组：同一条直线上的件才算一根轴。
+     */
+    function rotationLinksOf(board) {
+      const parts = Array.isArray(board && board.parts) ? board.parts : []
+      const list = mechsOf(board).slice()
+      const key = (a, b) => [a, b].sort().join("|")
+      const seen = new Set(list.map((mech) => key(mech.a, mech.b)))
+    
+      const seated = parts.filter((part) => Array.isArray(part.at) && roundOf(part))
+      const parent = new Map(seated.map((part) => [part.id, part.id]))
+      const find = (id) => {
+        let root = id
+        while (parent.has(root) && parent.get(root) !== root) root = parent.get(root)
+        return root
+      }
+      const union = (x, y) => {
+        const rx = find(x)
+        const ry = find(y)
+        if (rx !== ry) parent.set(rx, ry)
+      }
+    
+      // 并查集：两件轴线重合就并成一组（同一根物理轴）。
+      const gaps = new Map()
+      for (let i = 0; i < seated.length; i += 1) {
+        for (let j = i + 1; j < seated.length; j += 1) {
+          const a = seated[i]
+          const b = seated[j]
+          const A = roundOf(a)
+          const B = roundOf(b)
+          // 轴向必须平行。
+          const dot = Math.abs(A.axis[0] * B.axis[0] + A.axis[1] * B.axis[1] + A.axis[2] * B.axis[2])
+          if (dot < 0.995) continue
+          // 横向偏差：b 的中心到 a 的轴线有多远。
+          const delta = [b.at[0] - a.at[0], b.at[1] - a.at[1], b.at[2] - a.at[2]]
+          const along = dot3(delta, A.axis)
+          const perp = Math.hypot(
+            delta[0] - A.axis[0] * along,
+            delta[1] - A.axis[1] * along,
+            delta[2] - A.axis[2] * along,
+          )
+          // 容差：较细那件的半径，但不小于 1mm。轴上的件本来就该贴得很准。
+          const radius = Math.min(A.radius, B.radius)
+          if (perp > Math.max(1, radius * 0.5)) continue
+          union(a.id, b.id)
+          gaps.set(key(a.id, b.id), { along, perp })
+        }
+      }
+    
+      const groups = new Map()
+      for (const part of seated) {
+        const root = find(part.id)
+        if (!groups.has(root)) groups.set(root, [])
+        groups.get(root).push(part)
+      }
+      for (const members of groups.values()) {
+        if (members.length < 2) continue
+        const axis = roundOf(members[0]).axis
+        const ordered = members.slice().sort((a, b) => {
+          const ta = dot3(a.at, axis)
+          const tb = dot3(b.at, axis)
+          return ta - tb || String(a.id).localeCompare(String(b.id))
+        })
+        // 只连沿轴相邻的两件：一根轴上十几个件，两两连会变成完全图。
+        for (let index = 0; index + 1 < ordered.length; index += 1) {
+          const a = ordered[index]
+          const b = ordered[index + 1]
+          if (seen.has(key(a.id, b.id))) continue
+          seen.add(key(a.id, b.id))
+          list.push({ kind: "coaxial", a: a.id, b: b.id, auto: true })
+        }
+      }
+      return list
+    }
+    
+    
     function spinsOf(board) {
       const parts = Array.isArray(board && board.parts) ? board.parts : []
       const byId = new Map(parts.map((part) => [part.id, part]))
-      const mechs = mechsOf(board)
+      const mechs = rotationLinksOf(board)
       const spins = new Map()
       const racks = new Map()
       const loops = []
@@ -5676,10 +5808,28 @@ window.__ModuleLoader__.load({
             // 因为两轴同样垂直、公垂线距离也碰巧落在容差里——一块板上一次报 16 条，全淹了。
             if (!GEAR_SHAPES.includes(wheel.shape)) continue
             const d = [b.at[0] - a.at[0], b.at[1] - a.at[1], b.at[2] - a.at[2]]
-            // 公垂线距离：把 delta 投到垂直于蜗杆轴的方向上。
-            const along = dot3(d, A.axis)
-            const perp = [d[0] - A.axis[0] * along, d[1] - A.axis[1] * along, d[2] - A.axis[2] * along]
-            const distance = Math.hypot(perp[0], perp[1], perp[2])
+            // 公垂线距离 = **两条轴之间**的距离，不是「到蜗杆轴的垂直距离」。
+            //
+            // 这里以前只把 delta 投到垂直于蜗杆轴的方向上，等于假设蜗轮的轴心
+            // 就落在那个垂足上。可蜗轮是**沿自己的轴**摆开的，它偏出去的那一段
+            // 被算进了距离里：实测板上 p68×p64，两轴垂直、垂直距离 25（正确），
+            // 可三维中心距是 √(25²+30²)=39.05，于是报「39.05 ≠ 32，差 7.05」——
+            // 一对摆得完全正确的蜗杆副被报成断链，四条假 error 把真问题全盖住了。
+            //
+            // 正确做法：两条异面直线的公垂线。方向是两轴叉积，
+            // 距离就是 delta 在叉积方向上的投影（crossNorm 已归一化）。
+            const cross = crossNorm(A.axis, B.axis)
+            let distance
+            if (cross) {
+              // 两轴垂直时这是精确的公垂线距离。
+              distance = Math.abs(dot3(d, cross))
+            } else {
+              // 两轴几乎平行（理论上这一支进不来，parallel < 0.08 已经筛掉），
+              // 退回「到蜗杆轴的垂直距离」，至少不会给出 NaN。
+              const along = dot3(d, A.axis)
+              const perp = [d[0] - A.axis[0] * along, d[1] - A.axis[1] * along, d[2] - A.axis[2] * along]
+              distance = Math.hypot(perp[0], perp[1], perp[2])
+            }
             const off = Math.abs(distance - want)
             const tight = Math.max(1, want * 0.08)
             const loose = Math.max(4, want * 0.35)

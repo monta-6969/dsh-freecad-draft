@@ -4335,20 +4335,36 @@ test('推断：同轴的一串件连成链，不是完全图', () => {
 })
 
 test('推断：蜗杆配蜗轮，比率 = 齿数/头数；配带轮不认', () => {
-  const worm = { id: 'w', shape: 'worm', dims: [20, 60], starts: 2, at: [0, 0, 0] }
-  const wheel = { id: 'wh', shape: 'gear', dims: [120, 20], teeth: 60, at: [0, 70, 0] }
-  const board = { rev: 1, parts: [worm, wheel], links: [] }
-  // 蜗杆轴 +Z、蜗轮轴 +Z —— 其实平行，所以这不算蜗杆副。
-  const parallel = inferDrive(board).filter((edge) => edge.kind === 'worm')
+  // 几何必须走 normalize：inferDrive 读 extent / rot / dims，手工对象缺 extent，
+  // roundOf 会直接拿不到东西，边表永远是空的——那样的测试看着过，其实什么都没测。
+  const make = (rot, at) => build({
+    parts: [
+      { id: 'w', shape: 'worm', dims: [20, 60], starts: 2, at: [0, 0, 0] },
+      { id: 'wh', shape: 'gear', dims: [120, 20], teeth: 60, at, rot },
+    ],
+  }).board
+
+  // 两轴平行（蜗轮也朝 +Z）：不是蜗杆副。
+  const parallel = inferDrive(make([0, 0, 0], [0, 70, 0])).filter((edge) => edge.kind === 'worm')
   assert.equal(parallel.length, 0, '两轴平行不是蜗杆副')
 
-  // 蜗轮立起来（绕 X 转 90°，轴变 +X），两轴才垂直。
-  const crossed = { rev: 1, parts: [worm, { ...wheel, rot: [90, 0, 0] }], links: [] }
-  const edges = inferDrive(crossed)
-  const mesh = edges.find((edge) => edge.kind === 'worm')
-  assert.ok(mesh, `该认成蜗杆副：${edges.map((e) => e.kind).join(',')}`)
+  // 蜗轮立起来（绕 Y 转 90°，轴变 +X），两轴垂直交错。
+  // 公垂线方向 = cross(+Z, +X) = +Y，所以中心距就是 y 差；
+  // 分度圆半径和 = 20/2 + 120/2 = 70，于是把蜗轮放在 y=70。
+  const crossed = make([0, 90, 0], [0, 70, -20])
+  const mesh = inferDrive(crossed).find((edge) => edge.kind === 'worm')
+  assert.ok(mesh, '两轴垂直、公垂线距离 = 半径和，应当认成蜗杆副')
   // 从蜗杆到蜗轮：i = 60/2 = 30，除以 30。
   assert.ok(Math.abs(mesh.ratio - 1 / 30) < 1e-9, `比率 ${mesh.ratio}`)
+
+  // 带轮不参与蜗杆副：蜗杆只和齿盘配。
+  const withPulley = build({
+    parts: [
+      { id: 'w', shape: 'worm', dims: [20, 60], starts: 2, at: [0, 0, 0] },
+      { id: 'pu', shape: 'pulley', dims: [120, 20], at: [0, 70, -20], rot: [0, 90, 0] },
+    ],
+  }).board
+  assert.equal(inferDrive(withPulley).filter((edge) => edge.kind === 'worm').length, 0, '蜗杆不配带轮')
 })
 
 test('推断：声明的 links 优先，不会被几何重复认一遍', () => {
@@ -5810,5 +5826,90 @@ test('轴长：真实板子上零误报', () => {
   const board = JSON.parse(readFileSync(file, 'utf8'))
   const reach = inspectBoard(board).issues.filter((item) => item.code === 'reach')
   assert.equal(reach.length, 0, `真板上出现了 reach 误报：${reach.slice(0, 3).map((i) => i.message).join(' / ')}`)
+})
+}
+
+// ---- 蜗杆副识别 + 同轴串联（转速传播的两处缺口）---------------------------
+{
+test('蜗杆副：几何摆对了就该被认成传动副（不必写 links）', () => {
+  // 回归：mechsOf 以前只认齿轮啮合和 links 里声明过的。
+  // 一块板上四个蜗杆副摆得一点不差（32.00 就是 32.00），却一条都认不出来，
+  // 于是 spinsOf 只剩动力源自己在转，摘要还说「传动副 0 处」。
+  //
+  // 蜗杆轴 +Z 过原点；蜗轮轴 +X；公垂线方向 = cross(+Z,+X) = +Y，
+  // 所以中心距就是 y 差 = 20/2 + 120/2 = 70。
+  const board = build({
+    parts: [
+      { id: 'w', shape: 'worm', dims: [20, 60], at: [0, 0, 0] },
+      { id: 'wh', shape: 'gear', dims: [120, 20], teeth: 60, at: [0, 70, -20], rot: [0, 90, 0] },
+    ],
+  }).board
+  const worms = mechsOf(board).filter((mech) => mech.kind === 'worm')
+  assert.equal(worms.length, 1, `应当认出一副蜗杆副，得到 ${worms.length}`)
+  assert.equal(worms[0].a, 'w')
+  assert.equal(worms[0].b, 'wh')
+})
+
+test('蜗杆副：中心距差得多就不认（那是摆错了，不是蜗杆副）', () => {
+  const board = build({
+    parts: [
+      { id: 'w', shape: 'worm', dims: [20, 60], at: [0, 0, 0] },
+      // 中心距 25，而半径和是 70 —— 差 45mm，远不是一副
+      { id: 'wh', shape: 'gear', dims: [120, 20], teeth: 60, at: [0, 25, 20], rot: [0, 90, 0] },
+    ],
+  }).board
+  assert.equal(mechsOf(board).filter((mech) => mech.kind === 'worm').length, 0)
+})
+
+test('蜗杆副：两轴平行不认（平行轴是齿轮啮合的事）', () => {
+  const board = build({
+    parts: [
+      { id: 'w', shape: 'worm', dims: [20, 60], at: [0, 0, 0] },
+      { id: 'wh', shape: 'gear', dims: [120, 20], teeth: 60, at: [0, 70, 0] },
+    ],
+  }).board
+  assert.equal(mechsOf(board).filter((mech) => mech.kind === 'worm').length, 0)
+})
+
+test('转速：同轴串联的件跟着一起转', () => {
+  // 回归：spinsOf 以前只走 mechsOf（啮合类关系），认不出「同一根轴上的两件」。
+  // 真实的传动链里，刀盘和蜗轮之间根本不是啮合、是同一根轴。
+  // 于是同一块板、同一份数据：simulate 带动 69 件，spinsOf 只带动 8 件。
+  const board = build({
+    parts: [
+      { id: 'motor', shape: 'cylinder', dims: [60, 80], at: [0, 0, 0], spin: 1500, label: '电机' },
+      // 同轴串联：都沿本地 +Z，中心都落在 z 轴上。
+      // at 必须写全——不写的话 normalize 会把它们沿 X 自动排开，四件就不同轴了。
+      { id: 'coupling', shape: 'cylinder', dims: [50, 30], at: [0, 0, 60] },
+      { id: 'gear1', shape: 'gear', dims: [80, 16], teeth: 30, at: [0, 0, 90] },
+      // 另一根平行轴上的齿轮，与 gear1 外啮合（中心距 = 40+40 = 80）
+      { id: 'gear2', shape: 'gear', dims: [80, 16], teeth: 30, at: [80, 0, 90] },
+    ],
+  }).board
+  const { spins } = spinsOf(board)
+  assert.ok(spins.has('motor'), '动力源自己要转')
+  assert.ok(spins.has('coupling'), `同轴的联轴器应当跟着转：${[...spins.keys()].join(',')}`)
+  assert.ok(spins.has('gear1'), '同轴的齿轮应当跟着转')
+  assert.ok(spins.has('gear2'), '啮合的另一个齿轮应当被带动')
+  // 同轴传动比 1：联轴器和电机的转速一样
+  assert.ok(Math.abs(spins.get('coupling').rpm - 1500) < 1e-6, `同轴转速应当一样：${spins.get('coupling').rpm}`)
+  // 两个 30 齿的齿轮啮合：i = 1，转速大小一样、方向相反
+  assert.ok(Math.abs(Math.abs(spins.get('gear2').rpm) - 1500) < 1e-6, `等齿数啮合转速应当相同：${spins.get('gear2').rpm}`)
+})
+
+test('转速：平行的两根独立轴不会被连起来', () => {
+  // 回归：按「轴向」分组会把方向相同但位置不同的轴错误合并。
+  // 一块板上 x=30 有四个蜗杆，方向都是 +X，位置却差几十毫米——
+  // 按方向分组会让它们互相带动，转速就全错了。必须按**轴线**分组。
+  const board = build({
+    parts: [
+      { id: 'a1', shape: 'rod', dims: [20, 100], at: [0, 0, 0], spin: 1000 },
+      // 同方向（都沿 Z），但横向差 80mm —— 两根不同的轴
+      { id: 'b1', shape: 'rod', dims: [20, 100], at: [80, 0, 0] },
+    ],
+  }).board
+  const { spins } = spinsOf(board)
+  assert.ok(spins.has('a1'))
+  assert.equal(spins.has('b1'), false, '平行的两根独立轴不该互相带动')
 })
 }
