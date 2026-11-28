@@ -11782,7 +11782,24 @@ function motorOf(parts) {
   const list = Array.isArray(parts) ? parts : []
   const withSpin = list.find((part) => finiteNumber(part.spin) && part.spin !== 0)
   if (withSpin) return withSpin
-  const named = list.find((part) => /电机|马达|motor|伺服/.test(`${part.label || ''}${part.desc || ''}`))
+  // ⚠ 「电机座」「主电机安装座」「伺服电机支架」里都有「电机」，可它们是**固定件**，
+  // 是电机装上去的那块铁，不是电机本身。只看「名字里有没有电机」会把这些
+  // 底座、支架、法兰、联轴器统统认成动力源。
+  //
+  // 后果不算致命但很误导：simulate 会以「电机座 3000rpm」为基准往下推转速，
+  // 而真正的电机在它旁边一动不动——报告里每个数都是拿错的那件算出来的。
+  //
+  // 判据是「带电机字样」**且**「不是安装件」。安装件的词表放在 MOUNT_WORD 里，
+  // 和 roleKey 判定「这是 fix 还是 drive」用的是同一批词根。
+  const MOUNT_WORD = /座|支架|支座|底座|机架|安装板|底板|法兰板|联轴器|coupling|bracket|mount|frame|base/i
+  const MOTOR_WORD = /电机|马达|motor|伺服|servo/i
+  const named = list.find((part) => {
+    const text = `${part.label || ''}${part.desc || ''}`
+    if (!MOTOR_WORD.test(text)) return false
+    // 名字里有安装件的词根 → 不是电机。但只认 **label**：
+    // desc 里说「用法兰装在电机座上」是在描述怎么装，不是说它自己是个座。
+    return !MOUNT_WORD.test(part.label || '')
+  })
   if (named) return named
   const cylindrical = list.filter(
     (part) => Array.isArray(part.dims) && (SPIN_SHAPES.includes(part.shape) || part.shape === 'cylinder'),

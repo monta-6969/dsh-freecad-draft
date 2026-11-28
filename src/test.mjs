@@ -9178,6 +9178,21 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
       Math.abs(reduced.get('disc').rpm) * 2,
       '齿数 24 带 12，小轮该转两倍快——按半径比会算成一半，差 4 倍',
     )
+    // ⚠ **符号**才是这一组的杀招。
+    //
+    // 上面只断言了转速大小，而「大小」对同模数的齿轮对是**结构性等价**的：
+    // 模数 m = d/z，所以 d₁/d₂ ≡ z₁/z₂ 恒成立——两条式子（齿数比 vs 半径比）
+    // 对任何一对真齿轮都给出同一个数。变异测试因此又放走一次。
+    //
+    // 真正不同的是 sign：bevel 分支无条件 −1（相交轴从节点看过去反向）；
+    // 一旦掉进带/链兜底，reversesOf 会拿中心距和「半径差 / 半径和」比——
+    // 这对锥齿的 planar=16.8，离半径差 10 比离半径和 30 更近（6.8 < 13.2），
+    // 于是被判成**内啮合**，返回 +1。方向直接反了。
+    assert.equal(
+      Math.sign(reduced.get('pinion').rpm),
+      -Math.sign(reduced.get('disc').rpm),
+      '锥齿必须换向：兜底那条路径会把它误判成内啮合、给成同向',
+    )
   })
 
   test('轴承座焊在机架上：转速表里不该有它，但同轴传动不能被它掐断', () => {
@@ -9273,5 +9288,42 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     const far = build(7)
     far.parts.find((part) => part.id === 'tube').spin = 600
     assert.equal(spinsOf(far).spins.has('wheel'), false, '偏心 7mm 不是同一根轴，不许传转速')
+  })
+}
+
+// ---- 自动挑主动件：名字里有「电机」不等于它就是电机 -------------------------
+{
+  test('「电机座」「电机支架」是固定件，不许被当成动力源', () => {
+    // motorOf 的三级兜底里，第 2 级是「名字里带电机 / 马达 / 伺服」。
+    // 可工程上最常见的命名恰恰是「主电机安装座」「伺服电机支架」「电机法兰板」——
+    // 它们里面都有「电机」两个字，可它们是**电机装上去的那块铁**。
+    //
+    // 后果不算致命但每个数都算错：simulate 会以「电机座 3000rpm」为基准往下推，
+    // 而真正的电机就摆在它旁边、一动不动。整份报告的基础是错的。
+    const mk = (label, shape, dims) => normalize({
+      parts: [
+        { id: 'seat', label, shape, dims, at: [0, 0, 0] },
+        { id: 'gear', label: '齿轮', shape: 'gear', dims: [60, 14], teeth: 20, at: [0, 80, 0] },
+      ],
+    }).board
+    for (const [label, shape, dims] of [
+      ['电机座', 'bearing', [90, 30, 20]],
+      ['主电机安装座', 'box', [120, 120, 20]],
+      ['伺服电机支架', 'box', [80, 80, 10]],
+      ['电机底板', 'plate', [200, 200, 10]],
+    ]) {
+      const picked = simulate(mk(label, shape, dims), {}).motor
+      assert.notEqual(picked && picked.label, label, `「${label}」是安装件，不该被当成电机`)
+    }
+
+    // 正面对照：真电机必须还认得出来，否则这条守卫会把功能关掉。
+    // 少了这一组，一个「永远返回 null」的实现照样通过上面所有断言。
+    const real = normalize({
+      parts: [
+        { id: 'm', label: '主电机', shape: 'cylinder', dims: [90, 110], at: [0, 0, 0] },
+        { id: 'gear', label: '齿轮', shape: 'gear', dims: [60, 14], teeth: 20, at: [0, 80, 0] },
+      ],
+    }).board
+    assert.equal(simulate(real, {}).motor.id, 'm', '真电机必须认得出来')
   })
 }
