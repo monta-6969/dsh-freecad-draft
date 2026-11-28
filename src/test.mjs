@@ -9128,6 +9128,33 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
       ],
     }).board
     assert.equal(mechsOf(far).filter((m) => m.kind === 'bevel').length, 0, '交点在两件尺度之外，不是这一对在啮合')
+
+    // 反例四：`reachB` 单独超限的一组。
+    //
+    // ⚠ 上面「离太远」那组只超了 reachA（90 > 67），reachB 是 0/327 —— 永远达标。
+    // 于是它**杀不掉**「去掉 reachB 闸门」那个变异体：批量变异测试里这条报的是
+    // 「逃逸」，而真正的理由是根本没有夹具能让 reachB 单独越界。
+    //
+    // 构造：锥齿卡的判据是「交点在件自己附近」。把 b 沿着**它自己的轴**往外挪，
+    // 轴线一根直线不变、交点不变、reachA 不变，只有 b.at 离交点越来越远——
+    // 这正是能把两个闸门分开的量。挪 200mm 后 reachB=200 > 67，但 reachA 仍是 0。
+    const farB = normalize({
+      parts: [
+        { id: 'a', shape: 'bevel', dims: [40, 20], teeth: 24, hole: 10, at: [0, 0, 0], rot: [90, 0, 0] },
+        // b 沿自身轴（X）退到 200mm 外，轴线依旧穿过原点
+        { id: 'b', shape: 'bevel', dims: [40, 20], teeth: 24, hole: 10, at: [200, 0, 0], rot: [0, 90, 0] },
+      ],
+    }).board
+    assert.equal(mechsOf(farB).filter((m) => m.kind === 'bevel').length, 0, 'b 沿自己轴退到 200mm 外，交点早不在它身上了')
+
+    // 对照：同一对，b 摆回交点附近就该认。证明上面那一组不是「怎么都不认」。
+    const atJoint = normalize({
+      parts: [
+        { id: 'a', shape: 'bevel', dims: [40, 20], teeth: 24, hole: 10, at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'b', shape: 'bevel', dims: [40, 20], teeth: 24, hole: 10, at: [0, 0, 0], rot: [0, 90, 0] },
+      ],
+    }).board
+    assert.equal(mechsOf(atJoint).filter((m) => m.kind === 'bevel').length, 1, '两件都摆在交点附近就是一副')
   })
 
   test('锥齿副真的把转速传下去了，而且换向', () => {
@@ -9325,5 +9352,53 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
       ],
     }).board
     assert.equal(simulate(real, {}).motor.id, 'm', '真电机必须认得出来')
+  })
+}
+
+// ---- contactOf 里的锥齿降噪：还有一条路会走到它 -----------------------------
+{
+  test('锥齿副被认成传动副之后，contactOf 那条降噪仍是第二道防线', () => {
+    // 这一条来自变异测试的一个反直觉结果：把 contactOf 里
+    // `if (bevelPairGap(a, b)) return 'fit'` 整段删掉，全量测试**一条都不失败**。
+    //
+    // 一开始以为它是死代码——mechsOf 已经把锥齿对认成传动副，进了 allied，
+    // 根本走不到 contactOf。可随机扫几何证明它**可达**：
+    // 两处判据虽然共用 bevelPairGap，但 mechsOf 只按几何认（不看 rot 是否规整），
+    // 而另一路走的是 obbPenetration → contactOf。当一件的 rot 不是 0/90 整倍数、
+    // 包围盒判定说「重叠」时，就可能出现「mechsOf 没认、但几何上确实重叠」的情形。
+    //
+    // 这一组就是扫出来的那个反例：两件 rot 分别是 [0,45,0] 和 [30,60,90]。
+    // ⚠ 它钉的是「不许报 clash」——删掉那段降噪，这里立刻变 error。
+    const board = normalize({
+      parts: [
+        { id: 'a', shape: 'bevel', dims: [40, 12], teeth: 24, hole: 8, at: [-14.718803309583958, 5.608045372356924, -23.880555542456662], rot: [0, 45, 0] },
+        { id: 'b', shape: 'bevel', dims: [40, 12], teeth: 24, hole: 8, at: [-10.36441670489605, 13.23665762462872, 12.72936716272247], rot: [30, 60, 90] },
+      ],
+    }).board
+    const report = inspectBoard(board)
+    assert.equal(report.counts.clash, 0, `这一对锥齿不该被报成穿模：${report.issues.filter((i) => i.code === 'clash').map((i) => i.message).join(' / ')}`)
+  })
+}
+
+// ---- motorOf：desc 里的电机字样也算线索 -------------------------------------
+{
+  test('label 里只有「动力源」，desc 写着「伺服电机」——照样认得出来', () => {
+    // motorOf 第 2 级在 label + desc 里找「电机 / 马达 / 伺服」。
+    // 只查 label 会漏掉这种写法：名字是「动力源」，型号写在 desc 里。
+    //
+    // ⚠ 这一组的难点是：**第 3 级兜底会把它救回来**，于是「只查 label」
+    // 那个变异体照样通过——因为板子上只有两个件，兜底挑最大的圆柱恰好是它。
+    // 所以夹具必须让兜底挑**错**：放一个更大的圆柱在旁边当诱饵。
+    const board = normalize({
+      parts: [
+        // 真动力源：label 无电机字样，desc 有
+        { id: 'm', label: '动力源', desc: '400W 伺服电机，3000rpm', shape: 'cylinder', dims: [90, 110], at: [0, 0, 0] },
+        // 诱饵：更大，兜底会挑它
+        { id: 'decoy', label: '大轴', shape: 'cylinder', dims: [200, 300], at: [0, 300, 0] },
+        { id: 'g', label: '齿轮', shape: 'gear', dims: [60, 14], teeth: 20, at: [0, 80, 0] },
+      ],
+    }).board
+    const sim = simulate(board, {})
+    assert.equal(sim.motor.id, 'm', `desc 里的「伺服电机」该被认出来；兜底会挑到 decoy`)
   })
 }
