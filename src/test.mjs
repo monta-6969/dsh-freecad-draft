@@ -2354,6 +2354,20 @@ test('回归：轴穿过孔是正常配合，不是穿模', () => {
     })
     assert.equal(inspectBoard(board).counts.clash, 0, `${shape} 套在轴上不该报穿模`)
   }
+
+  // 天生带孔的三类形状：torus（环）、washer（垫圈）、nut（螺母）。
+  // 它们的孔是**形状定义的一部分**，不需要谁去写 features——可 holesOf 以前
+  // 只认 part.hole 和 bore/tap 特征，这三种一律返回 0 个孔。于是
+  // 「⌀20 的轴穿过 ⌀28.8 的卡簧」被算成穿模，实测真板子上 10 条就这么来的。
+  for (const shape of ['torus', 'washer', 'nut']) {
+    const { board } = build({
+      parts: [
+        { id: 'shaft', shape: 'rod', dims: [20, 200], at: [0, 0, 0] },
+        { id: 'r', shape, dims: shape === 'torus' ? [32, 1.6] : shape === 'washer' ? [32, 20, 1.6] : [30, 12], at: [0, 0, 0] },
+      ],
+    })
+    assert.equal(inspectBoard(board).counts.clash, 0, `${shape} 套在轴上不该报穿模`)
+  }
   // 平板上的通孔也是。
   const plate = build({
     parts: [
@@ -2371,6 +2385,25 @@ test('回归：轴穿过孔是正常配合，不是穿模', () => {
     ],
   })
   assert.equal(inspectBoard(tooThick.board).counts.clash, 1, '⌀26 的轴穿 ⌀10 的孔必须报')
+
+  // 锥套（入口导套 / 喇叭口）：写了 hole 就是空的，管能穿过去；不写就是实心锥。
+  // cone 以前既没有 axial 也没有 flat，features 会被整段丢掉（还带一条 warning），
+  // 于是「⌀60→⌀42 的导套里穿 ⌀40 的竹管」被算成穿模 50mm。
+  const coneSleeve = build({
+    parts: [
+      { id: 'pipe', shape: 'cylinder', dims: [40, 500], at: [0, 0, 0], rot: [0, 90, 0] },
+      { id: 'guide', shape: 'cone', dims: [60, 42, 36], at: [0, 0, 0], rot: [0, 90, 0], hole: 44 },
+    ],
+  })
+  assert.equal(inspectBoard(coneSleeve.board).counts.clash, 0, '锥套里的管不该报穿模')
+  // 正例：不写 hole 的实心锥穿管，必须报（免得「cone 永远不报」也算通过）。
+  const coneSolid = build({
+    parts: [
+      { id: 'pipe', shape: 'cylinder', dims: [40, 500], at: [0, 0, 0], rot: [0, 90, 0] },
+      { id: 'guide', shape: 'cone', dims: [60, 42, 36], at: [0, 0, 0], rot: [0, 90, 0] },
+    ],
+  })
+  assert.equal(inspectBoard(coneSolid.board).counts.clash, 1, '实心锥里穿管必须报')
 
   // 轴心线歪出孔口：轴没穿进孔里，而是戳在实心板上 → 该报。
   const offAxis = build({

@@ -54,7 +54,7 @@ window.__ModuleLoader__.load({
       cylinder: { dims: 2, defaults: [40, 40], axial: true },
       rod: { dims: 2, defaults: [12, 80], axial: true },
       sphere: { dims: 1, defaults: [40] },
-      cone: { dims: 3, defaults: [40, 0, 40] },
+      cone: { dims: 3, defaults: [40, 0, 40], axial: true },
       torus: { dims: 2, defaults: [60, 10] },
       capsule: { dims: 2, defaults: [30, 60] },
       sleeve: { dims: 2, defaults: [16, 20], axial: true, tube: true },
@@ -1209,6 +1209,28 @@ window.__ModuleLoader__.load({
         if (shape === 'bearing' && hole === undefined && finiteNumber(dims[1]) && dims[1] > 0) {
           hole = round2(Math.min(dims[1], dims[0] * 0.85))
         }
+        // 圆锥本身不是 axial（它是个锥体，不是「Φ×长」的管），所以上面那条 axial 分支
+        // 管不到它。可「入口导套 / 喇叭口 / 锥套」天生是空的，得让它也能有中心孔——
+        // 写法统一成 `hole: 40`（和 bearing 一样直接给直径），或 features 里一个 bore。
+        if (shape === 'cone' && hole === undefined) {
+          const inner = features.find((feature) => feature.kind === 'bore')
+          if (inner) hole = inner.dia
+          else if (finiteNumber(raw.hole) && raw.hole > 0) {
+            hole = round2(raw.hole)
+            // 和 sleeve 一样补一条推导出来的 bore：localMesh 和 holesOf 都靠 features
+            // 认这个孔，只写个 hole 字段而不落成特征，下游一半看得见一半看不见。
+            features.push({
+              kind: 'bore',
+              id: 'f0',
+              dia: hole,
+              at: [0, 0],
+              depth: dims[2],
+              through: true,
+              z: dims[2] / 2,
+              derived: true,
+            })
+          }
+        }
     
         // ---- 端口 -------------------------------------------------------------
         const ports = []
@@ -2349,6 +2371,13 @@ window.__ModuleLoader__.load({
      * 就能认出「这根轴是从孔里穿过去的」，而不是报一场不存在的穿模。
      *
      * 只收**通孔**（through）与轴向零件的中心孔（part.hole）。
+     *
+     * 还有一类孔是**形状天生就有的**，不需要谁去写 hole：
+     *   torus  —— 环面，中间那个洞就是它的定义，孔径 = 外径 − 2×管径；
+     *   washer —— 垫圈，washerMesh 一定挖中心孔（inner 缺省按 0.52×外径）；
+     *   nut    —— 螺母，nutMesh 一定挖（缺省 0.65×对边宽）。
+     * 这三种以前在 holesOf 里全是 0 个孔，于是「⌀20 的轴穿过 ⌀16 的卡簧」
+     * 被算成穿模——实测真板子上 10 条 torus 的 clash 全是这么来的。
      */
     function holesOf(part) {
       const out = []
@@ -2359,6 +2388,26 @@ window.__ModuleLoader__.load({
       // 轴向零件（齿轮/带轮/轴承/衬套…）：part.hole 就是那圈中心孔。
       if (part.hole && part.hole > 0) {
         out.push({ c: at.slice(), axis, radius: part.hole / 2 })
+      } else if (Array.isArray(part.dims)) {
+        // 形状天生带孔、又没写 hole 的：按建模时用的同一个算式补上。
+        // 必须和 *Mesh 里那几行保持一字不差，否则「判据里的孔」和「画出来的孔」对不上。
+        const dims = part.dims
+        let native = 0
+        if (part.shape === 'torus') {
+          // torusMesh: major = (outer - tube)/2，所以洞的直径 = outer - 2*tube。
+          native = Math.max(0, dims[0] - 2 * Math.min(dims[1], dims[0] * 0.95))
+        } else if (part.shape === 'washer') {
+          const o = Math.max(1, dims[0])
+          native = dims[1] > 0 && dims[1] < o ? dims[1] : o * 0.52
+        } else if (part.shape === 'nut') {
+          native = Math.max(2, dims[0]) * 0.65
+        }
+        if (native > 0) {
+          // ring: 环状件（卡簧、挡圈）——它的「孔」是环心那个洞，件本身套在轴上，
+          // 不是「轴要穿过去的通道」。reach 检查（轴够不够长）对它没有意义：
+          // 卡簧往里挪会直接改成轴向位置，那才是该做的事，而它已经贴着该贴的面。
+          out.push({ c: at.slice(), axis, radius: native / 2, ring: part.shape === 'torus' })
+        }
       }
       // 平板类：顶面上每个通孔都是一条沿本地 +Z 的通道。
       for (const feature of part.features || []) {
@@ -2385,7 +2434,13 @@ window.__ModuleLoader__.load({
      * 要求：两轴平行、Q 的轴心线落在孔口以内、Q 比孔细。
      */
     function fitsThroughHole(Q, P) {
-      if (!SHAFT_SHAPES.includes(Q.shape)) return null
+      // 「穿过去」的件不只有轴：管、套管、卡簧、垫圈这些**环状件**也常常套在
+      // 另一根管上（实测真板子上「上进料套管 ⌀30」与「上轴卡簧 ⌀32」同轴套着，
+      // 卡簧比套管大一点点、正正好卡在它外面，却因为套管不是 SHAFT_SHAPES
+      // 被判成穿模 31mm）。
+      // 判据不变，只是把「可以穿过去的件」从「细长轴」放宽到「也是回转体」。
+      const ROUND_PASSERS = ['cylinder', 'rod', 'screw', 'worm', 'sleeve', 'torus', 'washer', 'bearing']
+      if (!ROUND_PASSERS.includes(Q.shape)) return null
       const qAxis = axisOfPart(Q)
       const qRadius = Q.extent[0] / 2
       for (const hole of holesOf(P)) {
@@ -3082,6 +3137,8 @@ window.__ModuleLoader__.load({
             if (perp > hole.radius) continue
             // 轴的轴向要和孔的轴向平行，否则「同轴」是巧合。
             if (Math.abs(dot3(axis, hole.axis)) < 0.995) continue
+            // 环状件（卡簧/挡圈）的孔是环心，不是通道——见 holesOf 里的 ring 标记。
+            if (hole.ring) continue
             // 孔心落在轴的哪一头、差多少。
             const reach = ends.reduce((best, end) => Math.min(best, distance(end, hole.c)), Infinity)
             const centerGap = distance(part.at, hole.c)
@@ -4530,16 +4587,35 @@ window.__ModuleLoader__.load({
         }
         case 'sphere':
           return lathe(sphereProfile(dims[0]), SEGMENTS, false, false)
-        case 'cone':
-          return lathe(
-            [
-              [dims[0] / 2, -dims[2] / 2],
-              [dims[1] / 2, dims[2] / 2],
-            ],
-            SEGMENTS,
-            true,
-            dims[1] > 1e-6,
-          )
+        case 'cone': {
+          // 圆锥。写了 hole 就是「锥套」（入口导套、喇叭口、锥形衬套）——
+          // 那类件天生是空的，竹管/轴要从中间穿过去。不写 hole 就是实心锥。
+          //
+          // 以前 cone 只会画实心圆锥：⌀60→⌀42 的「入口导套」里穿着 ⌀40 的竹管，
+          // 小端 ⌀42 > ⌀40 明明穿得过去，却因为「cone 没有孔」被判成穿模 50mm。
+          const h = dims[2] / 2
+          const bore = finiteNumber(part.hole) && part.hole > 0 ? part.hole : 0
+          if (bore > 0) {
+            const ri = Math.min(bore / 2, Math.min(dims[0], dims[1]) / 2 - 0.2)
+            if (ri > 0) {
+              const mesh = lathe(
+                [
+                  [dims[0] / 2, -h],
+                  [dims[1] / 2, h],
+                  [ri, h],
+                  [ri, -h],
+                  [dims[0] / 2, -h],
+                ],
+                SEGMENTS,
+                false,
+                false,
+              )
+              markInnerWall(mesh, ri)
+              return mesh
+            }
+          }
+          return lathe([[dims[0] / 2, -h], [dims[1] / 2, h]], SEGMENTS, true, dims[1] > 1e-6)
+        }
         case 'torus':
           return torusMesh(dims[0], Math.min(dims[1], dims[0] * 0.95))
         case 'capsule':
