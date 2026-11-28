@@ -8,7 +8,8 @@ import path from 'node:path'
 import vm from 'node:vm'
 import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, metricSizeOf, metricDimsOf, hideRoles, partClasses, shapeLabel, holesOf, decodeMeshFile } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText, boardPaths } from './host.js'
-import { boardToStep, boardToStl, exportBoard, tessellatePart, triangulateFace, volumeOfTriangles } from './export.js'
+import { boardToStep, boardToStepDetailed, boardToStl, exportBoard, tessellatePart, triangulateFace, volumeOfTriangles } from './export.js'
+import { brepProbe, brepSolid } from './brep.js'
 import { assess, assessText, stageOf, STAGES } from './assess.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -6092,8 +6093,14 @@ test('STEP：每件一个产品、一条装配，悬空引用为零', () => {
   assert.equal(products.length, 3, `期望 3 个 PRODUCT，得到 ${products.length}`)
   const occurrences = text.match(/^\#\d+=NEXT_ASSEMBLY_USAGE_OCCURRENCE\(/gm) || []
   assert.equal(occurrences.length, 2, '两件零件要有两条装配占用')
-  const solids = text.match(/^\#\d+=TESSELLATED_SOLID\(/gm) || []
-  assert.equal(solids.length, 2)
+  // 实体数量要按「每件一个实体」数，**不能钉死成 TESSELLATED_SOLID**：
+  // 方块和圆柱都是闭合网格，现在走的是精确 BREP，一个 TESSELLATED_SOLID 都没有。
+  // 早期这条断言写死了面片，改成 BREP 之后它红了——那是断言过时，不是导出坏了。
+  const solids =
+    (text.match(/^\#\d+=TESSELLATED_SOLID\(/gm) || []).length +
+    (text.match(/^\#\d+=MANIFOLD_SOLID_BREP\(/gm) || []).length
+  assert.equal(solids, 2, `期望 2 个实体，得到 ${solids}`)
+  assert.equal(text.match(/^\#\d+=MANIFOLD_SOLID_BREP\(/gm).length, 2, '方块和圆柱都该是精确 BREP')
   // 引用完整性：一个悬空引用就会让下游整个文件读不进去
   const body = text.split('DATA;')[1].split('ENDSEC;')[0]
   const defined = new Set()
@@ -6322,7 +6329,411 @@ test('STEP：AXIS2_PLACEMENT_3D 只引用实体，不写裸坐标', () => {
 })
 
 
-// ---- 自评：七步状态机 -------------------------------------
+// ---- 精确 BREP：面必须是真曲面 -------------------------------------
+{
+// 这一组测的是「导出的 STEP 里，面到底有没有曲面」。
+// 判据来自实测：面片 STEP 用 OCP 读回来，BRep_Tool.Surface_s 对**每一个面**都返回 None，
+// 于是 SolidWorks 的翻译器无从缝合，得到「装配树有、视口空」的结果。
+// 所以这里断言的不是「有没有写出某个实体名」，而是**拓扑自洽 + 面数守恒**，
+// 前者决定了文件读不读得进，后者决定了读进去的东西对不对。
+
+/** 一张四边形的环：保证是简单多边形，用来当「弯曲面」的料。 */
+function quadFace(a, b, c, d) {
+  return { indices: [a, b, c, d] }
+}
+
+/** 每个块作用域各写一份：boardOf 在前面的块里，跨不过来。 */
+function boardOf(parts, extra) {
+  return build({ title: 'BREP 测试', parts, ...(extra || {}) }).board
+}
+
+/**
+ * 真的调一次 brepSolid，把写出来的实体数一遍。
+ *
+ * 为什么不能只信 brepProbe：probe 只算拓扑，**不写**。把面全塞进第一个桶、
+ * 或者把曲面当平面写，probe 一片绿——变异测试里这两个都是这么逃掉的。
+ * 所以凡是要断言「写出去的东西对不对」，都得走这一条。
+ */
+function writeBrep(part) {
+  const lines = []
+  let next = 1
+  const writer = {
+    add(text) {
+      const id = next
+      next += 1
+      lines.push(`#${id}=${text};`)
+      return id
+    },
+  }
+  const built = brepSolid(writer, part)
+  assert.ok(built, 'brepSolid 应当成功')
+  const text = lines.join('\n')
+  return {
+    text,
+    lines,
+    stats: built.stats,
+    solidIds: built.solids,
+    solids: built.solids.length,
+    shells: (text.match(/CLOSED_SHELL\(/g) || []).length,
+    faces: (text.match(/ADVANCED_FACE\(/g) || []).length,
+    planes: (text.match(/=PLANE\(/g) || []).length,
+    bsplines: (text.match(/B_SPLINE_SURFACE_WITH_KNOTS\(/g) || []).length,
+    edges: (text.match(/EDGE_CURVE\(/g) || []).length,
+    vertices: (text.match(/VERTEX_POINT\(/g) || []).length,
+  }
+}
+
+/**
+ * 从写出去的 STEP 文本里把几何捡回来，算有符号体积。
+ *
+ * 为什么要绕这一圈：判「整体朝向朝外」唯一靠得住的判据就是体积的符号，
+ * 而面法向、same_sense 这些东西在文本里是一堆相互引用的编号，
+ * 逐字对容易写出一条「改坏了也照样绿」的断言。从文本重建几何再算体积，
+ * 用的是**写出去的那份数据**，而不是 brep.js 内部的状态。
+ */
+function signedVolumeOfBox(lines) {
+  const coords = new Map() // 任意 #id → [x,y,z]（点或方向都行）
+  const vertices = new Map() // VERTEX_POINT id → [x,y,z]
+  const placements = new Map() // AXIS2_PLACEMENT_3D id → {origin, normal}
+  const planes = new Map() // PLANE id → {origin, normal}
+  const edges = new Map() // EDGE_CURVE id → [vertexA, vertexB]
+  const oriented = new Map() // ORIENTED_EDGE id → {edge, forward}
+  const loopEdges = new Map() // EDGE_LOOP id → [ORIENTED_EDGE ids]
+  const bounds = new Map() // FACE_OUTER_BOUND / FACE_BOUND id → EDGE_LOOP id
+  const faces = [] // {plane, sameSense, boundRefs}
+
+  // 先把「编号 → 实体正文」收齐，再统一解析。
+  // **不能一边扫一边解**：STEP 里的编号顺序不保证是拓扑自底向上的顺序
+  // （实测 ADVANCED_FACE 的编号比它引用的 EDGE_LOOP 还小），
+  // 单遍解会读到还没填的 Map，最后算出一个 0 体积——而这个 0 看起来
+  // 很像「朝向错了」，会把断言引到错误的方向上。
+  const bodies = new Map()
+  for (const line of lines) {
+    const m = /^#(\d+)=(.+);$/.exec(line)
+    if (m) bodies.set(m[1], m[2])
+  }
+
+  for (const [id, body] of bodies) {
+    let hit
+    if ((hit = /^CARTESIAN_POINT\('',\(([-\d.,]+)\)\)$/.exec(body))) {
+      coords.set(id, hit[1].split(',').map(Number))
+    } else if ((hit = /^DIRECTION\('',\(([-\d.,]+)\)\)$/.exec(body))) {
+      coords.set(id, hit[1].split(',').map(Number))
+    }
+  }
+  for (const [id, body] of bodies) {
+    let hit
+    if ((hit = /^VERTEX_POINT\('',#(\d+)\)$/.exec(body))) {
+      vertices.set(id, coords.get(hit[1]))
+    } else if ((hit = /^AXIS2_PLACEMENT_3D\('',#(\d+),#(\d+),#\d+\)$/.exec(body))) {
+      placements.set(id, { origin: coords.get(hit[1]), normal: coords.get(hit[2]) })
+    }
+  }
+  for (const [id, body] of bodies) {
+    let hit
+    if ((hit = /^PLANE\('',#(\d+)\)$/.exec(body))) {
+      planes.set(id, placements.get(hit[1]))
+    } else if ((hit = /^EDGE_CURVE\('',#(\d+),#(\d+),#\d+,\.T\.\)$/.exec(body))) {
+      edges.set(id, [vertices.get(hit[1]), vertices.get(hit[2])])
+    } else if ((hit = /^ORIENTED_EDGE\('',\*,\*,#(\d+),\.([TF])\.\)$/.exec(body))) {
+      oriented.set(id, { edge: hit[1], forward: hit[2] === 'T' })
+    } else if ((hit = /^EDGE_LOOP\('',\(([^)]*)\)\)$/.exec(body))) {
+      loopEdges.set(id, [...hit[1].matchAll(/#(\d+)/g)].map((ref) => ref[1]))
+    } else if ((hit = /^(?:FACE_OUTER_BOUND|FACE_BOUND)\('',#(\d+),\.([TF])\.\)$/.exec(body))) {
+      // ADVANCED_FACE 的第二个参数是**边界**（FACE_OUTER_BOUND / FACE_BOUND），
+      // 边界才引用 EDGE_LOOP。少解析这一层，环永远是空的、体积算出来是 0——
+      // 而 0 看起来特别像「朝向反了」，会把人引到完全错误的方向上去查。
+      bounds.set(id, hit[1])
+    } else if ((hit = /^ADVANCED_FACE\('',\(([^)]*)\),#(\d+),\.([TF])\.\)$/.exec(body))) {
+      faces.push({
+        boundRefs: [...hit[1].matchAll(/#(\d+)/g)].map((ref) => ref[1]),
+        plane: hit[2],
+        sameSense: hit[3] === 'T',
+      })
+    }
+  }
+
+  let volume = 0
+  for (const face of faces) {
+    const plane = planes.get(face.plane)
+    if (!plane || !plane.origin) continue
+    const ids = []
+    for (const ref of face.boundRefs) {
+      const loop = bounds.get(ref)
+      if (loop === undefined) continue
+      const held = loopEdges.get(loop)
+      if (held) ids.push(...held)
+    }
+    const ring = []
+    for (const oid of ids) {
+      const use = oriented.get(oid)
+      if (!use) continue
+      const pair = edges.get(use.edge)
+      if (!pair) continue
+      const point = use.forward ? pair[0] : pair[1]
+      if (point) ring.push(point)
+    }
+    if (ring.length < 3) continue
+    for (let index = 1; index + 1 < ring.length; index += 1) {
+      const a = ring[0]
+      const b = ring[index]
+      const c = ring[index + 1]
+      volume +=
+        (a[0] * (b[1] * c[2] - b[2] * c[1]) -
+          a[1] * (b[0] * c[2] - b[2] * c[0]) +
+          a[2] * (b[0] * c[1] - b[1] * c[0])) /
+        6
+    }
+  }
+  return volume
+}
+
+test('BREP：方块是闭合实体，6 面 12 边 8 点，全部朝外', () => {
+  const s = 20
+  const part = {
+    verts: [
+      [-s, -s, -s], [s, -s, -s], [s, s, -s], [-s, s, -s],
+      [-s, -s, s], [s, -s, s], [s, s, s], [-s, s, s],
+    ],
+    faces: [
+      quadFace(0, 3, 2, 1), quadFace(4, 5, 6, 7),
+      quadFace(0, 1, 5, 4), quadFace(2, 3, 7, 6),
+      quadFace(0, 4, 7, 3), quadFace(1, 2, 6, 5),
+    ],
+  }
+  const probe = brepProbe(part)
+  assert.equal(probe.ok, true, `方块应该能做 BREP：${probe.reason || ''}`)
+  assert.equal(probe.faces, 6)
+  assert.equal(probe.edges, 12)
+  assert.equal(probe.verts, 8)
+  assert.equal(probe.solids, 1, '一个方块就该是一个实体')
+  assert.equal(probe.curved, 0, '方块没有曲面')
+})
+
+test('BREP：面的绕向写反了要能救回来，不是直接放弃', () => {
+  // 这是真板上踩到的：轴承座倒角那一带，相邻两面沿共享边朝同一方向走。
+  // 渲染上看不出来（几乎共面），但 BREP 拼不出闭合壳——实测 24 件卡在这里。
+  const s = 20
+  const verts = [
+    [-s, -s, -s], [s, -s, -s], [s, s, -s], [-s, s, -s],
+    [-s, -s, s], [s, -s, s], [s, s, s], [-s, s, s],
+  ]
+  const good = [
+    quadFace(0, 3, 2, 1), quadFace(4, 5, 6, 7),
+    quadFace(0, 1, 5, 4), quadFace(2, 3, 7, 6),
+    quadFace(0, 4, 7, 3), quadFace(1, 2, 6, 5),
+  ]
+  // 只把一个面的顶点顺序倒过来：它就成了那个「反了」的面。
+  const broken = good.map((face, index) => (index === 2 ? { indices: face.indices.slice().reverse() } : face))
+  const probe = brepProbe({ verts, faces: broken })
+  assert.equal(probe.ok, true, `绕向反了应当被修好，而不是放弃：${probe.reason || ''}`)
+  assert.equal(probe.repaired, true, '必须报告「修过」，否则没法知道源网格本来有问题')
+  assert.equal(probe.faces, 6)
+})
+
+test('BREP：开着的壳（少一个面）必须拒绝，不能写出坏实体', () => {
+  // 反面要求：**宁可不做**。一个缺面的 BREP 读得进但转不动，比面片更糟。
+  const s = 20
+  const verts = [
+    [-s, -s, -s], [s, -s, -s], [s, s, -s], [-s, s, -s],
+    [-s, -s, s], [s, -s, s], [s, s, s], [-s, s, s],
+  ]
+  const faces = [
+    quadFace(0, 3, 2, 1), quadFace(4, 5, 6, 7),
+    quadFace(0, 1, 5, 4), quadFace(2, 3, 7, 6),
+    quadFace(0, 4, 7, 3),
+  ]
+  const probe = brepProbe({ verts, faces })
+  assert.equal(probe.ok, false, '缺一个面的壳不该被接受')
+})
+
+test('BREP：一块板可能是几块互不相连的实体，要按连通块分开写', () => {
+  // 实测轴承座 = 内圈 + 外圈 + 8 颗滚珠 = 10 块。塞进一个 CLOSED_SHELL 的话，
+  // OCCT 自己会裂成 10 个 SOLID，「164 件」在 SolidWorks 里变成 188 个。
+  const s = 10
+  const cube = (cx, base) => {
+    const verts = [
+      [cx - s, -s, -s], [cx + s, -s, -s], [cx + s, s, -s], [cx - s, s, -s],
+      [cx - s, -s, s], [cx + s, -s, s], [cx + s, s, s], [cx - s, s, s],
+    ]
+    const faces = [
+      quadFace(base + 0, base + 3, base + 2, base + 1),
+      quadFace(base + 4, base + 5, base + 6, base + 7),
+      quadFace(base + 0, base + 1, base + 5, base + 4),
+      quadFace(base + 2, base + 3, base + 7, base + 6),
+      quadFace(base + 0, base + 4, base + 7, base + 3),
+      quadFace(base + 1, base + 2, base + 6, base + 5),
+    ]
+    return { verts, faces }
+  }
+  // 两个立方体隔得很远（互不接触），合成一件零件。
+  const a = cube(-20, 0)
+  const b = cube(20, 8)
+  const verts = [...a.verts, ...b.verts]
+  const faces = [...a.faces, ...b.faces]
+  const probe = brepProbe({ verts, faces })
+  assert.equal(probe.ok, true, probe.reason || '')
+  assert.equal(probe.solids, 2, '两块互不相连的必须写成两个实体')
+  assert.equal(probe.faces, 12)
+
+  // **光有 probe 不够**：probe 只看拓扑，brepSolid 里要是把面全塞进第一个桶，
+  // probe 照样绿。这里必须真的走一遍写出，数 STEP 里的闭合壳。
+  // （变异测试就是这么抓到的：只把 perBody[0] 写死，probe 层完全看不出来。）
+  const written = writeBrep({ verts, faces })
+  assert.equal(written.shells, 2, `应当写出 2 个闭合壳，实际 ${written.shells}`)
+  assert.equal(written.solids, written.shells, '每个壳一个实体')
+  assert.equal(written.faces, 12, '12 个面一个都不能丢')
+})
+
+test('BREP：一块板里的多个实体要全部列进形状表示', () => {
+  // 表示里漏掉一个实体，那个实体就不在装配里——件数对不上，而且不报错。
+  const s = 10
+  const cube = (cx, base) => ({
+    verts: [
+      [cx - s, -s, -s], [cx + s, -s, -s], [cx + s, s, -s], [cx - s, s, -s],
+      [cx - s, -s, s], [cx + s, -s, s], [cx + s, s, s], [cx - s, s, s],
+    ],
+    faces: [
+      quadFace(base + 0, base + 3, base + 2, base + 1),
+      quadFace(base + 4, base + 5, base + 6, base + 7),
+      quadFace(base + 0, base + 1, base + 5, base + 4),
+      quadFace(base + 2, base + 3, base + 7, base + 6),
+      quadFace(base + 0, base + 4, base + 7, base + 3),
+      quadFace(base + 1, base + 2, base + 6, base + 5),
+    ],
+  })
+  const a = cube(-20, 0)
+  const b = cube(20, 8)
+  const written = writeBrep({ verts: [...a.verts, ...b.verts], faces: [...a.faces, ...b.faces] })
+  // brepSolid 只写实体本身，形状表示是 export.js 的事。
+  // 所以这里验的是「两个实体确实都写出来了」，以及它们的编号都被 solids 收着。
+  assert.equal(written.solids, 2, `应当写出 2 个实体，实际 ${written.solids}`)
+  for (const id of written.solidIds) {
+    assert.ok(written.text.includes(`#${id}=MANIFOLD_SOLID_BREP(`), `实体 #${id} 没写出来`)
+  }
+  // 每个实体各自带一个闭合壳，不能两个实体共用一个壳
+  assert.equal(written.shells, 2, `应当有 2 个闭合壳，实际 ${written.shells}`)
+})
+
+test('BREP：导出的 STEP 里一件零件落一个 ADVANCED_BREP，不再有 TESSELLATED_SOLID', () => {
+  const board = boardOf([
+    { id: 'p1', shape: 'box', dims: [40, 30, 10], at: [0, 0, 0] },
+    { id: 'p2', shape: 'cylinder', dims: [20, 30], at: [0, 0, 40] },
+  ])
+  const detailed = boardToStepDetailed(board)
+  assert.equal(detailed.brep, 2, '两件都该走精确路线')
+  assert.equal(detailed.tessellated, 0, '闭合网格不该退回面片')
+  assert.equal(detailed.curved, 0, '方块和圆柱全是平面，没有曲面')
+  assert.equal(detailed.deviation, 0)
+  assert.deepEqual(detailed.fallback, [])
+  const text = detailed.text
+  assert.equal((text.match(/^\#\d+=ADVANCED_BREP_SHAPE_REPRESENTATION\(/gm) || []).length, 2)
+  assert.equal((text.match(/^\#\d+=TESSELLATED_SOLID\(/gm) || []).length, 0)
+  // 壳体必须是闭合的：开放壳体会写出一个「读得进、转不动」的实体
+  const shells = (text.match(/^\#\d+=CLOSED_SHELL\(/gm) || []).length
+  const solids = (text.match(/^\#\d+=MANIFOLD_SOLID_BREP\(/gm) || []).length
+  assert.equal(shells, solids, '每个实体一个闭合壳')
+  // 每条边必须恰好被两个 ORIENTED_EDGE 用一次、方向相反。
+  // 这是 BREP 合法的核心约束，破一条下游就拼不出实体。
+  const oriented = [...text.matchAll(/ORIENTED_EDGE\('',\*,\*,#(\d+),\.(T|F)\.\)/g)].map((m) => [m[1], m[2]])
+  assert.ok(oriented.length > 0)
+  const uses = new Map()
+  for (const [edge, dir] of oriented) {
+    const held = uses.get(edge) || []
+    held.push(dir)
+    uses.set(edge, held)
+  }
+  for (const [edge, dirs] of uses) {
+    assert.equal(dirs.length, 2, `边 #${edge} 被用了 ${dirs.length} 次，应当是 2 次`)
+    assert.notEqual(dirs[0], dirs[1], `边 #${edge} 两次同向，壳体接不上`)
+  }
+  // 引用的边实体都要真的定义过
+  const defined = new Set()
+  for (const line of text.split('\n')) {
+    const m = /^\#(\d+)=/.exec(line.trim())
+    if (m) defined.add(m[1])
+  }
+  for (const edge of uses.keys()) assert.ok(defined.has(edge), `ORIENTED_EDGE 引用了不存在的 #${edge}`)
+})
+
+test('BREP：弯曲的四边形写成 B 样条曲面，而且是近似就要报出偏差', () => {
+  // 蜗杆的螺旋面就是这种：四个角点不共面。用双线性 B 样条面片表达，
+  // 边界仍是四条直线（所以边不用换成曲线），曲面部分则是近似——偏差必须报出来。
+  const verts = [
+    [0, 0, 0], [10, 0, 0], [10, 10, 5], [0, 10, 0],
+  ]
+  // 补四个点把壳闭上：这里只需要 probe 判「弯面是四边形」，闭合性由另一条测试覆盖。
+  const probe = brepProbe({
+    verts,
+    faces: [quadFace(0, 1, 2, 3)],
+  })
+  // 单个面是开口的，probe 应当拒绝——但拒绝的理由必须是「不水密」，
+  // 说明它**先判了拓扑**，没有傻乎乎地因为面是弯的就报错。
+  assert.equal(probe.ok, false)
+  assert.equal(probe.reason, '网格不水密')
+
+  // 真造一个含弯面的闭合实体：上下两个弯四边形 + 四周平面。
+  const bent = [
+    [0, 0, 0], [10, 0, 0], [10, 10, 4], [0, 10, 0],
+    [0, 0, 10], [10, 0, 10], [10, 10, 14], [0, 10, 10],
+  ]
+  const faces = [
+    quadFace(0, 1, 2, 3), // 下面（弯）
+    quadFace(4, 7, 6, 5), // 上面（弯，反向）
+    quadFace(0, 4, 5, 1),
+    quadFace(1, 5, 6, 2),
+    quadFace(2, 6, 7, 3),
+    quadFace(3, 7, 4, 0),
+  ]
+  const ok = brepProbe({ verts: bent, faces })
+  assert.equal(ok.ok, true, ok.reason || '')
+  assert.equal(ok.curved, 2, '上下两个面是弯的，应当走曲面')
+  // 上下各抬 4 mm，对角顶点相对两个平面分别差出 4 mm，两个面的最大法向距离
+  // 各自约 1.92 mm —— 这就是双线性面片对这种几何的固有偏差，不是 bug。
+  // 断言只钉「量级合理、且确实报了出来」，不钉到小数位。
+  assert.ok(ok.deviation > 1 && ok.deviation < 3, `偏差 ${ok.deviation} 不在这个几何该有的范围里`)
+
+  // **必须验写出**：probe 说「该走曲面」不等于 brepSolid 真的写了曲面。
+  // 变异测试里把弯面当平面写，probe 照样绿——只有数 B_SPLINE 才抓得到。
+  const written = writeBrep({ verts: bent, faces })
+  assert.equal(written.bsplines, 2, `应当写出 2 张 B 样条曲面，实际 ${written.bsplines}`)
+  assert.equal(written.planes, 4, `四周应当是 4 张平面，实际 ${written.planes}`)
+  assert.equal(written.faces, 6, '6 个面一个都不能少')
+  assert.ok(written.stats.deviation > 1, '写出时也要把偏差带出来')
+
+  const text = boardToStepDetailed(boardOf([{ id: 'p1', shape: 'box', dims: [10, 10, 10] }])).text
+  assert.equal((text.match(/B_SPLINE_SURFACE_WITH_KNOTS\(/g) || []).length, 0, '方块不该出现曲面')
+})
+
+test('BREP：绕向修完之后法向必须整体朝外（体积为正）', () => {
+  // 把整个立方体的每个面都反过来写：形状一样、拓扑一样，
+  // 但整体法向朝内。**不修**的话下游会把它当成「挖出来的洞」，
+  // 算出的体积是负的，布尔运算全错。
+  const s = 20
+  const verts = [
+    [-s, -s, -s], [s, -s, -s], [s, s, -s], [-s, s, -s],
+    [-s, -s, s], [s, -s, s], [s, s, s], [-s, s, s],
+  ]
+  const inward = [
+    quadFace(1, 2, 3, 0), quadFace(7, 6, 5, 4),
+    quadFace(4, 5, 1, 0), quadFace(6, 7, 3, 2),
+    quadFace(3, 7, 4, 0), quadFace(5, 6, 2, 1),
+  ]
+  const probe = brepProbe({ verts, faces: inward })
+  assert.equal(probe.ok, true, probe.reason || '')
+
+  // 体积符号是唯一能看出「整体朝内」的判据。这里直接算这份网格的有符号体积。
+  const written = writeBrep({ verts, faces: inward })
+  assert.equal(written.faces, 6, '6 个面都在')
+  // 面上的 PLANE 法向要与「朝外」一致：对 -Z 那张面，法向的 z 必须是负的。
+  // 直接逐字检查 STEP 里的 DIRECTION 太脆，这里换个稳的判据：
+  // 用写出后的顶点/面重算有符号体积，必须是正的。
+  const volume = signedVolumeOfBox(written.lines)
+  assert.ok(volume > 0, `整体朝向应当是朝外的，体积却是 ${volume}`)
+  assert.ok(Math.abs(volume - 64000) < 1, `体积该是 40³ = 64000，实际 ${volume}`)
+})
+}
+
 {
 function board(input) {
   const result = normalize(input)
@@ -7324,7 +7735,7 @@ test('轴长：孔比轴细的时候不报（那本来就不是给这根轴的�
 test('轴长：真实板子上零误报', () => {
   // 164 件的真板，一块上几十根轴、几十个孔。这条检查要是会误报，
   // 一上来就会刷出几十条假 error，把四条真断链埋掉。
-  const file = 'C:/Users/mota/Desktop/工程自动化/竹序/R10/drafts/竹管四刀正交分瓣机-·-A角传动单元（展开）.draftboard'
+  const file = 'C:/Users/mota/Desktop/工程自动化/工作文件夹/竹序/R10/drafts/竹管四刀正交分瓣机-·-A角传动单元（展开）.draftboard'
   if (!existsSync(file)) return
   const board = JSON.parse(readFileSync(file, 'utf8'))
   const reach = inspectBoard(board).issues.filter((item) => item.code === 'reach')

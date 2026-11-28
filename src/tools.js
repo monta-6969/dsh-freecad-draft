@@ -1367,10 +1367,21 @@ export function apply(ctx, rawConfig) {
             extraFile ? ` 配套：${extraFile}（材质色，缺了它打开是一片默认灰）` : '',
             ` 零件：${report.parts} 件${report.skipped ? `（跳过 ${report.skipped} 件空几何）` : ''} · 三角面 ${report.triangles}`,
             report.volume ? ` 实体体积合计 ${(report.volume / 1000).toFixed(1)} cm³（为正说明面都朝外，是能当实体用的网格）` : '',
+            // 精确 BREP 那本账。**必须报出来**：双线性面片在曲面上是近似，
+            // 用户有权知道哪几件不是精确的、偏差多少。
+            report.brep
+              ? report.brep.tessellated === 0
+                ? ` 几何：${report.brep.precise} 件全部是**精确 BREP 实体**（真曲面，SolidWorks 当实体读）` +
+                  `，共 ${report.brep.solids} 个实体` +
+                  (report.brep.curved
+                    ? `；其中 ${report.brep.curved} 个曲面用双线性面片，最大偏差 ${report.brep.deviation.toFixed(3)} mm`
+                    : '，无近似')
+                : ` 几何：${report.brep.precise} 件精确 BREP，${report.brep.tessellated} 件退回面片（网格不闭合，写 BREP 会得到坏实体）`
+              : '',
             ` ${spec.note}。`,
             spec.colored ? '' : ' 这个格式**没有颜色**：颜色只存在草稿里，导出后统一成默认色——要带颜色用 step / obj / ply。',
             format === 'step'
-              ? ' 读法：SolidWorks「打开」直接选 .step；导入后是**多面体/图形实体**，没有特征树——要改尺寸回草稿改。'
+              ? ' 读法：SolidWorks「打开」直接选 .step；导入后是**实体/曲面**，但没有特征树——要改尺寸回草稿改。'
               : '',
           ]
             .filter(Boolean)

@@ -1,1 +1,4 @@
 probe_*.mjs
+
+# 变异测试留下的备份
+src/*.bak

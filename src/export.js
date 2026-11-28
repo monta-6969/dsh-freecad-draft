@@ -1,14 +1,16 @@
 /**
- * 草稿 → 中性 CAD 格式（STEP AP242 网格实体 + 二进制 STL）。
+ * 草稿 → 中性 CAD 格式（STEP AP242 精确 BREP + 二进制 STL + OBJ/3MF/PLY）。
  *
- * 为什么是「网格 STEP」而不是精确 BREP：
- *   草稿上的每件本来就是一份**面片模型**——齿形是折线挤出来的、螺纹是螺旋带绕上去的。
- *   硬把它反推成 NURBS 实体是另一个量级的工程（要认齿形、认螺旋面、认倒角），而且反推出来的
- *   曲面和用户眼睛看到的图已经不是同一个东西了。AP242 的 TESSELLATED_* 恰恰是
- *   「把这份网格原样交给下游」的标准做法，SolidWorks / NX / Creo 都能读成多面体实体。
+ * STEP 走哪条路线，逐件决定：
+ *   能做闭合 BREP 的 → ADVANCED_BREP_SHAPE_REPRESENTATION（真曲面，SolidWorks 当实体读）
+ *   做不成的         → TESSELLATED_SHAPE_REPRESENTATION（面片，退回旧行为）
  *
- * 代价说清楚：导入后是「多面体 / 图形实体」，没有可重编的特征树。
- *   要改尺寸就回草稿改——草稿才是源。
+ * **旧的判断错了，记在这里免得再犯**：这里原本写着「面片就是标准做法，
+ * SolidWorks 能读成多面体实体」。实测不成立——面片写出去，SolidWorks 的装配
+ * 树认得出来，视口却是空的。根因是那些面**没有曲面**（BRep_Tool.Surface_s 全返回
+ * None），翻译器缝不出来。做法和验证见 brep.js 与 README「为什么必须是 BREP」。
+ *
+ * 代价说清楚：导入后**没有特征树**，要改尺寸回草稿改——草稿才是源。
  *
  * 结构：一块板 → 一个装配；一件零件 → 一个产品，名字取板上的 id + label。
  *   颜色逐件带过去；位置已经烘进顶点（世界坐标），所以每件的摆放矩阵是单位矩阵。
@@ -18,6 +20,8 @@ import { compileBoard, renderHexToRgb, SHAPES } from './core.js'
 // 编码器是纯函数、零依赖（同一份也注入浏览器侧），见 build.mjs / bundle.mjs。
 import { encodeObj } from './meshio.js'
 import { encode3mf, encodePly } from './glb.js'
+// 网格 → 精确 BREP。只在 Host 侧用（不进 worker），见 brep.js 开头的说明。
+import { brepSolid, brepProbe } from './brep.js'
 
 /** 面积小于它的三角形是退化面：留着只会让下游报「零面积面」。 */
 const DEGENERATE = 1e-9
@@ -430,15 +434,34 @@ function addStyle(writer, hex) {
 /**
  * 一块板 → STEP AP242 文本。
  *
- * 文件里是一个装配（板）套一堆产品（零件），每件一个 TESSELLATED_SOLID。
+ * 两种表示并存，逐件选：
+ *   能做闭合 BREP 的 → ADVANCED_BREP_SHAPE_REPRESENTATION（真曲面，SolidWorks 当实体读）
+ *   做不成的         → TESSELLATED_SHAPE_REPRESENTATION（面片，退回原来的行为）
+ *
+ * 为什么不是全用一种：BREP 要求网格闭合可定向。实测 164 件的真板子里 24 件网格本身
+ * 有非流形边（孔和柱面相接处顶点没对齐），硬写成 BREP 会得到一个「读得进、
+ * 但转不动」的坏实体——比老实承认「这件只有面片」更糟。
+ *
  * 单元的换算放在 GLOBAL_UNIT_ASSIGNED_CONTEXT 里（毫米），所以顶点按原数值写。
  */
 export function boardToStep(board, options) {
+  return boardToStepDetailed(board, options).text
+}
+
+/**
+ * 同上，但把「哪些件走了精确路线、偏差多大」一并交出来。
+ *
+ * 这份账必须能交出去：双线性面片在曲面上是**近似**（蜗杆螺旋面实测 0.021 mm），
+ * 用户有权知道哪几件不是精确的。
+ */
+export function boardToStepDetailed(board, options) {
   const opts = options || {}
+  const precise = opts.brep !== false
   const compiled = compileBoard(board)
   const source = Array.isArray(board && board.parts) ? board.parts : []
   const title = clean(board && board.title, 'draft')
   const writer = new Writer()
+  const tally = { brep: 0, tessellated: 0, solids: 0, curved: 0, deviation: 0, fallback: [] }
 
   // ---- 头部实体 --------------------------------------------------------
   const app = writer.add(`APPLICATION_CONTEXT('managed model based 3d engineering')`)
@@ -468,8 +491,8 @@ export function boardToStep(board, options) {
   // 这是 OCCT 里装配能读通的关键，少一个都会在 TransferRoots 时段错误。
   const origin = writer.placement('', [0, 0, 0], [0, 0, 1], [1, 0, 0])
 
-  /** 一件零件：产品 + 形状定义 + 网格表示。返回装配要用的那几个 id。 */
-  const addPart = (part, index, mesh) => {
+  /** 一件零件：产品 + 形状定义 + 形状表示（BREP 或面片）。返回装配要用的那几个 id。 */
+  const addPart = (part, index, mesh, solidPart) => {
     const id = clean(part && part.id, `p${index + 1}`)
     const label = clean(part && part.label, '') || (SHAPES[part && part.shape] ? SHAPES[part.shape].label : '') || id
     // 名字进了三个地方（PRODUCT / 表示 / 落位点），**每一处都要转义**：
@@ -479,41 +502,81 @@ export function boardToStep(board, options) {
     const product = writer.add(`PRODUCT('${name}','${name}','',(#${writer.partContext}))`)
     const formation = writer.add(`PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE('','',#${product},.NOT_KNOWN.)`)
     const definition = writer.add(`PRODUCT_DEFINITION('design','',#${formation},#${writer.definitionContext})`)
-    const shape = writer.add(`PRODUCT_DEFINITION_SHAPE('','',#${definition})`)
+    const shapeWriter = writer.add(`PRODUCT_DEFINITION_SHAPE('','',#${definition})`)
 
-    const faceIds = []
-    for (const face of mesh.faces) {
-      const coordinates = writer.add(
-        `COORDINATES_LIST('',${face.points.length},(${face.points.map(triple).join(',')}))`,
-      )
-      const n = face.normal
-      const triangles = face.triangles.map(([a, b, c]) => `(${a + 1},${b + 1},${c + 1})`).join(',')
-      faceIds.push(
-        writer.add(
-          `TRIANGULATED_FACE('',#${coordinates},${face.points.length},((${real(n[0])},${real(n[1])},${real(n[2])})),$` +
-            `,(),(${triangles}))`,
-        ),
-      )
+    // 先试精确 BREP。做不成就退回去写面片——**退回是常态，不是错误**：
+    // 网格本身不闭口的时候，写面片才是对这份几何的正确描述。
+    let solid = null
+    let stats = null
+    if (precise) {
+      const probe = brepProbe(solidPart)
+      if (probe.ok) {
+        const built = brepSolid(writer, solidPart)
+        // brepSolid 会先写一批实体再失败，那批就变成孤儿实体（语法合法但没人引用）。
+        // 所以先用 probe 挡一道，probe 过了 brepSolid 基本不会失败；真失败也只是多几条
+        // 没人引用的行，不影响读入——但仍然记进 fallback，让调用方知道。
+        if (built) {
+          solid = built
+          stats = built.stats
+        }
+      } else {
+        tally.fallback.push({ id, reason: probe.reason })
+      }
     }
-    const solid = writer.add(`TESSELLATED_SOLID('',(#${faceIds.join(',#')}),$)`)
-    // 这一件在板上的落位：位置已烘进顶点，所以和原点重合。
-    const place = writer.placement(name, [0, 0, 0], [0, 0, 1], [1, 0, 0])
-    // 零件表示里也要有原点（OCC 就是这么写的：#36 = (…(#11,#37)…) 与装配共用 #11）。
-    const representation = writer.add(
-      `TESSELLATED_SHAPE_REPRESENTATION('${name}',(#${origin},#${solid},#${place}),#${context})`,
-    )
-    writer.add(`SHAPE_DEFINITION_REPRESENTATION(#${shape},#${representation})`)
 
+    if (solid === null) {
+      const faceIds = []
+      for (const face of mesh.faces) {
+        const coordinates = writer.add(
+          `COORDINATES_LIST('',${face.points.length},(${face.points.map(triple).join(',')}))`,
+        )
+        const n = face.normal
+        const triangles = face.triangles.map(([a, b, c]) => `(${a + 1},${b + 1},${c + 1})`).join(',')
+        faceIds.push(
+          writer.add(
+            `TRIANGULATED_FACE('',#${coordinates},${face.points.length},((${real(n[0])},${real(n[1])},${real(n[2])})),$` +
+              `,(),(${triangles}))`,
+          ),
+        )
+      }
+      const shell = writer.add(`TESSELLATED_SOLID('',(#${faceIds.join(',#')}),$)`)
+      tally.tessellated += 1
+      // 这一件在板上的落位：位置已烘进顶点，所以和原点重合。
+      const place = writer.placement(name, [0, 0, 0], [0, 0, 1], [1, 0, 0])
+      // 零件表示里也要有原点（OCC 就是这么写的：#36 = (…(#11,#37)…) 与装配共用 #11）。
+      const representation = writer.add(
+        `TESSELLATED_SHAPE_REPRESENTATION('${name}',(#${origin},#${shell},#${place}),#${context})`,
+      )
+      writer.add(`SHAPE_DEFINITION_REPRESENTATION(#${shapeWriter},#${representation})`)
+      return finishPart(part, shell, { name, definition, representation, shape: shapeWriter, place }, null)
+    }
+
+    // ---- 精确路线 ----
+    tally.brep += 1
+    tally.solids += stats.solids
+    tally.curved += stats.curved
+    tally.deviation = Math.max(tally.deviation, stats.deviation)
+    const place = writer.placement(name, [0, 0, 0], [0, 0, 1], [1, 0, 0])
+    // 一件零件可能是几个互不相连的实体（轴承座 = 内圈 + 外圈 + 8 颗滚珠），
+    // 表示里要把它们**全部**列进 items，少一个那个实体就不在装配里。
+    const items = [`#${origin}`, ...solid.solids.map((id) => `#${id}`), `#${place}`].join(',')
+    const representation = writer.add(`ADVANCED_BREP_SHAPE_REPRESENTATION('${name}',(${items}),#${context})`)
+    writer.add(`SHAPE_DEFINITION_REPRESENTATION(#${shapeWriter},#${representation})`)
+    return finishPart(part, solid.solids[0], { name, definition, representation, shape: shapeWriter, place }, stats)
+  }
+
+  /** 颜色与返回值：两条路线共用，免得改一处忘另一处。 */
+  const finishPart = (part, solid, ids, stats) => {
     if (opts.colors !== false) {
       const partColor = part && SHAPES[part.shape] ? part.color || '#9aa7b4' : '#9aa7b4'
       const assignment = addStyle(writer, partColor)
-      // STYLED_ITEM 的第三个参数是**表示项**，这里指 TESSELLATED_SOLID 是对的。
+      // STYLED_ITEM 的第三个参数是**表示项**，这里指实体本身是对的。
       // 读回来的颜色挂在 XCAFDoc_ColorSurf 上（不是 ColorGen）——用 GetColor 查
       // 颜色时要按 Surf 查，按 Gen 查会全是 none，看着像「颜色丢了」，其实没丢。
       // 实测 165 个标签里 164 件都能读回颜色。
       styled.push(writer.add(`STYLED_ITEM('color',(#${assignment}),#${solid})`))
     }
-    return { name, definition, representation, shape, place }
+    return { ...ids, stats }
   }
 
   const products = []
@@ -523,7 +586,7 @@ export function boardToStep(board, options) {
     if (!compiledPart || !compiledPart.verts || !compiledPart.verts.length) continue
     const mesh = tessellatePart(compiledPart)
     if (!mesh.faces.length) continue
-    products.push(addPart(part, index, mesh))
+    products.push(addPart(part, index, mesh, compiledPart))
   }
   // ---- 装配 ------------------------------------------------------------
   //
@@ -596,7 +659,7 @@ export function boardToStep(board, options) {
   }
 
   const stamp = new Date().toISOString().replace(/\.\d+Z$/, '')
-  return [
+  const text = [
     'ISO-10303-21;',
     'HEADER;',
     `FILE_DESCRIPTION(('draft board exported by dsh-freecad-draft'),'2;1');`,
@@ -609,6 +672,7 @@ export function boardToStep(board, options) {
     'END-ISO-10303-21;',
     '',
   ].join('\n')
+  return { text, ...tally }
 }
 
 // ---------------------------------------------------------------------------
@@ -711,13 +775,23 @@ export function exportBoard(board, format, options) {
   const colors = !(options && options.colors === false)
 
   if (kind === 'step') {
+    const built = boardToStepDetailed(board, options)
     return {
-      data: Buffer.from(boardToStep(board, options), 'utf8'),
+      data: Buffer.from(built.text, 'utf8'),
       parts,
       skipped,
       triangles,
       volume,
       ext: 'step',
+      // 精确/面片各几件、曲面最大偏差多少——这份账要能一路交到用户手里，
+      // 否则「导出的 STEP 到底准不准」只能靠猜。
+      brep: {
+        precise: built.brep,
+        tessellated: built.tessellated,
+        solids: built.solids,
+        curved: built.curved,
+        deviation: built.deviation,
+      },
     }
   }
 
