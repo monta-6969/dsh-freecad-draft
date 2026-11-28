@@ -5980,8 +5980,93 @@ test('自评：文字版有进度条和下一步两行', () => {
   assert.match(lines[1], /下一步：/)
 })
 
+test('自评：headline 和下一步必须说同一件事', () => {
+  // 回归：headline 以前是 `${parts.length} 件，暂时没有可评的东西`。
+  // 于是输出长这样：
+  //   进度：■■■■■■□ 现实化（6/7）· 1 件，暂时没有可评的东西
+  //   下一步：1 个螺丝孔还没装螺钉：plate/f0(M6)……
+  // 同一段文字里，第一句说没什么可评的，第二句把动作说得清清楚楚。
+  //
+  // 这里的判据是**一致性**，不是「headline 该说什么」：
+  // 进度条说走到第几步，第一句就该说那一步的事，第二句才是那一步的动作。
+  //
+  // 注意别用「有 clash 就把 stage 提前到严格检查」来凑这个通顺——
+  // 试过，结果是真板子上 48 处缺内孔还在、进度条却报 5/7，那是**虚报进度**。
+  // 七步是流水线，该改的是 headline 这一行，不是流水线顺序。
+  const scenarios = [
+    ['有螺孔没螺钉', board({ parts: [
+      { id: 'plate', shape: 'plate', dims: [120, 80, 10], at: [0, 0, 0],
+        features: [{ kind: 'tap', spec: 'M6', at: [0, 0] }] },
+    ] })],
+    ['轮子套轴上没内孔', board({ parts: [
+      { id: 'shaft', shape: 'cylinder', dims: [20, 200], at: [0, 0, 0], role: 'drive' },
+      { id: 'g', shape: 'gear', dims: [100, 20], teeth: 30, at: [0, 0, 0] },
+    ] })],
+    ['一件孤零零的方块', board({ parts: [{ id: 'b', shape: 'box', dims: [40, 40, 40], at: [0, 0, 0] }] })],
+    ['8 件自由漂浮', board({ parts: Array.from({ length: 8 }, (_, i) => ({ id: `p${i}`, shape: 'box', dims: [40, 40, 40], at: [i * 60, 0, 0] })) })],
+    // 缺内孔 + 真穿模：停在细化（流水线顺序），headline 就该说内孔，和下一步一致。
+    ['缺内孔同时有穿模', board({ parts: [
+      { id: 'shaft', shape: 'cylinder', dims: [20, 200], at: [0, 0, 0], role: 'drive' },
+      { id: 'g', shape: 'gear', dims: [100, 20], teeth: 30, at: [0, 0, 0] },
+      { id: 'box1', shape: 'box', dims: [40, 40, 40], at: [10, 0, 0], role: 'fix' },
+    ] })],
+  ]
+  for (const [name, value] of scenarios) {
+    const assessment = assess(value)
+    assert.doesNotMatch(
+      assessment.headline,
+      /没什么可评|没有可评/,
+      `${name}：headline 不该说「没什么可评的」——它能说的比这多`,
+    )
+    assert.ok(assessment.headline.length > 0, `${name}：headline 不该是空的`)
+    const text = assessText(assessment)
+    assert.equal(text.split('\n').length, 2)
+    assert.match(text, /下一步：.+/)
+    // 一致性：停在细化就该说内孔，停在现实化就该说螺孔，停在严格检查就该说 error。
+    if (assessment.stage.key === 'refine') {
+      assert.match(assessment.headline, /内孔/, `${name}：停在细化，headline 该说内孔：${assessment.headline}`)
+      assert.match(assessment.next, /开内孔/, `${name}：停在细化，下一步该是开内孔：${assessment.next}`)
+    }
+    if (assessment.stage.key === 'realize') {
+      assert.match(assessment.headline, /螺孔/, `${name}：停在现实化，headline 该说螺孔：${assessment.headline}`)
+      assert.match(assessment.next, /螺钉|螺栓/, `${name}：停在现实化，下一步该是装螺钉：${assessment.next}`)
+    }
+  }
+})
+
+test('自评：流水线顺序不能为了句子通顺去改', () => {
+  // 这一条守的是上面那个注释里的教训：曾经为了让 headline 和下一步一致，
+  // 把「缺内孔」那条判据加上 `&& hardErrors === 0`，于是有 clash 时直接跳到「严格检查」。
+  // 后果是真板子上 48 处缺内孔还在、进度条却报 5/7——**虚报进度**比说错一句话糟得多。
+  // 七步是流水线：说走到第 4 步，就得是前 3 步都做完的样子。
+  const value = board({
+    parts: [
+      { id: 'shaft', shape: 'cylinder', dims: [20, 200], at: [0, 0, 0], role: 'drive' },
+      { id: 'g', shape: 'gear', dims: [100, 20], teeth: 30, at: [0, 0, 0] }, // 缺内孔
+      { id: 'box1', shape: 'box', dims: [40, 40, 40], at: [10, 0, 0], role: 'fix' }, // 真穿模
+    ],
+  })
+  const assessment = assess(value)
+  // 有缺内孔就停在第 4 步，不因为有 clash 就跳到第 5 步。
+  assert.equal(
+    assessment.stage.key,
+    'refine',
+    `缺内孔还在就该停在细化（第 4 步），不能跳过它去报严格检查：${assessment.stage.key}`,
+  )
+  assert.equal(assessment.stageIndex, 3, `stageIndex 该是 3，实际 ${assessment.stageIndex}`)
+
+  // 只有缺内孔、没有 clash 时同样是细化 —— 两种情况的 stage 相同，差别在 headline。
+  const onlyBore = assess(board({
+    parts: [
+      { id: 'shaft', shape: 'cylinder', dims: [20, 200], at: [0, 0, 0], role: 'drive' },
+      { id: 'g', shape: 'gear', dims: [100, 20], teeth: 30, at: [0, 0, 0] },
+    ],
+  }))
+  assert.equal(onlyBore.stage.key, 'refine')
+  assert.match(onlyBore.next, /开内孔/, `该给开孔建议：${onlyBore.next}`)
+})
+
 test('自评：没写 material 就不吹「估重 0.0 kg」', () => {
-  // 回归：没有密度就算了 0，然后把「估重 0.0 kg」当结论报出来——那是噪音，不是信息。
   const value = assess(board({
     parts: [
       { id: 'a', shape: 'box', dims: [10, 10, 10] },

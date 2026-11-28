@@ -12,7 +12,18 @@
  *
  * 关键设计：**只给一件事**。列三条并列建议等于没建议。
  */
-import { inspectBoard, linkReport, massOf, mechsOf, simulate, spinsOf, SPIN_SHAPES } from './core.js'
+import {
+  inspectBoard,
+  linkReport,
+  massOf,
+  mechsOf,
+  roleCounts,
+  ROLES,
+  ROLE_KEYS,
+  simulate,
+  spinsOf,
+  SPIN_SHAPES,
+} from './core.js'
 
 /** 七步。order 同时也是优先级：数字小的先做。 */
 export const STAGES = [
@@ -85,6 +96,13 @@ export function stageOf(board, report, sim) {
   // 「缺内孔」排在件数闸门之前：它是**具体到某一件**的可执行动作，
   // 跟板子大小无关。早先 2 件的「轴套在轮里却没孔」被报成「先把东西摆出来」，
   // 等于把唯一一条真问题盖掉了。
+  //
+  // 注意它**保持**在「严格检查」之前，这个顺序是有意的、不要为了让某一行字通顺去改：
+  // 七步是一条流水线，进度条说「走到第 4 步」就得真的是前 3 步都做完的样子。
+  // 一度试过「有 clash 就跳过细化直接进严格检查」，结果是真板子上
+  // 48 处缺内孔还在、进度条却报 5/7 —— 那是在**虚报进度**，比说错一句话更糟。
+  // 「怎么让 headline 和下一步一致」是 headline 那一行的责任（见下面按 stage 排序的兜底），
+  // 不是靠改流水线来凑。
   if ((counts.bore || 0) > 0) return STAGES[3]
 
   // 空着的螺孔同理：它已经是「这颗孔该拧什么尺寸的螺钉」这么具体的事了，
@@ -141,7 +159,6 @@ export function assess(board) {
   const notes = []
   const spins = spinsOf(board)
   const mechs = mechsOf(board)
-  const driven = sim ? Math.max(0, parts.length - sim.unreached.length) : 0
   const spinning = parts.filter((part) => SPIN_SHAPES.includes(part.shape))
 
   if (spins.seeds.length && spinning.length) {
@@ -161,6 +178,56 @@ export function assess(board) {
   if (weighed.length) {
     const mass = weighed.reduce((sum, part) => sum + (Number.isFinite(massOf(part)) ? massOf(part) : 0), 0)
     if (mass > 0) notes.push(`估重 ${mass.toFixed(1)} kg（${weighed.length} 件有材料）`)
+  }
+
+  // ---- 兜底：还是没话说的时候，说**这块板的实情**，别说「没什么可评的」----
+  //
+  // 以前这里是一句 `${parts.length} 件，暂时没有可评的东西`，于是出现这种自相矛盾的输出：
+  //   「进度：■■■■■■□ 现实化（6/7）· 1 件，暂时没有可评的东西
+  //    下一步：1 个螺丝孔还没装螺钉：plate/f0(M6)……」
+  // 同一段文字里，一边说没什么可评的，一边把下一步说得清清楚楚。
+  // 「可评的东西」从来就不缺，缺的是这一行没去取。它比「下一步」还早生成，
+  // 却什么也不说 —— 用户读到的第一句就是「这板子没什么好看」。
+  //
+  // 现在按**当前 stage**排序，而不是按严重程度：
+  // 进度条说走到第几步，第一句就该说那一步的事。headline 和 next 描述同一件事，
+  // 读者才不会觉得「开头说 A、下面说 B」。
+  //   严格检查 → 报最多的那类 error
+  //   分步细化 → 报缺内孔（哪怕同时有穿模：那说明还没轮到修穿模）
+  //   现实化   → 报空螺孔 / 缺紧固件
+  //   其余     → 报构成：几件、都是些什么、走到哪一步
+  if (!notes.length) {
+    const rank = report.issues
+      .filter((issue) => issue.level === 'error')
+      .reduce((acc, issue) => {
+        acc[issue.code] = (acc[issue.code] || 0) + 1
+        return acc
+      }, {})
+    const worst = Object.entries(rank).sort((a, b) => b[1] - a[1])[0]
+    const JOB = { clash: '穿模', axis: '轴不平行', fit: '没贴住', drive: '传动链断开', mesh: '传动对不上', tilt: '摆放角度不正' }
+    if (stage.key === 'strict' && worst) {
+      notes.push(`${JOB[worst[0]] || worst[0]} ${worst[1]} 处要修`)
+    } else if (stage.key === 'refine' && (counts.bore || 0) > 0) {
+      notes.push(`${counts.bore} 处轮子套在轴上却没内孔`)
+    } else if (stage.key === 'realize' && (counts.fasten || 0) > 0) {
+      notes.push(`${counts.fasten} 处螺孔还空着（没拧螺钉）`)
+    } else {
+      const roles = roleCounts(parts)
+      const pieces = []
+      for (const key of ROLE_KEYS) {
+        const count = roles[key] || 0
+        if (count > 0) pieces.push(`${ROLES[key].label || key}${count}`)
+      }
+      const tally = pieces.length ? `（${pieces.join(' ')}）` : ''
+      // 结构件与紧固件单独点一句：它们决定「这装不装得起来」，而件数统计里不显眼。
+      const fasteners = parts.filter((part) => ['bolt', 'nut', 'washer'].includes(part.shape)).length
+      const frames = parts.filter((part) => ['yoke', 'bracket'].includes(part.shape)).length
+      const hardware = []
+      if (fasteners) hardware.push(`紧固件${fasteners}`)
+      if (frames) hardware.push(`结构件${frames}`)
+      const extra = hardware.length ? `，${hardware.join(' ')}` : ''
+      notes.push(`${parts.length} 件${tally}${extra}，走到「${stage.label}」这一步`)
+    }
   }
 
   // ---- 该做的那一件事 -----------------------------------------------------
@@ -238,7 +305,8 @@ export function assess(board) {
     progress,
     // 「还没有能算的东西」只对**真的**没什么可说的板子成立。
     // 早先它是个无条件兜底，于是「两个齿轮、啮合关系都画好了」也会被说成什么都没有。
-    headline: notes.length ? notes.join('；') : `${parts.length} 件，暂时没有可评的东西`,
+    // 现在兜底在 notes 里就补齐了（说构成），这里不必再有第二个兜底。
+    headline: notes.join('；'),
     next,
     reasons,
   }
