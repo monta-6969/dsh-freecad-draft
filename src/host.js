@@ -751,9 +751,17 @@ export function digestText(board, paths) {
     const taps = tapsText(part)
     if (taps) line += ` · ${taps}`
     if (part.place && part.place.hostId) {
-      line += ` · 贴 ${part.place.hostId}/${part.place.on}（${part.place.face}面）`
-      if (part.place.at && (part.place.at[0] || part.place.at[1])) {
-        line += ` 偏(${Math.round(part.place.at[0])},${Math.round(part.place.at[1])})`
+      // 装到孔上和面贴面是两回事，摘要里得分开说。
+      // 以前这里不看 hole，一律印「贴 宿主/顶面」——可孔定位压根没碰那个面，
+      // 模型回读时就会以为自己写的是面贴合，然后把 at 手算一遍去「修正」它。
+      if (part.place.hole) {
+        line += ` · 装 ${part.place.hostId}/${part.place.hole} 孔里`
+        if (part.place.gap) line += ` 离孔口${Math.round(part.place.gap)}mm`
+      } else {
+        line += ` · 贴 ${part.place.hostId}/${part.place.on}（${part.place.face}面）`
+        if (part.place.at && (part.place.at[0] || part.place.at[1])) {
+          line += ` 偏(${Math.round(part.place.at[0])},${Math.round(part.place.at[1])})`
+        }
       }
     }
     if (part.insert && part.insert.host) line += ` · 镶 ${part.insert.host}/${part.insert.feature}`

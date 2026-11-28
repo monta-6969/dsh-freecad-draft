@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, hideRoles, partClasses, shapeLabel } from './core.js'
+import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, metricSizeOf, metricDimsOf, hideRoles, partClasses, shapeLabel, holesOf } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText } from './host.js'
 import { boardToStep, boardToStl, exportBoard, tessellatePart, triangulateFace, volumeOfTriangles } from './export.js'
 import { assess, assessText, stageOf, STAGES } from './assess.js'
@@ -1001,7 +1001,9 @@ test('紧固件的包围盒要按真实尺寸算——不能全都当成 40mm �
   //   叉架、角码的干涉检查、贴合检查、摘要，全都在用错的数。
   const cases = [
     // [零件, 期望 extent 的前两项（横向）大致值, 第三项（轴向）]
-    [{ shape: 'bolt', dims: [8, 30, 0] }, 12, 30], // 头 ⌀12（1.5×d），总长取 max(杆长, 头高)
+    // bolt 的头径以前是 1.5×d（M8 → 12），那是**估的**；现在按 ISO 4762 查表，M8 的头是 ⌀13。
+    // 这条断言跟着改成 13——旧值 12 之所以被写下来，就是因为当时只有那个估法。
+    [{ shape: 'bolt', dims: [8, 30, 0] }, 13, 30], // 头 ⌀13（ISO 4762），总长取 max(杆长, 头高)
     [{ shape: 'nut', dims: [13, 6.5] }, 15.01, 6.5], // 对角 = 对边/cos30° ≈ 15.01
     [{ shape: 'washer', dims: [16, 8.4, 1.6] }, 16, 1.6],
     [{ shape: 'yoke', dims: [40, 50, 12] }, 40, 12],
@@ -2866,6 +2868,34 @@ test('draft registers both tools with model-facing schemas', () => {
   assert.equal(draft.parameters.required[0], 'parts')
   assert.deepEqual(draft.parameters.properties.parts.items.properties.shape.enum.includes('capsule'), true)
   assert.equal(draft.output.schema.type, 'object')
+})
+
+/**
+ * 零件 schema 是 additionalProperties:false——模型写了 schema 里没有的字段，那一格就是白写。
+ * 于是「core 认、schema 不认」的字段等于**功能根本用不上**，而直接调 normalize 的用例
+ * 全都看不出来（core 是认的）。这条用例把两侧对齐：core 会读的 key，schema 必须登得出来。
+ */
+test('零件上 core 会读的字段，schema 里都得有（否则模型写了也是白写）', () => {
+  const source = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'core.js'), 'utf8').replace(/\r\n/g, '\n')
+  const lines = source.split('\n')
+  const from = lines.findIndex((line) => line.includes('for (let index = 0; index < rawParts.length'))
+  assert.ok(from > 0, '没找到零件循环')
+  const to = lines.findIndex((line, index) => index > from && /^(export )?function /.test(line))
+  const body = lines.slice(from, to).join('\n')
+  // links 循环的 raw 跟零件不是同一个东西，按出现顺序切掉。
+  const cut = body.indexOf('const raw = input.links[index]')
+  assert.ok(cut > 0, '没找到 links 循环，切不开就会把 links 的字段算到零件头上')
+  const partBody = body.slice(0, cut)
+
+  const read = new Set()
+  for (const match of partBody.matchAll(/\braw\.([A-Za-z_][A-Za-z0-9_]*)/g)) read.add(match[1])
+  assert.ok(read.size > 20, `只扫到 ${read.size} 个字段，切割八成错了`)
+
+  // 内部存盘字段，模型写不进来是应该的。
+  const internal = new Set(['expr', 'metric'])
+  const properties = draft.parameters.properties.parts.items.properties
+  const missing = [...read].filter((key) => !internal.has(key) && !(key in properties)).sort()
+  assert.deepEqual(missing, [], `这些字段 core 认、schema 里没有：${missing.join(' ')}`)
 })
 
 test('first draft writes the board, digest and render', async () => {
@@ -6377,6 +6407,104 @@ test('自评：鼓包不会崩——零件数、材料、links 全缺也能算',
 }
 
 
+// ---- 标准件规格（spec:"M6" 驱动整套尺寸）-------------------
+{
+test('标准件：写 spec:"M6"，螺栓/螺母/垫圈三者的尺寸就自动对得上', () => {
+  // 这三个是**同一套标准**里的零件，尺寸由同一个 M 规格决定。
+  // 以前三样都靠手填 dims，填错不报错：
+  // 实测「M6 螺栓 + 对边 13 的螺母（那是 M8 的）」→ 0 error、0 clash，
+  // 螺母内孔 8.45 套在 ⌀6 的杆上，画出来是一圈悬空的铁环。
+  const nut = normalize({ parts: [{ id: 'n', shape: 'nut', spec: 'M6', at: [0, 0, 0] }] }).board.parts[0]
+  assert.deepEqual(nut.dims, [10, 5], `M6 螺母该是对边 10 / 厚 5（ISO 4032），实际 ${JSON.stringify(nut.dims)}`)
+  assert.equal(nut.hole, 6, `螺母内孔该是公称 ⌀6，实际 ${nut.hole}`)
+
+  const washer = normalize({ parts: [{ id: 'w', shape: 'washer', spec: 'M6', at: [0, 0, 0] }] }).board.parts[0]
+  assert.deepEqual(washer.dims.slice(0, 2), [12, 6.4], `M6 垫圈该是 ⌀12/⌀6.4（ISO 7089），实际 ${JSON.stringify(washer.dims)}`)
+  assert.equal(washer.hole, 6.4)
+
+  // 螺栓的杆长必须用户给（取决于夹紧厚度），大径和头高由标准定。
+  const bolt = normalize({ parts: [{ id: 'b', shape: 'bolt', spec: 'M6', dims: [0, 20, 0], at: [0, 0, 0] }] }).board.parts[0]
+  assert.equal(bolt.dims[0], 6, 'M6 螺栓的大径是 6')
+  assert.equal(bolt.dims[1], 20, '杆长要保留用户写的值')
+  assert.equal(bolt.dims[2], 6, `M6 内六角头高该是 6，实际 ${bolt.dims[2]}`)
+  // 头径按 ISO 4762 = 10，不是 1.5d=9。
+  assert.ok(Math.abs(bolt.extent[0] - 10) < 0.1, `M6 头径该是 ⌀10（ISO 4762），实际 ${bolt.extent[0]}`)
+
+  // 用户显式给的 dims 优先于标准。
+  const custom = normalize({ parts: [{ id: 'n', shape: 'nut', spec: 'M6', dims: [17, 8], at: [0, 0, 0] }] }).board.parts[0]
+  assert.deepEqual(custom.dims, [17, 8], '写了 dims 就不该被标准覆盖')
+})
+
+test('标准件：表里没有的规格按内插给答案，不能退回默认尺寸', () => {
+  // M7 在标准里不存在，但用户写了就得给个数——总比静默退回默认尺寸好。
+  const m7 = normalize({ parts: [{ id: 'n', shape: 'nut', spec: 'M7', at: [0, 0, 0] }] }).board.parts[0]
+  const af = m7.dims[0]
+  assert.ok(af > 10 && af < 13, `M7 对边该在 M6(10) 和 M8(13) 之间，实际 ${af}`)
+  assert.equal(m7.hole, 7, '内孔就是用户写的公称值')
+
+  // spec 也认 "M6×20" 这种写法、以及纯数字 6。
+  assert.equal(metricSizeOf('M6×20'), 6)
+  assert.equal(metricSizeOf('m6'), 6)
+  assert.equal(metricSizeOf(6), 6)
+  assert.equal(metricSizeOf('瞎写'), 0)
+})
+
+test('装配点位：M6 螺钉配 M8 螺母必须报错，不能一声不吭', () => {
+  // 这是「完整装配点位」的核心：孔、螺钉、螺母、垫圈四者的规格必须一致。
+  // 以前完全没有这条检查，实测 M6 螺钉 + M8 螺母 = 0 error、0 clash。
+  const wrong = normalize({
+    parts: [
+      { id: 'plate', shape: 'plate', dims: [100, 100, 10], at: [0, 0, 0], features: [{ kind: 'tap', spec: 'M6', at: [0, 0] }] },
+      { id: 'b1', shape: 'bolt', spec: 'M6', dims: [0, 20, 0], place: { on: 'plate/f0' } },
+      { id: 'n1', shape: 'nut', spec: 'M8', at: [0, 0, -12] },
+    ],
+  })
+  assert.equal(wrong.ok, true)
+  const report = inspectBoard(wrong.board)
+  const issue = report.issues.find((item) => item.code === 'fit' && /n1/.test(item.parts.join()))
+  assert.ok(issue, `配错规格该报出来：${JSON.stringify(report.counts)} / ${report.issues.map((i) => i.message).join('；')}`)
+  assert.equal(issue.level, 'error')
+  assert.match(issue.message, /M6/, `该说出螺钉是 M6：${issue.message}`)
+  assert.match(issue.message, /M8|⌀8/, `该说出螺母是 ⌀8：${issue.message}`)
+
+  // 反过来：M8 螺钉配 M6 螺母（孔比杆细）也要报。
+  const tight = normalize({
+    parts: [
+      { id: 'b1', shape: 'bolt', spec: 'M8', dims: [0, 20, 0], at: [0, 0, 0] },
+      { id: 'n1', shape: 'nut', spec: 'M6', at: [0, 0, 0] },
+    ],
+  })
+  const tightIssue = inspectBoard(tight.board).issues.find((item) => item.code === 'fit')
+  assert.ok(tightIssue, '孔比杆细也要报')
+  assert.match(tightIssue.message, /拧不进去/, `该说清是拧不进去：${tightIssue.message}`)
+
+  // 配对了就一句话都不该有。
+  const right = normalize({
+    parts: [
+      { id: 'plate', shape: 'plate', dims: [100, 100, 10], at: [0, 0, 0], features: [{ kind: 'tap', spec: 'M6', at: [0, 0] }] },
+      { id: 'b1', shape: 'bolt', spec: 'M6', dims: [0, 20, 0], place: { on: 'plate/f0' } },
+      { id: 'n1', shape: 'nut', spec: 'M6', at: [0, 0, -12] },
+      { id: 'w1', shape: 'washer', spec: 'M6', at: [0, 0, -8] },
+    ],
+  })
+  const clean = inspectBoard(right.board)
+  assert.equal(clean.counts.errors, 0, `配对了不该报错：${clean.issues.map((i) => i.message).join('；')}`)
+})
+
+test('装配点位：离得远的紧固件不互相报警（不然 40 颗 M6 会炸出 40 条噪音）', () => {
+  // 判据是「装在一起」：两件轴心距离在两倍大径以内才算同一处紧固。
+  // 没有这条约束，一块板上的每颗 M6 都会去和每个 M8 螺母报一次警。
+  const far = normalize({
+    parts: [
+      { id: 'b1', shape: 'bolt', spec: 'M6', dims: [0, 20, 0], at: [0, 0, 0] },
+      { id: 'n1', shape: 'nut', spec: 'M8', at: [500, 0, 0] },
+    ],
+  })
+  const report = inspectBoard(far.board)
+  assert.equal(report.counts.fit, 0, `离得远的两件不该报配错：${report.issues.map((i) => i.message).join('；')}`)
+})
+}
+
 // ---- 装到孔上（place.on = "宿主/孔id"）---------------------
 {
 function plateWithTap(extra, plateDims) {
@@ -6508,14 +6636,42 @@ test('装到孔上：回转件自己的中心孔也认（hub/f0）', () => {
     `hole 该落成一条推导出来的特征，否则下游一半看得见一半看不见：${JSON.stringify(hub.features)}`,
   )
 
-  // ⚠ 这里**不能**断言「销在孔心上」。
+  // 销的中心落在**孔心**上：轮毂 ⌀60×40 的中心孔穿通，孔心就是轮毂中心 (0,0,0)，
+  // 于是 ⌀20×100 的销两头顶出 30mm，在孔里的那 40mm 正好占满——这才是「穿过去」。
   //
-  // 圆柱是轴向件，和螺钉一样：它的内孔 `z` 取半高，也就是孔口在端面上。
-  // 所以 ∅20×100 的销插进 ∅60×40 的轮毂，销的中心会被放到**轮毂端面** (0,0,20)，
-  // 一端正伸进孔里、另一端露在外面 —— 这才是「插进去」的样子。
-  // 一开始我按「原点在中心的件就落在孔心」写，是把它当普通零件想当然了。
-  assert.deepEqual(result.board.parts[1].at, [0, 0, 20], `销该从端面插进去，实际 ${JSON.stringify(result.board.parts[1].at)}`)
+  // ⚠ 这里上一轮写错过，记下来免得再错一次：当时断言 `[0,0,20]`，理由是
+  //   「圆柱是轴向件，内孔 z 取半高，孔口在端面上，所以销从端面插进去」。
+  //   那句话把 **孔口** 当成了 **孔心**。`feature.z` 确实是孔口（半高，readFeature
+  //   的约定，螺钉头要坐在那儿），但「普通零件落在孔里」要的是孔心，不是孔口。
+  //   按 [0,0,20] 摆，销的 40mm 从轮毂端面才开始，一半在轮毂外头悬着。
+  assert.deepEqual(result.board.parts[1].at, [0, 0, 0], `销该居中穿过孔，实际 ${JSON.stringify(result.board.parts[1].at)}`)
   assert.equal(inspectBoard(result.board).counts.errors, 0)
+})
+
+test('装到孔上：孔口和孔心是两回事——螺钉坐孔口，销居中孔心', () => {
+  // 这一条钉住 placePart 里最容易搞混的地方：
+  //   feature.z  = **孔口**（顶面，半高）—— 螺钉头底该坐在那儿
+  //   孔心       = 零件中面（通孔）—— 销 / 轴 / 套管该居中的地方
+  // 上一轮这两处都取了 feature.z，于是 10 厚板上的销中心被放到 z=10（板顶），
+  // 一半在板外头浮着，而 holesOf 判同一个孔给的是 z=5——两个判据各说各话。
+  const result = normalize({
+    parts: [
+      { id: 'plate', shape: 'plate', dims: [60, 60, 10], at: [0, 0, 0], features: [{ kind: 'bore', id: 'h0', dia: 8.2, through: true }] },
+      { id: 'pin', shape: 'rod', dims: [8, 30], place: { on: 'plate/h0' } },
+      { id: 'bolt', shape: 'bolt', dims: [6, 20, 6], place: { on: 'plate/h0' } },
+    ],
+  })
+  assert.equal(result.ok, true, result.ok ? '' : result.error.message)
+  const [plate, pin, bolt] = result.board.parts
+  // 板跨 z −5..5，顶面（孔口）在 5，孔心在 0。
+  assert.equal(plate.at[2], 0)
+  assert.deepEqual(pin.at, [0, 0, 0], `销该居中在孔心，实际 ${JSON.stringify(pin.at)}`)
+  // 螺钉约定：at = 头底，杆往 −Z 伸。头底要坐在孔口上，不能陷进板里。
+  assert.equal(bolt.at[2], 5, `螺钉头底该坐在孔口 z=5，实际 ${JSON.stringify(bolt.at[2])}`)
+
+  // 两件事必须跟 holesOf 对得上：它给的孔心就是销落的地方。
+  const hole = holesOf(plate)[0]
+  assert.deepEqual(hole.c, [0, 0, 0], `holesOf 的孔心该在中面，实际 ${JSON.stringify(hole.c)}`)
 })
 
 test('装到孔上：没有 feature 的原生内孔也认（轴承 / room）', () => {
@@ -6536,11 +6692,12 @@ test('装到孔上：没有 feature 的原生内孔也认（轴承 / room）', (
   const brg = result.board.parts[0]
   assert.equal(brg.hole, 20, '轴承内孔来自 dims[1]')
   assert.deepEqual(brg.features, [], '轴承不该派生 feature——这才让这条测试有意义')
-  // 轴承宽 16，所以孔口在端面 z=+8；销从那里插进去。
+  // 轴承宽 16，孔穿通，孔心就是轴承中心 z=0；⌀20×100 的轴居中穿过去。
+  // （上一轮这里断言的是 [0,0,8]——把端面当成了孔心，轴会有一半吊在轴承外头。）
   assert.deepEqual(
     result.board.parts[1].at,
-    [0, 0, 8],
-    `销该从轴承端面插进去，实际 ${JSON.stringify(result.board.parts[1].at)}`,
+    [0, 0, 0],
+    `轴该居中穿过轴承，实际 ${JSON.stringify(result.board.parts[1].at)}`,
   )
   assert.equal(inspectBoard(result.board).counts.errors, 0)
 })

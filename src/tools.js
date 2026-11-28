@@ -343,6 +343,7 @@ const DRAFT_DESCRIPTION = [
   '**装到孔上**：place:{on:"底板/f0"} 直接把这件对到那个孔的轴心——螺钉、销、衬套不用再手抄孔的坐标（写 f0 / 0 / hole0 都认；回转件自己的中心孔也认）。孔在哪、朝哪、孔口多深都由几何现算，宿主挪了转了、板加厚了，件都跟着走。',
   '**参数化**：params:{m:2.5, z1:20} + dims:["m*z1",16] / teeth:"z1"——改一个参数整块板跟着变，不用重算一串数字。齿轮也可以只写 module+teeth 让直径自己算。',
   '**固定点位**：机架上的安装点写 features:[{kind:"tap", spec:"M6", at:[x,y]}]——底孔按公称−螺距自动算，沉孔写 counter:14；每个螺孔都会变成可对接的端口。',
+  '**紧固件写 spec 就够了**：{shape:"nut", spec:"M6"} 得到对边 10/厚 5/内孔 6，{shape:"washer", spec:"M6"} 得到 ⌀12/⌀6.4，{shape:"bolt", spec:"M6"} 得到头 ⌀10/头高 6——尺寸全按 ISO 4762/4032/7089 推，不用手填 dims（填了以你为准）。同一处紧固件的规格必须一致，M6 螺钉配 M8 螺母会报 error。',
   '**关系自动成几何**：links 里 a/b 直接写零件 id（不带 /端口）就是传动副——kind:"belt" 会在两个带轮之间自动绕出带子，kind:"chain" 绕出链条，kind:"mesh" 画分度圆并算传动比；齿轮分度圆正好相切时不写也会自动认成啮合。',
   '**转速是算出来的**：给主动件写 spin:1440（rpm），下游每一件的转速和转向都按齿数/直径比推出来，摘要里有一行「转速：」；交叉带自动反向，蜗杆按手数减速、hand:"left" 换向。同一个件被两条路算出不同转速时，检查会报「传动对不上」——那多半是齿数配错了。',
   '画法是三级阶梯：L0 先摆形状；L1 给零件加特征（孔 features bore、螺孔 tap、凸台 boss、槽 slot）和连接点；L2 加接头 links、传动副与镶套/落位。板上会自动标出当前等级。',
@@ -387,6 +388,12 @@ const FEATURE_SCHEMA = {
     counterDepth: { type: 'number', description: '沉孔深度（毫米）。' },
     at: { type: 'array', items: { type: 'number' }, description: '特征在零件顶面上的位置 [x,y]（零件本地坐标，中心为 0）。' },
     depth: { type: 'number', description: '深度；孔小于板厚就是盲孔，槽默认半个板厚。' },
+    through: {
+      type: 'boolean',
+      description:
+        'true = 通孔（深度永远跟着板厚走，板加厚它也跟着穿）；false = 盲孔（深度就按 depth 定住）。'
+        + '不给时按 depth 和板厚猜——板改厚了那猜出来的结论会跟着变，所以通孔最好明写 true。',
+    },
     bore: { type: 'number', description: '凸台中心的孔直径（可选）。' },
     size: { type: 'array', items: { type: 'number' }, description: '槽的长宽 [长,宽]。' },
     height: { type: 'number', description: '凸台高度，默认 6。' },
@@ -637,6 +644,13 @@ export function apply(ctx, rawConfig) {
               spin: { type: 'number', description: '转速 rpm（绕自身轴，右手定则，负数=反转）。给主动件写一个，下游每一件的转速与转向都由齿数/直径比算出来，摘要里有一行「转速：」。' },
               slots: { type: 'number', description: '槽数（geneva），默认 4。' },
               oblique: { type: 'boolean', description: 'true = 这一件是有意斜放的，角度检查不再提示它。' },
+              spec: {
+                type: 'string',
+                description:
+                  '标准件规格，如 "M6"（bolt / nut / washer 用）：尺寸按 ISO 4762/4032/7089 自动推，'
+                  + '不用再手填 dims。nut 得对边 10/厚 5/内孔 6，washer 得 ⌀12/⌀6.4，bolt 得头 ⌀10/头高 6。'
+                  + '写了 dims 就以 dims 为准。同一处紧固件的规格必须一致（M6 螺钉配 M8 螺母会报 error）。',
+              },
               material: {
                 type: 'string',
                 description:
@@ -675,6 +689,13 @@ export function apply(ctx, rawConfig) {
                 type: 'array',
                 description: '详细形状：孔 / 凸台 / 槽，画在零件顶面。patch 时追加，同 id 覆盖。',
                 items: FEATURE_SCHEMA,
+              },
+              hole: {
+                type: 'number',
+                description:
+                  '轴向中心通孔直径（毫米）—— 一件就是一个孔的偷懒写法，等价于 features:[{kind:"bore",dia:…,through:true,id:"f0"}]。'
+                  + 'cylinder / gear / sleeve / pulley / bearing / cone / rod 这些回转体都认。'
+                  + '轴要穿过它就用这个，别自己拿 features 摆：自动推出来的孔 id 是 f0，别的零件可以 place:{on:"它/f0"}。',
               },
               ports: {
                 type: 'array',
