@@ -2731,6 +2731,41 @@ test('两条轴正交啮合，不许报「内孔比轴细，套不进去」', ()
   assert.match(tight[0].message, /细|套不进去/, `措辞该说清是「孔细」：${tight[0].message}`)
 })
 
+test('「套在轴上」的两个几何闸门各自都要挡住', () => {
+  // coaxialPair 的两条几何前提是**冗余**的：共线（|dot|≥0.995）和偏心（≤ 轴半径+1）。
+  // 冗余是好事，但它意味着**一条测样例只能覆盖一个闸门**——
+  // 只写「正交」那一条时，删掉偏心闸门（M3）或删掉共线闸门（M6）都照样通过，
+  // 变异体全部逃逸。所以要各给一个夹具，让每个闸门都有独立的责任测试。
+  //
+  // 下面两件都必须报 clash（它们真的撞在一起了），而不是 bore（「孔细套不进去」）。
+
+  // 闸门一：不共线。锥齿轮轴线沿 Y，轴歪 30°（dot = 0.866 < 0.995）。
+  // 偏心闸门放它过去（都在原点），所以只有共线闸门能挡。
+  const tilted = build({
+    parts: [
+      { id: 'disc', shape: 'bevel', dims: [40, 27.3], teeth: 24, hole: 15, at: [0, 0, 0], rot: [90, 0, 0] },
+      { id: 'shaft', shape: 'cylinder', dims: [20, 265], at: [0, 0, 0], rot: [60, 0, 0] },
+    ],
+  })
+  const tiltReport = inspectBoard(tilted.board)
+  const tiltBore = tiltReport.issues.filter((item) => item.code === 'bore')
+  assert.equal(tiltBore.length, 0, `歪 30° 的轴谈不上「套在孔里」：${tiltBore.map((i) => i.message).join(' / ')}`)
+  assert.equal(tiltReport.counts.clash, 1, '歪 30° 又真的重叠，该报 clash')
+
+  // 闸门二：不偏心。两条轴线**完全共线**（dot = 1.0），但轴心横向偏了 30mm，
+  // 早就出了 ⌀15 的孔口。共线闸门放它过去，只有偏心闸门能挡。
+  const offset = build({
+    parts: [
+      { id: 'disc', shape: 'bevel', dims: [80, 20], teeth: 40, hole: 15, at: [0, 0, 0], rot: [90, 0, 0] },
+      { id: 'shaft', shape: 'cylinder', dims: [20, 265], at: [30, 0, 0], rot: [90, 0, 0] },
+    ],
+  })
+  const offsetReport = inspectBoard(offset.board)
+  const offsetBore = offsetReport.issues.filter((item) => item.code === 'bore')
+  assert.equal(offsetBore.length, 0, `轴偏出孔口 30mm，谈不上「套在孔里」：${offsetBore.map((i) => i.message).join(' / ')}`)
+  assert.equal(offsetReport.counts.clash, 1, '轴偏心戳在实心处，该报 clash')
+})
+
 test('回归：齿轮套在轴上却没给内孔，提示补孔而不是让挪位置', () => {
   const { board } = build({
     parts: [
