@@ -8256,6 +8256,19 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     assert.equal(hit.length, 0, '真圆台不该报：' + hit.map((issue) => issue.message).join(' / '))
   })
 
+  test('真齿轮件（shape 已经是 gear）不该被 cone 那条规则碰到', () => {
+    // 回归：判据漏掉「形状必须是 cone」时，所有名字带「齿」的件都会被报——
+    // 一块板子上 20 个真齿轮全部中招。形状判断是这条规则的第一道闸。
+    const board = build({
+      parts: [
+        { id: 'g1', label: '上蜗轮', shape: 'gear', dims: [50, 12], teeth: 50, at: [0, 0, 0] },
+        { id: 'g2', label: '锥齿轮甲', shape: 'bevel', dims: [60, 20], teeth: 24, at: [100, 0, 0] },
+      ],
+      links: [],
+    }).board
+    const hit = inspectBoard(board).issues.filter((issue) => /cone/.test(issue.message))
+    assert.equal(hit.length, 0, '真齿轮不该中 cone 那条：' + hit.map((issue) => issue.message).join(' / '))
+  })
   test('cone 已经写了 teeth 就不再嚷嚷——用户正往齿轮方向走', () => {
     const board = build({
       parts: [
