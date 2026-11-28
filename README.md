@@ -586,7 +586,7 @@ M2…M24 覆盖。非标尺寸（M7、M11）按邻近规格插值。自己写了
 dsh plugin install link:C:\Users\mota\Desktop\工程自动化\插件\dsh-freecad草稿
 ```
 
-装好后启用 `@local/dsh-freecad-draft`，预设「freecad 草稿」就有了六个工具和右栏预览。
+装好后启用 `dsh-freecad-draft`，预设「freecad 草稿」就有了六个工具和右栏预览。
 数据落在 `$DSH_HOME/draft/boards/<会话>/`（`current.json`、`history/`、`render/`、`digest.md`），
 根目录下旧的单板布局会在启动时自动搬进它自己的会话文件夹。
 

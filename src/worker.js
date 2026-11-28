@@ -6647,6 +6647,23 @@ function coaxialGap(a, b) {
 const SPIN_SHAPES = ['gear', 'helical', 'herringbone', 'sprocket', 'pulley', 'ratchet', 'geneva', 'cam', 'worm', 'screw']
 
 /**
+ * 「会转」但**不进传动比推断**的形状。
+ *
+ * 上面的 SPIN_SHAPES 兼着两个身份：① 判定「这件转不转」（动画要不要让它转）
+ * ② 参与 mechsOf 的平行轴/相交轴传动比求解。锥齿轮属于①不属于②——
+ * 它是相交轴，齿数比那套公式对它不成立（真正该用锥距比，那是另一套算法）。
+ *
+ * 以前锥齿轮两个身份都拿不到：既被 SPIN_SHAPES 排除（于是**永远没有转速**），
+ * 又因为 `bevel` 在推断里被 continue 掉（于是**永远认不出传动副**）。
+ * 结果是一副实实在在的锥齿副，写进 links 也只在 edges 里留条边，
+ * 两件的转速都是空的——动画里两只锥齿轮一动不动。
+ *
+ * 现在拆开：推断仍然不做（那是诚实），但只要有人在 links 里声明了关系，
+ * 转速就照传。声明是用户的判断，不该被「我推断不出来」连坐。
+ */
+const SPIN_DECLARED_SHAPES = [...SPIN_SHAPES, 'bevel']
+
+/**
  * 从几何推断传动拓扑。返回边表，每条边说清楚「谁带谁、什么关系、比是多少、凭什么这么认」。
  *
  * 和 mechsOf 的区别：那个只认**声明过的**（外加分度圆刚好相切的齿轮），
@@ -7618,7 +7635,9 @@ function simulate(board, options) {
       })
       continue
     }
-    if (!SPIN_SHAPES.includes(part.shape)) continue
+    // 用 SPIN_DECLARED_SHAPES：锥齿轮不进传动比推断（相交轴是另一套算法），
+    // 但只要 links 里声明过关系，转速就该照传——否则声明了也白声明。
+    if (!SPIN_DECLARED_SHAPES.includes(part.shape)) continue
     speeds.push({
       id: part.id,
       label: labelOf(part),

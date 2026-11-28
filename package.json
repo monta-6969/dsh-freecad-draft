@@ -1,5 +1,5 @@
 {
-  "name": "@local/dsh-freecad-draft",
+  "name": "dsh-freecad-draft",
   "version": "0.7.0",
   "private": true,
   "description": "FreeCAD-style draft board: describe a part in one line and it grows a real outline, previewed live in the right sidebar.",

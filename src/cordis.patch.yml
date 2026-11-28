@@ -13,7 +13,7 @@
 # 无论用户有没有选过这个预设，画板都能进 boot graph，不必先选一次预设再刷新。
 - insert:
     - id: freecad-draft-ui
-      name: '@local/dsh-freecad-draft'
+      name: 'dsh-freecad-draft'
       config:
         autoOpen: true
 
@@ -100,7 +100,7 @@
                 调 present 把这个路径交出去，并在回复最后一行写出这个路径。
                 画完只说两三句：现在是什么、哪一处最不确定、下一步做什么。不复述零件表。
           - id: draft-tools
-            name: '@local/dsh-freecad-draft/tools.js'
+            name: 'dsh-freecad-draft/tools.js'
             config:
               maxParts: 0
               inlineImages: changed

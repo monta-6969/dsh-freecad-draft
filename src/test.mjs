@@ -598,7 +598,7 @@ const read = (relative) => readFileSync(path.join(root, relative), 'utf8')
 
 test('manifest exposes both halves and the tools subpath', () => {
   const manifest = JSON.parse(readFileSync(path.join(root, '..', 'package.json'), 'utf8'))
-  assert.equal(manifest.name, '@local/dsh-freecad-draft')
+  assert.equal(manifest.name, 'dsh-freecad-draft')
   assert.equal(manifest.type, 'module')
   assert.equal(manifest.exports['.'], './src/index.js')
   assert.equal(manifest.exports['./tools.js'], './src/tools.js')
@@ -613,12 +613,12 @@ test('manifest exposes both halves and the tools subpath', () => {
 
 test('the patch declares exactly one bare-name row plus the preset', () => {
   const patch = read('cordis.patch.yml')
-  const bareRows = patch.split('\n').filter((line) => /^\s*name:\s*'@local\/dsh-freecad-draft'\s*$/.test(line))
+  const bareRows = patch.split('\n').filter((line) => /^\s*name:\s*'dsh-freecad-draft'\s*$/.test(line))
   assert.equal(bareRows.length, 1, 'client modules only load from a single bare-name row')
   assert.match(patch, /id: preset-freecad-draft/)
   assert.match(patch, /id: freecad-draft/)
   assert.match(patch, /name: freecad 草稿/)
-  assert.match(patch, /name: '@local\/dsh-freecad-draft\/tools\.js'/)
+  assert.match(patch, /name: 'dsh-freecad-draft\/tools\.js'/)
   assert.match(patch, /name: '@deepseek-ai\/dsh-persona'/)
   assert.match(patch, /name: '@deepseek-ai\/dsh-tool-fs'/)
 })
@@ -709,7 +709,7 @@ function mountCtx(options = {}) {
 
 test('client bundle registers under its package id', () => {
   assert.ok(definition, 'window.__ModuleLoader__.load was not called')
-  assert.equal(definition.id, '@local/dsh-freecad-draft')
+  assert.equal(definition.id, 'dsh-freecad-draft')
   assert.equal(typeof definition.factory, 'function')
 })
 
@@ -730,7 +730,7 @@ test('画板住在右栏：注册一个页面型标签，正文挂在 sidebar.ri
     '不该有任何注册失败',
   )
 
-  const type = harness.tabTypes.find((entry) => entry.id === '@local/dsh-freecad-draft/board-tab')
+  const type = harness.tabTypes.find((entry) => entry.id === 'dsh-freecad-draft/board-tab')
   assert.ok(type, '要登记右栏标签类型')
   assert.equal(type.kind, 'freecad-draft')
   assert.equal(type.patterns, undefined, '页面型不带 patterns，按 kind 打开')
@@ -738,7 +738,7 @@ test('画板住在右栏：注册一个页面型标签，正文挂在 sidebar.ri
 
   const body = harness.slots.find((slot) => slot.name === 'sidebar.right.pane.tab')
   assert.ok(body, '正文要挂到右栏标签座位')
-  assert.equal(body.key, '@local/dsh-freecad-draft/board-tab')
+  assert.equal(body.key, 'dsh-freecad-draft/board-tab')
 
   // 右栏可用时不再挂浮动窗口，只留那个不渲染东西的自动打开器。
   const overlay = harness.slots.filter((slot) => slot.name === 'shell.overlay').map((slot) => slot.id)
@@ -777,14 +777,14 @@ test('.draftboard 通过 documentPreviews + 文档预览座位交给 DSH 预览'
     harness.restore()
   }
 
-  const registered = registrations.find((entry) => entry.id === '@local/dsh-freecad-draft/board')
+  const registered = registrations.find((entry) => entry.id === 'dsh-freecad-draft/board')
   assert.ok(registered, '要登记 .draftboard 的渲染器')
   assert.deepEqual(registered.extensions, ['.draftboard'])
   assert.equal(registered.loading, 'bytes-complete')
 
   const body = harness.slots.find((slot) => slot.name === 'sidebar.right.tab.document')
   assert.ok(body, '画板要挂到文档预览的正文座位上')
-  assert.equal(body.key, '@local/dsh-freecad-draft/board')
+  assert.equal(body.key, 'dsh-freecad-draft/board')
 })
 
 test('a failing slot does not stop the other mounts', () => {
@@ -812,7 +812,7 @@ test('a failing slot does not stop the other mounts', () => {
   } finally {
     harness.restore()
   }
-  assert.ok(mounted.includes('@local/dsh-freecad-draft/board-tab'), '右栏正文仍要注册')
+  assert.ok(mounted.includes('dsh-freecad-draft/board-tab'), '右栏正文仍要注册')
 })
 
 test('预览这条路不引用任何不存在的右栏服务', () => {
@@ -3914,7 +3914,7 @@ const boardBytes = new Uint8Array(new TextEncoder().encode(boardJson))
 const boardBase64 = Buffer.from(boardJson, 'utf8').toString('base64')
 
 test('client 半边能在简化的 React 上装配起来并登记两个座位', () => {
-  assert.equal(definition.id, '@local/dsh-freecad-draft')
+  assert.equal(definition.id, 'dsh-freecad-draft')
   assert.doesNotThrow(() => exported.apply(ctx))
   assert.equal(tabTypes.length, 1, '右栏标签类型')
   assert.equal(tabTypes[0].title(), 'freecad 草稿')
@@ -3923,7 +3923,7 @@ test('client 半边能在简化的 React 上装配起来并登记两个座位', 
 })
 
 test('文件预览正文三种 content 形态都渲染得出来（含 base64）', () => {
-  const Preview = registrations.get('sidebar.right.tab.document|@local/dsh-freecad-draft/board')
+  const Preview = registrations.get('sidebar.right.tab.document|dsh-freecad-draft/board')
   assert.ok(Preview, '预览正文登记到了 sidebar.right.tab.document')
 
   const shapes = [
@@ -3942,7 +3942,7 @@ test('文件预览正文三种 content 形态都渲染得出来（含 base64）'
 })
 
 test('右栏标签正文渲染得出来，空内容也不会抛', () => {
-  const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
+  const Panel = registrations.get('sidebar.right.pane.tab|dsh-freecad-draft/board-tab')
   assert.ok(Panel, '标签正文登记到了 sidebar.right.pane.tab')
   const tree = mount(
     react.createElement(Panel, { useTabInfo: () => ({ tab: { actions: { close() {} } } }) }),
@@ -3953,7 +3953,7 @@ test('右栏标签正文渲染得出来，空内容也不会抛', () => {
 test('右栏有阻力控件：调大阻力稳态下降，调够大就堵转', async () => {
   const KEY = 'dsh-freecad-draft.hiddenRoles'
   sandbox.window.localStorage.removeItem(KEY)
-  const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
+  const Panel = registrations.get('sidebar.right.pane.tab|dsh-freecad-draft/board-tab')
   const normalized = normalize({
     parts: [
       { id: 'motor', label: '主电机', shape: 'worm', dims: [20, 60], starts: 4, at: [0, 0, 0], spin: 1500 },
@@ -4017,7 +4017,7 @@ test('右栏有阻力控件：调大阻力稳态下降，调够大就堵转', as
 })
 
 test('右栏下拉框标出子代理的署名：谁的草稿一眼分得清', async () => {
-  const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
+  const Panel = registrations.get('sidebar.right.pane.tab|dsh-freecad-draft/board-tab')
   assert.ok(Panel)
 
   // 顶一层真 fetch：让面板拿回两块板，其中一块是子代理画的。
@@ -4109,7 +4109,7 @@ test('右栏挑的板会被记住：所有对话共用同一份选择', async ()
   // 挑了一块板之后刷新页面（= 重新加载 client.js），右栏还该看那一块。
   // 这条曾经是 bug：pinned 只活在内存里，刷新就回到「跟随最新」。
   const KEY = 'dsh-freecad-draft.pinnedBoard'
-  const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
+  const Panel = registrations.get('sidebar.right.pane.tab|dsh-freecad-draft/board-tab')
   assert.ok(Panel)
 
   const state = {
@@ -4183,7 +4183,7 @@ test('记忆里的板读不出来时不影响使用', () => {
   const KEY = 'dsh-freecad-draft.pinnedBoard'
   for (const bad of ['{', 'null', '{"v":9,"board":"x"}', '{"v":1}', '"裸字符串"']) {
     sandbox.window.localStorage.setItem(KEY, bad)
-    const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
+    const Panel = registrations.get('sidebar.right.pane.tab|dsh-freecad-draft/board-tab')
     const tree = mount(
       react.createElement(Panel, { useTabInfo: () => ({ tab: { actions: { close() {} } } }) }),
     )
@@ -4196,7 +4196,7 @@ test('记忆里的板读不出来时不影响使用', () => {
 test('右栏筛选面板：四层芯片 + 分类细分，点了真的改隐藏', async () => {
   const KEY = 'dsh-freecad-draft.hiddenRoles'
   sandbox.window.localStorage.removeItem(KEY)
-  const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
+  const Panel = registrations.get('sidebar.right.pane.tab|dsh-freecad-draft/board-tab')
   assert.ok(Panel)
 
   // 零件要走一遍 normalize：面板底部的清单会用 shapeText 读 dims/teeth 之类，
@@ -4306,7 +4306,7 @@ test('右栏「开始」罗盘上有一张草稿卡片，不然用户根本找�
 test('隐藏真的到达画布：被藏的层交给 compileBoard 时带上 hidden、且不生成网格', async () => {
   const KEY = 'dsh-freecad-draft.hiddenRoles'
   sandbox.window.localStorage.removeItem(KEY)
-  const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
+  const Panel = registrations.get('sidebar.right.pane.tab|dsh-freecad-draft/board-tab')
   assert.ok(Panel)
 
   const normalized = normalize({
@@ -4420,7 +4420,7 @@ test('标签文字跟着钉住的板走，没板时退回泛称', () => {
 test('草稿列表：全部列出、能删、能跳回对话', async () => {
   const KEY = 'dsh-freecad-draft.pinnedBoard'
   sandbox.window.localStorage.removeItem(KEY)
-  const Panel = registrations.get('sidebar.right.pane.tab|@local/dsh-freecad-draft/board-tab')
+  const Panel = registrations.get('sidebar.right.pane.tab|dsh-freecad-draft/board-tab')
   assert.ok(Panel)
 
   const boards = [
@@ -4569,7 +4569,7 @@ test('草稿列表：全部列出、能删、能跳回对话', async () => {
   }
 })
 
-test('预览遇到坏文件时给一行字，而不是整块空白', () => {  const Preview = registrations.get('sidebar.right.tab.document|@local/dsh-freecad-draft/board')
+test('预览遇到坏文件时给一行字，而不是整块空白', () => {  const Preview = registrations.get('sidebar.right.tab.document|dsh-freecad-draft/board')
   const tree = mount(react.createElement(Preview, { content: { kind: 'bytes', data: new Uint8Array([1, 2, 3, 4]) } }))
   const classes = classesOf(tree)
   assert.ok(classes.includes('draftb-err'), '读不懂的文件要显示错误框')
