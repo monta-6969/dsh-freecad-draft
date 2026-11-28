@@ -8330,8 +8330,14 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     assert.deepEqual(result.board.links.map((link) => link.a + '-' + link.b), ['c1-c3'], '支臂* 只该命中「支臂甲」')
   })
 
-  test('batch 自己配自己要显式挡住，不能靠「恰好没命中」', () => {
+  test('batch 自己配自己要显式挡住，且不能污染 matchCount 和警告', () => {
     // 一件零件的名字同时命中 a 和 b 两个模式时，不能跟自己做一对。
+    //
+    // ⚠ 只断言 links 里没有 a===b 是**测不出来**的：normalize 后面还有一道
+    // 「a 和 b 是同一件就丢掉」的兜底，会把证据擦干净。真正被污染的是
+    //   - matchCount（说「命中 4 对」，其实只有 1 对是真的）
+    //   - warnings（刷出假的「需要两个不同的引用」）
+    // 所以在 batch 展开那一层就要挡掉。
     const result = normalize({
       parts: [
         { id: 'x1', label: '上支臂', shape: 'box', dims: [20, 20, 20], at: [0, 0, 0] },
@@ -8339,10 +8345,12 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
       ],
       links: [{ batch: true, a: '*支臂', b: '上*', kind: 'bolt' }],
     })
-    assert.ok(result.board.links.length > 0, '该至少配上一对')
+    // a 命中 x1,x2；b 只命中 x1。真正的对只有 (x2,x1) 这一对。
+    assert.equal(result.board.links.length, 1, '只该有一对：' + JSON.stringify(result.board.links))
+    assert.equal(result.board.batches[0].matchCount, 1, 'matchCount 不能把自配自也数进去')
     assert.ok(
-      result.board.links.every((link) => link.a !== link.b),
-      '不能自己配自己：' + JSON.stringify(result.board.links),
+      !result.warnings.some((line) => line.includes('需要两个不同的引用')),
+      '不该刷出「同一件」的假警告：' + JSON.stringify(result.warnings),
     )
   })
 
