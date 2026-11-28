@@ -871,7 +871,17 @@ function readFeature(raw, field, shape, extent, warnings) {
     }
     let depth = extent[2]
     let through = true
-    if (finiteNumber(raw.depth) && raw.depth > 0 && raw.depth < extent[2] - 0.5) {
+    // 和 tap 分支同一个详细说明：通孔的 depth 不能固化成「当时的板厚」。
+    // 板加厚后，旧的 depth < 新板厚 − 0.5 会把通孔误判成盲孔，
+    // 于是穿过去的轴/螺钉和板穿模。显式 through 优先。
+    if (raw.through === false) {
+      through = false
+      const asked = finiteNumber(raw.depth) && raw.depth > 0 ? raw.depth : extent[2]
+      depth = Math.min(asked, extent[2])
+    } else if (raw.through === true) {
+      through = true
+      depth = extent[2]
+    } else if (finiteNumber(raw.depth) && raw.depth > 0 && raw.depth < extent[2] - 0.5) {
       depth = raw.depth
       through = false
     } else if (raw.depth !== undefined && finiteNumber(raw.depth) && raw.depth < extent[2] - 0.5) {
@@ -935,7 +945,27 @@ function readFeature(raw, field, shape, extent, warnings) {
     }
     let depth = extent[2]
     let through = true
-    if (finiteNumber(raw.depth) && raw.depth > 0 && raw.depth < extent[2] - 0.5) {
+    // 通孔的 depth 不能固化成「当时的板厚」。
+    //
+    // 这是本轮查出来的一个老 bug：通孔存下来时带着 `depth: 板厚, through: true`，
+    // 下一版把板加厚（10 → 20），这个 10 被原样带下去，于是
+    //   depth(10) < 新板厚(20) − 0.5  →  through 被判成 false  →  变成盲孔
+    // 后果很具体：一颗拧到底的 M6 螺钉和板**穿模 10mm**，
+    // 而用户只改了一个尺寸、什么都没动孔。
+    //
+    // 判据要区分「用户显式要盲孔」和「系统记下来的旧板厚」：
+    //   raw.through === false  → 用户明说要盲孔，尊重它
+    //   raw.through === true   → 用户明说是通孔，depth 跟着新板厚走
+    //   没写 through，只有 depth → 老数据/手写深度，按盲孔处理
+    if (raw.through === false) {
+      through = false
+      const asked = finiteNumber(raw.depth) && raw.depth > 0 ? raw.depth : extent[2]
+      depth = Math.min(asked, extent[2])
+    } else if (raw.through === true) {
+      // 显式通孔：深度永远等于当前板厚，不继承旧值。
+      through = true
+      depth = extent[2]
+    } else if (finiteNumber(raw.depth) && raw.depth > 0 && raw.depth < extent[2] - 0.5) {
       depth = raw.depth
       through = false
     }
@@ -1209,6 +1239,14 @@ function normalize(input, options) {
       const inner = features.find((feature) => feature.kind === 'bore')
       if (inner) {
         hole = inner.dia
+      } else if (finiteNumber(raw.hole) && raw.hole > 0 && raw.hole < dims[0]) {
+        // **显式写的 hole 要先于 55% 派生规则。**
+        // 以前这里不读 raw.hole，于是 `{sleeve, dims:[40,30], hole:20}`
+        // 被静默改成 ⌀22（40×0.55）——用户写了一个数，系统换成了另一个数，
+        // 还发一条「已按外径的 55% 补 ⌀22」的提示，等于说「我改了你写的值」。
+        // 轴套本来就是「外径 + 内孔」两个数，内孔是最该被尊重的那个。
+        hole = round2(raw.hole)
+        features.push({ kind: 'bore', id: 'f0', dia: hole, at: [0, 0], depth: dims[1], through: true, z: dims[1] / 2 })
       } else {
         hole = round2(dims[0] * 0.55)
         warnings.push(`${field}：sleeve 需要一个内孔，已按外径的 55% 补 ⌀${hole}`)
@@ -1222,6 +1260,34 @@ function normalize(input, options) {
     } else if (spec.axial) {
       const inner = features.find((feature) => feature.kind === 'bore')
       if (inner) hole = inner.dia
+    }
+    // 回转件的 `hole: 20` 写法：**任何轴向零件都该认**，不只是 cone。
+    //
+    // 这里以前只有 cone 分支读 raw.hole。于是 `{shape:"cylinder", dims:[60,40], hole:20}`
+    // ——中空轴、轴套、法兰盘最常见的写法——`hole` 被**静默丢弃**：
+    //   画出来是实心的、下游「能不能穿过去」看不见这圈孔、
+    //   `place:{on:"hub/f0"}` 报「那个件上没有这个孔」（它明明写了）。
+    // 更糟的是没有任何 warning，写的人以为自己写对了。
+    //
+    // 通用化之后统一补一条 derived 的 bore 特征：localMesh 和 holesOf 都靠 features
+    // 认孔，只挂一个 hole 字段而不落成特征，下游会一半看得见一半看不见。
+    if (hole === undefined && finiteNumber(raw.hole) && raw.hole > 0 && spec.axial) {
+      const asked = round2(raw.hole)
+      if (asked < dims[0]) {
+        hole = asked
+        features.push({
+          kind: 'bore',
+          id: features.some((feature) => feature.id === 'f0') ? `h${features.length}` : 'f0',
+          dia: hole,
+          at: [0, 0],
+          depth: dims[1],
+          through: true,
+          z: dims[1] / 2,
+          derived: true,
+        })
+      } else {
+        warnings.push(`${field}.hole ⌀${asked} 不小于外径 ⌀${dims[0]}，已忽略（那不是孔，是壁厚为零）`)
+      }
     }
     // 轴承的内孔是它**尺寸的一部分**（dims: [外径, 内径, 宽]），不是可选的 features。
     // 不把 dims[1] 记进 hole，下游所有「能不能穿过去」的判断都看不见这圈孔：
@@ -1428,6 +1494,8 @@ function normalize(input, options) {
       // 目标面可以写成 "p1/top"、"p1@top"，也可以拆成 on + face 两个字段。
       let host = ''
       let onFace = ''
+      // 装到孔上：孔 id（如 "f0"）。空表示「贴到面上」。
+      let placeHole = typeof raw.place.hole === 'string' ? raw.place.hole.trim() : ''
       if (fromState) {
         host = fromState.host
         onFace = fromState.onFace
@@ -1436,11 +1504,12 @@ function normalize(input, options) {
         if (!ref) {
           return invalid(
             `${field}.place.on`,
-            `认不出「${raw.place.on}」；写成 "宿主id/面"，面是 ${Object.keys(FACE_DEFS).join(' / ')}`,
+            `认不出「${raw.place.on}」；写成 "宿主id/面" 或 "宿主id/孔id"，面是 ${Object.keys(FACE_DEFS).join(' / ')}`,
           )
         }
         host = ref.host
         onFace = ref.face
+        if (ref.hole) placeHole = ref.hole
       } else if (typeof raw.place.host === 'string') {
         host = sanitizeId(raw.place.host)
         // 只给 host 不给面：默认顶面。留空会让 FACE_DEFS[''] 变成 undefined 一路崩到 orientTo。
@@ -1483,6 +1552,9 @@ function normalize(input, options) {
         on: onFace,
         face: ownFace,
         hostId: host,
+        // 装到孔上：存孔 id，坐标留给求解时按**宿主当前的几何**算。
+        // 存坐标就错了——宿主挪了、转了、孔被改到别处，存下来的坐标全是死的。
+        hole: placeHole || undefined,
         at: offset,
         gap: finiteNumber(raw.place.gap) ? raw.place.gap : 0,
         turn: raw.place.turn !== false,
@@ -1813,7 +1885,27 @@ function normalize(input, options) {
         }
       }
       if (!host.at) return false
-      if (part.place.turn !== false && part.rotGiven !== true) orientTo(part, host, part.place)
+      // 装到孔上：朝向由「孔轴」定，不能走面贴面的 orientTo。
+      //
+      // 两条分支的朝向语义是反的：orientTo 要把这件的一个面转成**朝宿主面**（反平行），
+      // 孔定位要的是把本地 +Z 转成**顺着孔轴**。先跑 orientTo 再跑孔定位，
+      // 位置虽然被孔定位覆盖了，朝向却被上一句改坏了——螺钉会拧成躺着。
+      if (part.place.hole) {
+        const hole = holeById(host, part.place.hole)
+        if (!hole) {
+          const available = (host.features || [])
+            .filter((feature) => feature.kind === 'bore' || feature.kind === 'tap')
+            .map((feature) => feature.id)
+            .filter(Boolean)
+          return {
+            field: 'place',
+            message: `${labelOf(part)} 要拧进 ${host.id} 的孔「${part.place.hole}」，但那个件上没有这个孔`
+              + (available.length ? `；它有：${available.slice(0, 6).join('、')}${available.length > 6 ? ' …' : ''}` : '；它一个孔都没有'),
+          }
+        }
+      } else if (part.place.turn !== false && part.rotGiven !== true) {
+        orientTo(part, host, part.place)
+      }
       if (!placePart(part, host, part.place)) return false
       part.extent = extentOf(part.shape, part.dims, { teeth: part.teeth })
       return true
@@ -2256,16 +2348,36 @@ function eulerOf(m) {
   return [rx * deg, ry * deg, rz * deg].map((value) => Math.round(value * 1000) / 1000 + 0)
 }
 
-/** `place.on` 的写法：`"p1/top"`、`"p1@top"`、或者 `"p1"`（默认取朝上的面）。 */
+/**
+ * `place.on` 的写法：`"p1/top"`、`"p1@top"`、`"p1"`（默认取朝上的面），
+ * 以及 **`"p1/f0"`：直接装到宿主那个孔上**。
+ *
+ * 孔引用是这一轮补的。在此之前，「把这颗 M6 螺钉拧进板上第三个孔」只有一条路：
+ * 自己查孔的本地坐标，再手写 `place.at:[30,20]`。板上 48 个螺孔就是 48 份坐标要抄，
+ * 而且板一转，坐标和 at 的换算关系就变了——用户得先理解宿主面的 u/v 基才写对。
+ * 现在写 `place:{on:"plate/f0"}`，孔在哪、朝向哪、该用多大直径，都由几何算。
+ *
+ * 判据：第二段**能对上宿主的某个孔 id 就是孔引用**，对不上才当面名解析。
+ * 先认孔再认面——面名是有限的六个词（top/bottom/…），孔 id 是 f0/f1…，
+ * 两者不会撞车；而「认孔失败就退回面名」会让 `f0` 这种错字被当成面名静默吞掉。
+ */
 function readPlaceRef(text) {
   const raw = typeof text === 'string' ? text.trim() : ''
   if (!raw) return null
   const match = /^([A-Za-z0-9_-]+)\s*[/@:]\s*(.+)$/.exec(raw)
   if (match) {
-    const face = faceKey(match[2])
-    return face ? { host: match[1], face } : null
+    const tail = match[2].trim()
+    const face = faceKey(tail)
+    if (face) return { host: match[1], face, hole: '' }
+    // 不是面名：当孔引用看。
+    //   认 f0 / hole0 / tap2 这类带前缀的，也认**纯数字**（"plate/0" = 第一个孔）——
+    //   模型很自然会写「第 0 个孔」而不是去查 id。
+    if (/^[a-z][a-z0-9_-]*$/i.test(tail) || /^\d+$/.test(tail)) {
+      return { host: match[1], face: 'top', hole: tail }
+    }
+    return null
   }
-  if (sanitizeId(raw)) return { host: raw, face: 'top' }
+  if (sanitizeId(raw)) return { host: raw, face: 'top', hole: '' }
   return null
 }
 
@@ -2276,7 +2388,124 @@ function readPlaceRef(text) {
  * 而是把这条约束写下来，坐标由几何算出来。给了 at 偏移就沿宿主面内的 u/v 挪；
  * 没写 rot 时还会自动把这个面转成朝宿主（两个面互相贴住）。
  */
+/**
+ * 按 id 找宿主身上的一个孔。孔来自两处：
+ *   1. `features` 里的 bore / tap（板上的螺孔、过孔，带 id）
+ *   2. 回转件自己的 `hole`（轴套内孔、齿轮中心孔）——**轴线上那一个**，没有 id
+ *
+ * 第 2 条是补上的：`cylinder` 带 `hole:20` 是很常见的写法（中空轴、轴套），
+ * 可它以前既不在 features 里、也没有 id，于是 `place:{on:"hub/f0"}` 报
+ * 「那个件上没有这个孔」——用户明明画了孔，却被说有没孔。这跟第七轮
+ * 「tap 孔拿底孔去比」是同一类错：**画得出来的东西，检查器得看得见**。
+ *
+ * 找不到返回 null——调用方要把它变成一条**能照着改**的错，
+ * 而不是静默落回「贴到面中心」，那样螺钉会飞到板中间而用户以为装上了。
+ */
+function holeById(host, id) {
+  const wanted = String(id || '').trim()
+  if (!wanted) return null
+  const features = Array.isArray(host.features) ? host.features : []
+  const list = features.filter((feature) => feature.kind === 'bore' || feature.kind === 'tap')
+  for (const feature of list) {
+    if (feature.id === wanted) return feature
+  }
+  // 序号写法：f0 / hole0 / tap2 / 纯数字 0，都按「第 n 个孔」再试一次。
+  const index = /^(?:f|hole|tap)?(\d+)$/i.exec(wanted)
+  if (index) {
+    const hit = list[Number(index[1])]
+    if (hit) return hit
+  }
+  // 回转件自己的内孔：特征表里没有，但几何上确实有个孔。
+  // 认 f0 / hole / 0 这几种写法，都指向「那个中心孔」。
+  if (finiteNumber(host.hole) && host.hole > 0) {
+    const alias = /^(?:f|hole|tap|bore)?0?$/i.test(wanted) || wanted === 'hole' || wanted === 'center'
+    if (alias) {
+      // 形状上等价于一个过轴线的通孔：轴向 z 取半高（孔口在端面）。
+      return {
+        kind: 'bore',
+        id: wanted,
+        dia: host.hole,
+        at: [0, 0],
+        depth: host.dims ? host.dims[1] : 0,
+        through: true,
+        z: host.extent ? (host.extent[2] || 0) / 2 : 0,
+        derived: true,
+      }
+    }
+  }
+  return null
+}
+
 function placePart(part, host, spec) {
+  // ---- 装到孔上 ----------------------------------------------------------
+  //
+  // `place:{on:"plate/f0"}`：把这件对到宿主那个孔的**轴心**上。
+  //
+  // 为什么值得单独一条分支：螺钉拧进孔里，约束的既不是「面贴面」，也不是
+  // 「整根轴和一根轴重合」（那是 mount 的事），而是「这根杆穿过那个孔」。
+  // 以前只有一条路：自己查孔的本地坐标，再手写 `place.at:[30,20]`。
+  // 板上 48 个螺孔就是 48 份坐标要抄，而且宿主一转，at（走面内 u/v 基）
+  // 和孔坐标（走宿主本地基）的换算就得重来——用户得先理解 u/v 基才写得对。
+  //
+  // 孔的位置用**宿主当前的几何现算**，所以宿主挪了、转了、孔被改到别处，
+  // 螺钉都跟着走。存坐标做不到这件事。
+  if (spec.hole) {
+    const hole = holeById(host, spec.hole)
+    if (!hole) return false
+    const hostRot = rotationMatrix(host.rot || [0, 0, 0])
+    // 孔是沿零件本地 Z 挖的（readFeature 的约定），所以孔轴 = 宿主本地 Z。
+    const axis = applyMatrix(hostRot, [0, 0, 1])
+    // 孔心 = 宿主原点 + R·(孔x, 孔y, 孔z)。孔 z 缺省居中（穿通孔）。
+    const localZ = finiteNumber(hole.z) ? hole.z : 0
+    const local = applyMatrix(hostRot, [hole.at[0], hole.at[1], localZ])
+    const holeCenter = [host.at[0] + local[0], host.at[1] + local[1], host.at[2] + local[2]]
+
+    // 朝向：这件的本地 +Z 顺着孔轴。用户写了 rot 就不动。
+    if (spec.turn !== false && part.rotGiven !== true) {
+      part.rot = eulerOf(rotationBetween([0, 0, 1], axis))
+    }
+
+    // **杆向 −Z 长、头底在原点是螺钉的约定**（见 boltMesh）。
+    // 所以「拧到底」＝ 让头底落在宿主**朝外的那个表面**上。
+    //
+    // 这个表面的位置**孔自己记得**：feature.z 就是孔的轴向位置，穿通孔取板厚的
+    // 一半（实测 plate 厚 10 → z:5）。第一版我另外拿 host.extent[2]/2 又加了一次，
+    // 结果螺钉浮在板面上 5mm——孔口算了两遍。有 z 就用 z，没有才退回半厚。
+    const gap = finiteNumber(spec.gap) ? spec.gap : 0
+    const hostHalf = host.extent ? (host.extent[2] || 0) / 2 : 0
+    const seatZ = finiteNumber(hole.z) ? hole.z : hostHalf
+    const seatLocal = applyMatrix(hostRot, [hole.at[0], hole.at[1], seatZ])
+    const seat = [
+      host.at[0] + seatLocal[0] + axis[0] * gap,
+      host.at[1] + seatLocal[1] + axis[1] * gap,
+      host.at[2] + seatLocal[2] + axis[2] * gap,
+    ]
+    const isBolt = part.shape === 'bolt'
+    if (isBolt) {
+      // 头底就在孔口：杆从孔口往 −Z 伸进宿主里。
+      part.at = [seat[0], seat[1], seat[2]]
+    } else {
+      // 其它形状的原点在**几何中心**，不是「一端」。
+      //
+      // 这里第一版写错了：把中心放到孔口、再沿轴推进半个身高，
+      // 结果是整根销被推到了孔外面——⌀8×20 的销塞进 10 厚的板，
+      // 中心被推到 z=15（板顶才 z=5），离孔心 10mm，检查器报
+      // 「孔⌀8 对着 pin，但轴只到 5mm 外，没伸进去」。
+      //
+      // 正确做法：让中心落在**孔心**上，杆自然从孔里穿过去（通孔）
+      // 或者顶到孔底（盲孔）。gap 仍然沿轴生效。
+      part.at = [
+        holeCenter[0] + axis[0] * gap,
+        holeCenter[1] + axis[1] * gap,
+        holeCenter[2] + axis[2] * gap,
+      ]
+    }
+    // 注意**不写 placedOn**：那是「面贴面」的标记，装了它 fit 检查会拿两个面去比，
+    // 报「screw 的 bottom 面没落在 plate 的 top 面上，差了 36.4 mm」——
+    // 可孔定位压根不是面贴合，那句是真话但不是这件事。
+    part.placedInHole = { host: host.id, hole: spec.hole }
+    return true
+  }
   const hostFace = faceWorld(host, spec.on)
   const ownFace = faceWorld(part, spec.face)
   if (!hostFace || !ownFace) return false

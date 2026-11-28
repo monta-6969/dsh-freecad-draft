@@ -35,7 +35,8 @@ export const STAGES = [
   {
     key: 'place',
     label: '摆放约束',
-    ask: '把该贴的贴住、该套的套上：面贴面用 place:{on:"宿主/面"}，轮子装轴上用 mount:{on:"轴id"}，别用 at 手算坐标',
+    ask: '把该贴的贴住、该套的套上、该拧进孔的拧进去：面贴面用 place:{on:"宿主/面"}，'
+      + '轮子装轴上用 mount:{on:"轴id"}，螺钉/销装进孔用 place:{on:"宿主/孔id"}——都别用 at 手算坐标',
   },
   {
     key: 'connect',

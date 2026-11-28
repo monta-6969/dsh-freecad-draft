@@ -6377,7 +6377,230 @@ test('自评：鼓包不会崩——零件数、材料、links 全缺也能算',
 }
 
 
-// ---- 紧固件对位（螺孔 ↔ 螺钉）-----------------------------
+// ---- 装到孔上（place.on = "宿主/孔id"）---------------------
+{
+function plateWithTap(extra, plateDims) {
+  return normalize({
+    parts: [
+      {
+        id: 'plate',
+        shape: 'plate',
+        dims: plateDims || [120, 80, 10],
+        at: [0, 0, 0],
+        features: [
+          { kind: 'tap', spec: 'M6', at: [-30, 0] },
+          { kind: 'tap', spec: 'M6', at: [30, 0] },
+        ],
+      },
+      ...extra,
+    ],
+  })
+}
+
+test('装到孔上：坐标由孔的几何算出来，不是手抄的', () => {
+  // 在这条写法之前，「把这颗 M6 螺钉拧进板上第三个孔」只有一条路：
+  // 自己查孔的本地坐标，再手写 place.at:[30,20]。板上 48 个螺孔就是 48 份坐标要抄，
+  // 而且宿主一转，at（走面内 u/v 基）和孔坐标（走宿主本地基）的换算就得重来。
+  const result = plateWithTap([
+    { id: 'screw', shape: 'bolt', dims: [6, 20, 4], place: { on: 'plate/f0' } },
+  ])
+  assert.equal(result.ok, true, result.ok ? '' : result.error.message)
+  const screw = result.board.parts[1]
+  // 孔在本地 (-30, 0)，板厚 10 → 孔口在 z=+5。
+  assert.deepEqual(screw.at, [-30, 0, 5], `螺钉该落在孔口 (-30,0,5)，实际 ${JSON.stringify(screw.at)}`)
+  const report = inspectBoard(result.board)
+  // 板上有**两个**螺孔，只装了一颗：f1 本来就该还空着，报 1 处是对的。
+  assert.equal(report.counts.fasten, 1, `装了 f0，f1 还空着，该报 1 处：${report.issues.map((i) => i.message).join('；')}`)
+  assert.match(
+    report.issues.find((issue) => issue.code === 'fasten').message,
+    /f1/,
+    '空着的是 f1，不是刚装上的 f0',
+  )
+  assert.equal(report.counts.errors, 0, `不该有 error：${report.issues.map((i) => i.message).join('；')}`)
+  // 但**不能**写成 placedOn：那是「面贴面」的标记，孔定位不是面贴合，
+  // 装了它 fit 检查会拿两个面去比，报一句真话但不是这件事的话。
+  assert.equal(screw.placedOn, undefined, '孔定位不该冒充面贴合')
+  assert.deepEqual(screw.placedInHole, { host: 'plate', hole: 'f0' })
+
+  // 把两个孔都装上，才是真的 0 处空着。
+  const both = plateWithTap([
+    { id: 's1', shape: 'bolt', dims: [6, 20, 4], place: { on: 'plate/f0' } },
+    { id: 's2', shape: 'bolt', dims: [6, 20, 4], place: { on: 'plate/f1' } },
+  ])
+  assert.equal(both.ok, true)
+  const full = inspectBoard(both.board)
+  assert.equal(full.counts.fasten, 0, `两个孔都装上了，不该再有空螺孔：${full.issues.map((i) => i.message).join('；')}`)
+  assert.equal(full.counts.errors, 0)
+})
+
+test('装到孔上：宿主挪了、转了，件跟着走', () => {
+  // 这条是「孔引用」相对「手抄坐标」的**全部意义**：存坐标就做不到这件事。
+  const moved = normalize({
+    parts: [
+      { id: 'plate', shape: 'plate', dims: [120, 80, 10], at: [200, 50, 30], features: [{ kind: 'tap', spec: 'M6', at: [30, 20] }] },
+      { id: 'screw', shape: 'bolt', dims: [6, 20, 4], place: { on: 'plate/f0' } },
+    ],
+  })
+  assert.equal(moved.ok, true)
+  assert.deepEqual(moved.board.parts[1].at, [230, 70, 35], `挪了宿主该跟着挪，实际 ${JSON.stringify(moved.board.parts[1].at)}`)
+
+  const turned = normalize({
+    parts: [
+      { id: 'plate', shape: 'plate', dims: [120, 80, 10], at: [0, 0, 0], rot: [0, 0, 90], features: [{ kind: 'tap', spec: 'M6', at: [30, 20] }] },
+      { id: 'screw', shape: 'bolt', dims: [6, 20, 4], place: { on: 'plate/f0' } },
+    ],
+  })
+  assert.equal(turned.ok, true)
+  // 孔本地 (30,20) 绕 Z 转 90° → (-20, 30)。
+  const at = turned.board.parts[1].at
+  assert.ok(
+    Math.abs(at[0] + 20) < 0.01 && Math.abs(at[1] - 30) < 0.01 && Math.abs(at[2] - 5) < 0.01,
+    `转了宿主该跟着转，期望 (-20,30,5)，实际 ${JSON.stringify(at)}`,
+  )
+})
+
+test('装到孔上：孔 id 认 f0 / 0 / hole0，就不用去查 id', () => {
+  // 模型很自然会写「第 0 个孔」而不是先读一遍 id 再抄。
+  for (const ref of ['plate/f0', 'plate/0', 'plate/hole0', 'plate/f1']) {
+    const result = plateWithTap([
+      { id: 'screw', shape: 'bolt', dims: [6, 20, 4], place: { on: ref } },
+    ])
+    assert.equal(result.ok, true, `${ref} 该能认出来：${result.ok ? '' : result.error.message}`)
+    const at = result.board.parts[1].at
+    const wantX = ref.includes('f1') ? 30 : -30
+    assert.ok(Math.abs(at[0] - wantX) < 0.01, `${ref} 该落在 x=${wantX}，实际 ${JSON.stringify(at)}`)
+  }
+})
+
+test('装到孔上：找不到孔要说清「它有哪几个」，不能静默落到面中心', () => {
+  // 静默回退最坏：螺钉飞到板中间，用户以为装上了。
+  const missing = plateWithTap([
+    { id: 'screw', shape: 'bolt', dims: [6, 20, 4], place: { on: 'plate/f9' } },
+  ])
+  assert.equal(missing.ok, false, '引用不存在的孔必须失败')
+  assert.match(missing.error.message, /f9/)
+  assert.match(missing.error.message, /f0/, `该列出可用的孔：${missing.error.message}`)
+
+  const noHole = normalize({
+    parts: [
+      { id: 'plate', shape: 'plate', dims: [120, 80, 10], at: [0, 0, 0] },
+      { id: 'screw', shape: 'bolt', dims: [6, 20, 4], place: { on: 'plate/f0' } },
+    ],
+  })
+  assert.equal(noHole.ok, false)
+  assert.match(noHole.error.message, /一个孔都没有/)
+})
+
+test('装到孔上：回转件自己的中心孔也认（hub/f0）', () => {
+  // 以前 `{shape:"cylinder", dims:[60,40], hole:20}` 的 hole 被**静默丢弃**：
+  // 画出来是实心的、下游看不见这圈孔、写 place:{on:"hub/f0"} 报「没有这个孔」。
+  const result = normalize({
+    parts: [
+      { id: 'hub', shape: 'cylinder', dims: [60, 40], at: [0, 0, 0], hole: 20 },
+      { id: 'shaft', shape: 'cylinder', dims: [20, 100], place: { on: 'hub/f0' } },
+    ],
+  })
+  assert.equal(result.ok, true, result.ok ? '' : result.error.message)
+  const hub = result.board.parts[0]
+  assert.equal(hub.hole, 20, 'hole 写进零件就该存下来')
+  assert.ok(
+    hub.features.some((f) => f.dia === 20 && f.derived),
+    `hole 该落成一条推导出来的特征，否则下游一半看得见一半看不见：${JSON.stringify(hub.features)}`,
+  )
+
+  // ⚠ 这里**不能**断言「销在孔心上」。
+  //
+  // 圆柱是轴向件，和螺钉一样：它的内孔 `z` 取半高，也就是孔口在端面上。
+  // 所以 ∅20×100 的销插进 ∅60×40 的轮毂，销的中心会被放到**轮毂端面** (0,0,20)，
+  // 一端正伸进孔里、另一端露在外面 —— 这才是「插进去」的样子。
+  // 一开始我按「原点在中心的件就落在孔心」写，是把它当普通零件想当然了。
+  assert.deepEqual(result.board.parts[1].at, [0, 0, 20], `销该从端面插进去，实际 ${JSON.stringify(result.board.parts[1].at)}`)
+  assert.equal(inspectBoard(result.board).counts.errors, 0)
+})
+
+test('装到孔上：没有 feature 的原生内孔也认（轴承 / room）', () => {
+  // 这是 holeById 的第二条路径，和 hub/f0 **不是同一件事**，必须分开测：
+  //   cylinder/gear 写 hole:20 → normalize 派生出一条 derived 的 f0 feature
+  //                                 → place:{on:"hub/f0"} 走的是 feature 分支
+  //   bearing 的 dims:[外径,内径,宽] → 内孔记进 part.hole，**不派生 feature**
+  //                                 → 只有「原生 hole」那条兜底能认
+  //
+  // 第一版只测了 hub，于是把「原生 hole 分支」整个删掉，测试照样全绿（变异逃逸）。
+  const result = normalize({
+    parts: [
+      { id: 'brg', shape: 'bearing', dims: [60, 20, 16], at: [0, 0, 0] },
+      { id: 'shaft', shape: 'cylinder', dims: [20, 100], place: { on: 'brg/f0' } },
+    ],
+  })
+  assert.equal(result.ok, true, result.ok ? '' : result.error.message)
+  const brg = result.board.parts[0]
+  assert.equal(brg.hole, 20, '轴承内孔来自 dims[1]')
+  assert.deepEqual(brg.features, [], '轴承不该派生 feature——这才让这条测试有意义')
+  // 轴承宽 16，所以孔口在端面 z=+8；销从那里插进去。
+  assert.deepEqual(
+    result.board.parts[1].at,
+    [0, 0, 8],
+    `销该从轴承端面插进去，实际 ${JSON.stringify(result.board.parts[1].at)}`,
+  )
+  assert.equal(inspectBoard(result.board).counts.errors, 0)
+})
+
+test('hole 对所有轴向零件生效，狂值要被拒', () => {
+  // sleeve 不在这个列表里：它有**自己的**内孔派生规则（没写孔就按外径 55% 补一个），
+  // 那条规则比 `hole` 优先，所以 `{sleeve, hole:20}` 会被自己的规则覆盖成外径×0.55。
+  // 这不是 bug，是「轴套天生有孔」的既有约定；把 sleeve 混进来测只会测出那个约定。
+  for (const shape of ['cylinder', 'gear', 'rod']) {
+    const dims = shape === 'gear' ? [100, 20] : [60, 40]
+    const extra = shape === 'gear' ? { teeth: 30 } : {}
+    const part = normalize({ parts: [{ id: 'x', shape, dims, at: [0, 0, 0], hole: 20, ...extra }] }).board.parts[0]
+    assert.equal(part.hole, 20, `${shape} 的 hole 该被认下来，实际 ${part.hole}`)
+  }
+  // 但 sleeve 显式写了 hole，就该用写的，不能反过来被 55% 覆盖。
+  const sleeve = normalize({ parts: [{ id: 'x', shape: 'sleeve', dims: [40, 30], at: [0, 0, 0], hole: 20 }] }).board.parts[0]
+  assert.equal(sleeve.hole, 20, `显式写的 hole 不该被 55% 覆盖，实际 ${sleeve.hole}`)
+
+  // hole ≥ 外径 = 壁厚为零，那不是孔。要警告而不是静默接受。
+  const bad = normalize({ parts: [{ id: 'x', shape: 'cylinder', dims: [20, 40], at: [0, 0, 0], hole: 30 }] })
+  assert.equal(bad.board.parts[0].hole, undefined, '孔比外径还大，不该被当成孔')
+  assert.ok(
+    bad.warnings.some((w) => /hole/.test(w) && /外径/.test(w)),
+    `该警告：${JSON.stringify(bad.warnings)}`,
+  )
+})
+
+test('通孔的深度跟着板厚走，板加厚不能把它变成盲孔', () => {
+  // 这是一个老 bug：通孔存下来时带着 `depth: 板厚, through: true`，
+  // 下一版把板加厚（10 → 20），这个 10 被原样带下去，
+  //   depth(10) < 新板厚(20) − 0.5  →  through 被判成 false  →  变成盲孔
+  // 后果：一颗拧到底的 M6 螺钉和板**穿模 10mm**，而用户只改了一个尺寸、没动孔。
+  const first = normalize({
+    parts: [
+      { id: 'plate', shape: 'plate', dims: [120, 80, 10], at: [0, 0, 0], features: [{ kind: 'tap', spec: 'M6', at: [30, 20] }] },
+      { id: 'screw', shape: 'bolt', dims: [6, 20, 4], place: { on: 'plate/f0' } },
+    ],
+  }).board
+  assert.equal(first.parts[0].features[0].through, true)
+
+  const edited = applyEdits(first, { parts: [{ id: 'plate', dims: [120, 80, 20] }] })
+  const again = normalize(edited.spec)
+  assert.equal(again.ok, true, again.ok ? '' : again.error.message)
+  const tap = again.board.parts[0].features[0]
+  assert.equal(tap.through, true, `板加厚后通孔还是通孔，实际 through=${tap.through}`)
+  assert.equal(tap.depth, 20, `深度该跟着新板厚走，实际 depth=${tap.depth}`)
+  // 螺钉跟着孔口上移，且不穿模。
+  assert.deepEqual(again.board.parts[1].at, [30, 20, 10])
+  assert.equal(inspectBoard(again.board).counts.clash, 0, '加厚的板不该和拧到底的螺钉穿模')
+
+  // 但用户**显式**要的盲孔要留住。
+  const blind = normalize({
+    parts: [
+      { id: 'plate', shape: 'plate', dims: [120, 80, 20], at: [0, 0, 0], features: [{ kind: 'bore', dia: 8, at: [0, 0], depth: 6, through: false }] },
+    ],
+  }).board
+  assert.equal(blind.parts[0].features[0].through, false, '显式写的盲孔不能被改成通孔')
+  assert.equal(blind.parts[0].features[0].depth, 6)
+})
+}
 {
 function fastenSpec(extra) {
   return normalize({
