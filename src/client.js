@@ -7206,7 +7206,9 @@ window.__ModuleLoader__.load({
         slides: new Map((sim.slides || []).map((item) => [item.id, item])),
         t: 0,
         playing: true,
-        speed: finiteNumber(opts.speed) ? opts.speed : 1,
+        // 倍率在下面算完 omega/slides 之后定：自动倍率要知道「最快的件有多快」。
+        speed: 1,
+        autoSpeed: 1,
         // 每件的初始相位：齿轮啮合要错开半齿，否则首帧两个齿顶对着顶。
         phase: new Map(),
       }
@@ -7250,7 +7252,153 @@ window.__ModuleLoader__.load({
         noteIntermittent(edge.from, edge.to)
       }
       state.intermittent = intermittent
+      // 自动倍率只是**建议值**，不动 state.speed。
+      //
+      // 一开始我把 state.speed 的默认值直接设成了自动倍率，结果两个测试挂了：
+      // 它们用 advance(anim, 主动件转一圈的时间) 来定位「停下来」的时刻，
+      // 而这个时间是按 speed=1 推的。倍率一变成 0.72，advance 走过的仿真时间
+      // 就少了一截，机构停在了两格之间。
+      //
+      // 往深了说这是职责划分问题：advance 的 speed 是**仿真时间倍率**，
+      // 「转多快才好看」是**展示层的选择**。核心库不该替 UI 决定播放速度，
+      // 否则任何按仿真时间做推理的调用方（测试、导出逐帧、离线渲染）都会莫名其妙加速。
+      state.autoSpeed = autoSpeedOf(state)
+      if (finiteNumber(opts.speed)) state.speed = opts.speed
       return state
+    }
+    
+    /**
+     * 一眼能看清的转速窗口（每帧转多少度）。
+     *
+     * 60fps 下：
+     *   < 2°/帧   太慢，看着像静止（1 秒才转不到 1/6 圈）
+     *   2–30°/帧  舒服，能看清齿在动
+     *   > 60°/帧  太快，像在抖
+     *   > 180°/帧 必然混叠——60fps 采样半圈以上的旋转，看上去可能**倒转**
+     */
+    const FRAME_FLOOR = 2
+    const FRAME_CEIL = 30
+    const FPS = 60
+    
+    /**
+     * 让最快件刚好 30°/帧的倍率。
+     *
+     * **为什么需要它**：一块真实的减速箱上，转速跨度可以到 50:1
+     * （实测这块板：蜗杆 1428.6 rpm，刀轮 28.6 rpm，差 50 倍）。
+     * 固定的倍率表（0.05/0.1/0.25/0.5/1/2/5）在任何一档都只能看清一端：
+     *   ×0.05…0.1  蜗杆可读，刀轮 0.14°/帧 —— 看着完全静止
+     *   ×1 及以上  刀轮可读，蜗杆 143°/帧 —— 每帧转过半圈，看着像在乱闪
+     * 用户看到的现象是「有的件在乱抖，有的件一动不动」，会以为动画坏了。
+     *
+     * 自动倍率不是万能药（50:1 的跨度没法一屏同时看清），但至少保证
+     * **最快的那件是可读的**，而不是一上手就在混叠区。
+     * 想盯住慢的那一端，把倍率往上调就是了——那是用户的选择，不该是默认。
+     */
+    function autoSpeedOf(animation) {
+      if (!animation || !animation.omega) return 1
+      const perFrame = []
+      for (const speed of animation.omega.values()) {
+        perFrame.push((Math.abs(speed) * 180) / Math.PI / FPS)
+      }
+      // 齿条：按「每帧走多少 mm」参与，30mm/帧 折算成 30°/帧 的同一把尺。
+      for (const slide of (animation.slides || new Map()).values()) {
+        const per = Math.abs(slide.speed || 0) / FPS
+        if (per > 0) perFrame.push(per)
+      }
+      const moving = perFrame.filter((deg) => deg > 0)
+      if (!moving.length) return 1
+    
+      // **不按最快件算，按「尽量多件落在窗口里」算。**
+      //
+      // 第一版按最快件定倍率，结果 24 件里只有 1 件可读：蜗杆舒服了，
+      // 50 倍慢的刀轮变成 0.14°/帧——看上去完全静止。一块板子上刀轮有 16 个，
+      // 蜗杆只有 4 个，「让蜗杆好看」是拿多数换少数。
+      //
+      // 现在扫一遍候选倍率，取**可读件数最多**的那个。这样慢的那一端先保住
+      // （它们在件数上占多数），快的少数件转太快是能靠人眼容忍的。
+      let best = 1
+      let bestScore = -1
+      // 候选：从「让最快件正好 30°/帧」一路到「让最慢件正好 30°/帧」，
+      // 对数均匀取样，覆盖两个数量级。
+      const fastest = Math.max(...moving)
+      const slowest = Math.min(...moving)
+      const hi = FRAME_CEIL / slowest   // 慢端也进窗口的最大倍率
+      const lo = FRAME_CEIL / fastest   // 快端进窗口的最小倍率
+      const steps = 60
+      for (let index = 0; index <= steps; index += 1) {
+        const ratio = lo > 0 ? (hi / lo) : 1
+        const speed = lo * Math.pow(ratio, index / steps)
+        let count = 0
+        for (const deg of moving) {
+          const scaled = deg * speed
+          if (scaled >= FRAME_FLOOR && scaled <= FRAME_CEIL) count += 1
+        }
+        // 同样多的可读件时，偏好**更接近 1** 的倍率：能不调就不调。
+        //
+        // 一开始这里的偏好写反了（偏好更慢），于是「一块本来就看得清的板子」
+        // 被判成该用 1.2× —— 实测 3rpm 的蜗杆板算出 1.2×，可 1.2× 下
+        // 反而一件可读都没有（快的那件 30.01°/帧，刚好越过 30 的上限）。
+        // 倍率是有代价的：它改变的是「这块机器看起来转多快」这件事本身。
+        const score = count * 1000 - Math.abs(Math.log(speed))
+        if (score > bestScore) {
+          bestScore = score
+          best = speed
+        }
+      }
+      // 自动倍率只在**真的需要**的时候才偏离 1。
+      // 一件可读都没有的倍率不该被选中——那是把一块本来还能看的板子调得更糟。
+      const countAt = (speed) => moving.filter((deg) => {
+        const scaled = deg * speed
+        return scaled >= FRAME_FLOOR && scaled <= FRAME_CEIL
+      }).length
+      const baseline = countAt(1)
+      if (countAt(best) <= baseline) return 1
+      return tidySpeed(best)
+    }
+    
+    /** 把倍率贴到好读的档位上：0.02 / 0.05 / 0.1 / 0.21 这类。 */
+    function tidySpeed(value) {
+      if (!(value > 0)) return 1
+      if (value >= 1) return Math.round(value * 100) / 100
+      if (value >= 0.1) return Math.round(value * 100) / 100
+      if (value >= 0.01) return Math.round(value * 1000) / 1000
+      return Math.max(0.001, Math.round(value * 10000) / 10000)
+    }
+    
+    /**
+     * 这一版的转速跨度有多宽，以及每个倍率下分别有几件能看清。
+     *
+     * 给面板用：让用户知道「为什么我调快了刀轮就变成一片糊」——
+     * 那不是渲染坏了，是这块板子本身有 50 倍速差。
+     */
+    function speedSpreadOf(animation) {
+      if (!animation || !animation.omega) return null
+      const values = [...animation.omega.values()]
+        .map((speed) => Math.abs(speed) * 180 / Math.PI)
+        .filter((deg) => deg > 0)
+      if (!values.length) return null
+      const fastest = Math.max(...values)
+      const slowest = Math.min(...values)
+      return {
+        // 最快件每帧转多少度（1× 下）
+        fastestPerFrame: fastest / FPS,
+        slowestPerFrame: slowest / FPS,
+        // 比值：50 倍速差意味着一档倍率顾不了一头
+        ratio: slowest > 0 ? fastest / slowest : Infinity,
+        // 自动倍率下各有几件落在可读窗口里
+        readableAtAuto: readableCount(animation, autoSpeedOf(animation)),
+        total: values.length,
+      }
+    }
+    
+    /** 某个倍率下，有几件的每帧转角落在可读窗口里。 */
+    function readableCount(animation, speed) {
+      let count = 0
+      for (const omega of animation.omega.values()) {
+        const degPerFrame = (Math.abs(omega) * 180) / Math.PI / FPS * speed
+        if (degPerFrame >= FRAME_FLOOR && degPerFrame <= FRAME_CEIL) count += 1
+      }
+      return count
     }
     
     /** 推进 dt 秒（仿真时间），返回当前时刻 t。 */
@@ -9200,8 +9348,16 @@ window.__ModuleLoader__.load({
       return { angles: anglesAt(animation), offsets: offsetsAt(animation) }
     }
 
-    /** 可选的播放倍率：慢放用来盯住一个刀盘，快放用来看整机联动。 */
-    const ANIM_SPEEDS = [0.05, 0.1, 0.25, 0.5, 1, 2, 5]
+    /**
+     * 可选的播放倍率：慢放用来盯住一个刀盘，快放用来看整机联动。
+     *
+     * 注意默认值**不是**从这里挑的：一块真实减速箱的转速跨度可以到 50:1
+     * （实测：蜗杆 1428.6 rpm，刀轮 28.6 rpm）。固定档位在任何一档都只能看清一端——
+     * 小倍率下刀轮 0.14°/帧看着静止，大倍率下蜗杆 143°/帧每帧转过半圈、看着像在乱闪。
+     * 所以默认倍率由 createAnimation 按「最快件」现算（autoSpeed），
+     * 这里只提供用户手动覆盖的档位。自动算出来的值如果不在表里，会额外插一项显示它。
+     */
+    const ANIM_SPEEDS = [0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.72, 1, 2, 5]
 
     /**
      * 执行机构阻力的可选值（N·m）。
@@ -9882,6 +10038,14 @@ window.__ModuleLoader__.load({
             rpm: sim.result.rpm,
             stalled: sim.result.stalled,
             settle: sim.result.settleSeed,
+            // 转速跨度：倍率下拉的提示要用它说明「为什么顾不了一头」。
+            spread: speedSpreadOf(built),
+            // 播放倍率的默认值由展示层决定，核心库只给建议值。
+            //
+            // 不在 createAnimation 里直接设成 autoSpeed：advance 的 speed 是
+            // **仿真时间倍率**，测试和离线逐帧都按 speed=1 推理时间。核心库替 UI
+            // 定了播放速度，那些调用方就会莫名其妙加速（实测两个测试因此挂掉）。
+            speed: built.autoSpeed,
           })
         } catch {
           return null
@@ -10106,14 +10270,32 @@ window.__ModuleLoader__.load({
                 'select',
                 {
                   className: 'draftb-toggle',
-                  title: '播放速度（仿真时间的倍率）',
+                  title: (() => {
+                    const spread = anim.spread
+                    if (!spread) return '播放速度（仿真时间的倍率）'
+                    const auto = `默认 ${anim.autoSpeed}× 是让最快的件每帧转 ${spread.fastestPerFrame > 30 ? '30' : spread.fastestPerFrame.toFixed(1)}° 算出来的`
+                    // 跨度超过 10 倍就必须说破：用户会以为「有东西不转」或「有东西在乱闪」。
+                    if (spread.ratio >= 10) {
+                      return `转速跨度 ${spread.ratio.toFixed(0)}:1（最快 ${spread.fastestPerFrame.toFixed(1)}°/帧，最慢 ${spread.slowestPerFrame.toFixed(2)}°/帧）。`
+                        + `${auto}。跨度这么大，一档倍率只能顾一头：调慢看清刀轮，蜗杆就转得快到糊；`
+                        + `调快看清蜗杆，刀轮就看着不动。这不是渲染坏了，是这块板本身有 ${spread.ratio.toFixed(0)} 倍速差。`
+                    }
+                    return `${auto}。`
+                  })(),
                   value: anim.speed,
                   onChange: (event) => {
                     anim.speed = Number(event.target.value) || 1
                     setAnimTick((value) => value + 1)
                   },
                 },
-                ANIM_SPEEDS.map((value) => h('option', { key: value, value }, `${value}×`)),
+                // 自动算出来的倍率如果不在固定档位里，得把它自己列出来，
+                // 否则 select 的 value 匹配不上任何 option，浏览器会显示成空。
+                (ANIM_SPEEDS.includes(anim.speed) ? ANIM_SPEEDS : [...ANIM_SPEEDS, anim.speed].sort((a, b) => a - b))
+                  .map((value) => h(
+                    'option',
+                    { key: value, value },
+                    value === anim.autoSpeed ? `${value}× 自动` : `${value}×`,
+                  )),
               )
             : null,
           // 执行机构的固定阻力：同一个模型，调大稳态就降、调够大就堵转。

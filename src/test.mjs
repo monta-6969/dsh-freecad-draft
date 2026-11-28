@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, hideRoles, partClasses, shapeLabel } from './core.js'
+import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, hideRoles, partClasses, shapeLabel } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText } from './host.js'
 import { boardToStep, boardToStl, exportBoard, tessellatePart, triangulateFace, volumeOfTriangles } from './export.js'
 import { assess, assessText, stageOf, STAGES } from './assess.js'
@@ -5131,6 +5131,161 @@ test('动画：暂停就不走，倍率线性', () => {
   anim.speed = 2
   advance(anim, 1)
   assert.equal(anim.t, 2, '2 倍速走 1 秒 = 仿真时间 2 秒')
+})
+
+test('动画：核心库不替 UI 决定播放速度', () => {
+  // 这条守的是本轮的回归：我一度把 state.speed 的默认值直接设成自动倍率，
+  // 于是「按仿真时间推理」的调用方全被莫名其妙加速——两个已有测试当场挂掉
+  // （它们用 advance(anim, 主动件转一圈的时间) 去定位槽轮停住的时刻，
+  //   倍率变成 0.72 之后走过的仿真时间少了一截，机构停在两格之间）。
+  //
+  // 职责划分：advance 的 speed 是**仿真时间倍率**，不该被「怎么播才好看」污染。
+  // autoSpeed 只是给展示层的一个建议值。
+  const anim = createAnimation(animBoard(), { motor: 'motor', duration: 1 })
+  assert.equal(anim.speed, 1, '不传 speed 时必须是 1，不能偷偷变成自动倍率')
+  assert.equal(typeof anim.autoSpeed, 'number')
+  assert.ok(anim.autoSpeed > 0, `autoSpeed 该是个正数，实际 ${anim.autoSpeed}`)
+})
+
+test('动画：自动倍率让最多的件落在可读窗口里，而不是只顾最快那件', () => {
+  // 真板上的实测：蜗杆 1428.6 rpm、刀轮 28.6 rpm，差 50 倍；
+  // 板上有 8 根蜗杆、16 个刀轮——**慢的占多数**。
+  //   按最快件算倍率 → 蜗杆舒服了，16 个刀轮变成 0.14°/帧，看着完全静止
+  //   按「可读件数最多」算 → 慢的那一端保住了
+  // 「让蜗杆好看」是拿多数换少数，所以判据必须是可读件数。
+  //
+  // 素材必须**多件慢、少件快**，否则两种算法分不出来：
+  // 只有 2 件时，「按最快件」算出 1/2 可读，「按件数最多」也是 1/2——测不出区别。
+  // 这块板照真板的比例搭：1 根快蜗杆 + 6 个慢蜗轮（蜗杆 1422 rpm，蜗轮 35.6 rpm）。
+  //   按最快件 → ×0.21，只有 1/7 可读（蜗轮全变成 0.7°/帧，看着静止）
+  //   按件数最多 → ×1，6/7 可读
+  const parts = [{ id: 'w', shape: 'worm', dims: [14, 180], at: [0, 0, 0], spin: 1440 }]
+  const links = []
+  for (let index = 0; index < 6; index += 1) {
+    parts.push({ id: `t${index}`, shape: 'gear', dims: [80, 10], teeth: 40, at: [0, 32, -50 + index * 20] })
+    links.push({ a: 'w', b: `t${index}`, kind: 'worm', mech: true })
+  }
+  const anim = createAnimation(build({ parts, links }).board, { duration: 1 })
+  assert.equal(anim.omega.size, 7, `该是 1 蜗杆 + 6 蜗轮，实际 ${anim.omega.size} 件`)
+  const spread = speedSpreadOf(anim)
+  assert.ok(spread, '该能算出转速跨度')
+  assert.ok(spread.ratio > 1, '蜗杆比蜗轮快，跨度该大于 1')
+
+  // 核心判据：自动倍率**不比「按最快件算」差**。
+  //
+  // 这条守的是第一版的做法（按最快件定倍率）。它在真板上只让 1/24 可读：
+  // 蜗杆舒服了，16 个刀轮全变成 0.14°/帧、看着完全静止。
+  // 「让蜗杆好看」是拿多数换少数。
+  const fastestPerFrame = spread.fastestPerFrame
+  const naiveSpeed = 30 / fastestPerFrame
+  const readableAt = (speed) => {
+    let count = 0
+    for (const omega of anim.omega.values()) {
+      const degPerFrame = (Math.abs(omega) * 180) / Math.PI / 60 * speed
+      if (degPerFrame >= 2 && degPerFrame <= 30) count += 1
+    }
+    return count
+  }
+  const autoReadable = readableAt(anim.autoSpeed)
+  const naiveReadable = readableAt(naiveSpeed)
+  assert.ok(
+    autoReadable >= naiveReadable,
+    `自动倍率 ${anim.autoSpeed}× 只有 ${autoReadable} 件可读，`
+    + `还不如「按最快件」的 ${naiveSpeed.toFixed(3)}×（${naiveReadable} 件）——说明只看了最快那件`,
+  )
+  // 至少要有一件可读，否则「自动」等于把画面调糊了。
+  assert.ok(autoReadable > 0, `自动倍率下一件可读的都没有（autoSpeed=${anim.autoSpeed}）`)
+  assert.ok(anim.autoSpeed > 0, `autoSpeed 该是正数，实际 ${anim.autoSpeed}`)
+
+  // **下限必须是 2°/帧，不能放宽。**
+  //
+  // 这是另一个逃逸过的变异：把 FRAME_FLOOR 从 2 改成 0.001，所有测试都还是绿的。
+  // 因为放宽下限之后，「慢到静止的件」也被算成可读，可读件数只多不少，
+  // 而「不比按最快件差」那条判据反而更容易满足——bug 变得更「合理」了。
+  //
+  // 真正的后果是倍率选错：这块板在 2°/帧的下限下选 1×（6/7 可读），
+  // 放宽到 0.001 之后会选 ×0.211（7/7「可读」）——但那 7/7 里有 1 件是静止的。
+  // 所以直接盯住「自动倍率下最慢的件不能静止」。
+  const slowestPerFrame = spread.slowestPerFrame * anim.autoSpeed
+  assert.ok(
+    slowestPerFrame >= 1,
+    `自动倍率 ${anim.autoSpeed}× 下最慢的件只有 ${slowestPerFrame.toFixed(3)}°/帧，`
+    + `那是静止——可读下限被放宽了（应为 2°/帧）`,
+  )
+})
+
+test('动画：自动倍率只在真的更好时才偏离 1×', () => {
+  // 反过来的一条：如果 1× 已经是最好，就不许动。
+  // 一块几乎全是慢件的板子用 1× 就能看清，调它是帮倒忙。
+  const b = build({
+    parts: [{ id: 'a', shape: 'gear', dims: [100, 20], teeth: 40, at: [0, 0, 0], spin: 30 }],
+  }).board
+  const anim = createAnimation(b, { duration: 1 })
+  const spread = speedSpreadOf(anim)
+  assert.ok(spread.fastestPerFrame > 2 && spread.fastestPerFrame < 30,
+    `这块板 1× 下就该清楚，实际 ${spread.fastestPerFrame}°/帧`)
+  assert.equal(anim.autoSpeed, 1, `1× 已经够好，不该调成 ${anim.autoSpeed}×`)
+})
+
+test('动画：可读窗口的两端都必须真的在起作用', () => {
+  // 这条守的是「窗口常量被悄悄放宽」——放宽任何一个方向，
+  // autoSpeedOf 的判据就废了，可结果往往**看不出变化**（还是返回 1），
+  // 于是变异逃逸。所以要直接测窗口本身，而不是只测它的后果。
+  //
+  // 一块 1:100 速差的板子：慢件和快件不可能同时进窗口。
+  // 如果窗口被放宽到 180°/帧，快件也被判成「可读」；
+  // 如果窗口下限被降到近 0，慢到静止的件也被判成「可读」。
+  const wide = build({
+    parts: [
+      { id: 'fast', shape: 'worm', dims: [14, 180], at: [0, 0, 0], spin: 3000 },
+      { id: 'slow', shape: 'gear', dims: [200, 12], teeth: 80, at: [0, 32, 0] },
+    ],
+    links: [{ a: 'fast', b: 'slow', kind: 'worm', mech: true }],
+  }).board
+  const anim = createAnimation(wide, { duration: 1 })
+  const spread = speedSpreadOf(anim)
+  assert.ok(spread, '该能算跨度')
+
+  // 1× 下快件每帧转的度数是实打实的，必须远大于 30。
+  assert.ok(
+    spread.fastestPerFrame > 60,
+    `这块板的快件 1× 下该远快于可读上限，实际 ${spread.fastestPerFrame}°/帧——测试素材不够极端`,
+  )
+  // 可读件数不可能等于总件数：两端不可能兼顾。
+  assert.ok(
+    spread.readableAtAuto < spread.total,
+    `1:100 的板子不可能每件都可读，却报了 ${spread.readableAtAuto}/${spread.total}——窗口被放宽了`,
+  )
+  // 慢件在自动倍率下应该真的可读（下限有效），否则「保住多数」是空话。
+  const auto = anim.autoSpeed
+  const slowOmega = Math.abs(anim.omega.get('slow'))
+  const slowPerFrame = slowOmega * 180 / Math.PI / 60 * auto
+  assert.ok(
+    slowPerFrame >= 1.5,
+    `自动倍率 ${auto}× 下慢件只有 ${slowPerFrame.toFixed(3)}°/帧，几乎静止——可读下限没起作用`,
+  )
+})
+
+test('动画：慢板子不该被强行加速', () => {
+  // 自动倍率只解决「太快看不清」，不能反过来把慢的板子加速——
+  // 一块本来就看得很清楚的板子被加速，就是凭空改变它给人的印象。
+  //
+  // 注意这里用的是 3 rpm 的蜗杆：小齿轮不能拿来当慢板子。
+  // 第一版这个测试写的是 `gear spin:6` + 30:15 的一对齿轮，结果 6 rpm
+  // 被增速到 267 rpm 和 534 rpm（小齿轮转得更快），自动倍率算出 0.56×，
+  // 测试自己反而成了「这块并不慢」的证据。
+  const slow = build({
+    parts: [
+      { id: 'w', shape: 'worm', dims: [14, 180], at: [0, 0, 0], spin: 3 },
+      { id: 'g', shape: 'gear', dims: [50, 12], teeth: 20, at: [0, 32, 0] },
+    ],
+    links: [{ a: 'w', b: 'g', kind: 'worm', mech: true }],
+  }).board
+  const anim = createAnimation(slow, { duration: 1 })
+  // 先确认这块板真的慢：最快件每帧转不到 30°。
+  const spread = speedSpreadOf(anim)
+  assert.ok(spread.fastestPerFrame < 30, `这块板该是慢的，最快件 ${spread.fastestPerFrame}°/帧`)
+  assert.equal(anim.autoSpeed, 1, `看得清的板子不该自动加速，实际 ${anim.autoSpeed}×`)
 })
 
 test('动画：帧描述里有会动的和没被带起来的', () => {
