@@ -7125,22 +7125,21 @@ test('自评：基准件不该被指责「还没声明装在哪」', () => {
     ],
   })
   // 台面悬在 z=60，投影盖住了两根立柱——只看「盖住几件」它会被误当成地基，
-  // 于是 deck 会被排除在「没装」之外，提示转而去点名那两根立柱。
+  // 于是 deck 被排除在「没装」之外，地基反而算成了悬空的台面。
   // 「必须在最低处」那条闸门就是为它设的：地基得在地面上，不能浮在半空。
-  // 断言只说「不许把 deck 当地基」，不指定点名哪根立柱——它们地位相同。
-  assert.doesNotMatch(
-    assess(floatingDeck).next,
-    /deck/,
-    `台面悬在半空，不能算地基（它是真正没装的那件之一）：${assess(floatingDeck).next}`,
-  )
+  //
+  // ⚠ 断言必须看 reasons 里的**基准件 id**，不能看 next 里的件名。
+  // next 报的是「第一个悬空的件」，而三件全悬空时它恒定是 post2——
+  // 地基从 post1 换成 deck，next 一个字都不变，只看 next 的测试杀不掉这个变异体。
   assert.match(
-    assess(floatingDeck).next,
-    /post1|post2/,
-    `台面不是地基，那地基就只能是立柱：${assess(floatingDeck).next}`,
+    assess(floatingDeck).reasons.join(' '),
+    /基准件 post1/,
+    `地基该是立柱，不是悬空的台面：${assess(floatingDeck).reasons.join(' / ')}`,
   )
 
-  // 第二条闸门：地基得**盖住别人**。一个谁也不托的小底座不算地基，
-  // 否则它会白白把「第一件没装」的提示让给它自己。
+  // 第二条闸门：地基得**盖住别人**。一个谁也不托的小底座不算地基——
+  // 去掉这条，far1 会因为「在最低的三件里排第一」而当上地基，
+  // 于是提示去点名 far2，把真正该先说的 base 放过。
   const lonelyBase = board({
     parts: [
       { id: 'base', label: '底板', shape: 'box', dims: [20, 20, 4], at: [0, 0, 0] },
@@ -7149,10 +7148,11 @@ test('自评：基准件不该被指责「还没声明装在哪」', () => {
     ],
   })
   assert.match(
-    assess(lonelyBase).next,
-    /base/,
-    `谁也不托的小底座不是地基，该照常点名它：${assess(lonelyBase).next}`,
+    assess(lonelyBase).reasons.join(' '),
+    /基准件 无/,
+    `谁也不托的小底座不是地基，这一族里根本没有地基：${assess(lonelyBase).reasons.join(' / ')}`,
   )
+  assert.match(assess(lonelyBase).next, /base/, `没有地基时该照常点名第一件：${assess(lonelyBase).next}`)
 
   // 第三条：都贴在最低处时，**取盖得最多的那个**。大底板盖住 3 件，
   // 小托板只盖住 1 件，地基该是大底板。
