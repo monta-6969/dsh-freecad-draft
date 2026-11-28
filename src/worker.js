@@ -4393,10 +4393,33 @@ function helixPath(radius, length, pitch, offset) {
   return points
 }
 
-function screwMesh(diameter, length, starts) {
+/**
+ * 机螺钉 / 丝杆。
+ *
+ * 原理模式：芯杆 + 绕在表面的螺旋管，一眼看出「这是螺纹件，不是光杆」。
+ * 真实模式：换成 threadedShaftMesh 那套 60° 三角牙，螺距取标准粗牙——
+ *           ⌀10 就是 1.5 的螺距（60mm 上 40 圈），而不是原来那个
+ *           `直径×0.5` 的粗估（⌀10 给 7.5，60mm 只有 8 圈，看着像绕了几道铁丝）。
+ *
+ * 以前这里根本不看 detail：两种模式逐字节相同，而「螺丝和螺纹孔一模一样于现实」
+ * 正是目标里点名要的东西。
+ */
+function screwMesh(diameter, length, starts, detail) {
   const radius = diameter / 2
-  const body = cylinderMesh(diameter, length, 0)
   const threads = Math.max(1, starts || 1)
+  if (detail === 'real') {
+    const body = threadedShaftMesh(diameter, length, threadPitchOf(diameter))
+    if (threads === 1) return body
+    // 多头丝杆：芯杆上再绕 (threads-1) 道起始角错开的牙。
+    const parts = [body]
+    const pitch = threadPitchOf(diameter) * threads
+    const ridge = Math.max(0.7, diameter * 0.08)
+    for (let index = 1; index < threads; index += 1) {
+      parts.push(sweepTube(helixPath(radius, length, pitch, (index / threads) * Math.PI * 2), ridge, 6))
+    }
+    return mergeMesh.apply(null, parts)
+  }
+  const body = cylinderMesh(diameter, length, 0)
   const pitch = Math.max(diameter * 0.5, length / Math.max(2, Math.round(length / (diameter * 0.8))))
   const ridge = Math.max(0.7, diameter * 0.08)
   const parts = [body]
@@ -4552,7 +4575,7 @@ function localMesh(part) {
       return prismMesh(linkProfile(dims[0], dims[1]), dims[2], holes)
     }
     case 'screw':
-      return screwMesh(dims[0], dims[1], 1)
+      return screwMesh(dims[0], dims[1], 1, part.detail)
     case 'worm':
       return wormMesh(dims[0], dims[1], part.starts || 1)
     case 'spring':
@@ -4645,46 +4668,21 @@ function threadPitchOf(dia) {
 function threadedShaftMesh(dia, length, pitch) {
   const rMajor = Math.max(0.6, dia / 2)
   const p = Math.max(0.2, pitch)
-  const rMinor = Math.max(0.3, rMajor - 0.6134 * p) // 60° 牙型：牙高 = 0.6134p
+  // 60° 牙型：牙高 = 0.6134·p。M10×1.5 → 牙顶 ⌀10、牙根 ⌀8.16。
+  const rMinor = Math.max(0.3, rMajor - 0.6134 * p)
+  // 牙脊走在中径上、半径正好是「到牙顶的距离」——于是这根管子**一头贴着牙根、
+  // 一头顶着牙顶**，绕起来就是一条真正的 60° 三角牙，而不是一条飘在旁边的带子。
   const rPitch = (rMajor + rMinor) / 2
-  const turns = Math.max(1, length / p)
-  const perTurn = 10
-  const steps = Math.max(8, Math.min(720, Math.ceil(turns * perTurn)))
-  const mesh = createMesh()
-
-  // 牙型半径按「一圈里的位置」取：内径 → 中径 → 外径。
-  const radiusAt = (t) => {
-    const f = ((t % 1) + 1) % 1
-    if (f < 1 / 3) return rMinor
-    if (f < 2 / 3) return rPitch
-    return rMajor
-  }
-
-  let previous = null
-  for (let index = 0; index <= steps; index += 1) {
-    const t = (index / steps) * turns
-    const angle = t * Math.PI * 2
-    const radius = radiusAt(t)
-    const z = -length / 2 + (index / steps) * length
-    const outer = [Math.cos(angle) * radius, Math.sin(angle) * radius, z]
-    // 芯轴上跟它同高、同角度的那一点：牙根。
-    const angleLen = Math.hypot(outer[0], outer[1]) || 1
-    const root = [outer[0] * (rMinor / angleLen), outer[1] * (rMinor / angleLen), z]
-    const outIdx = mesh.addPoint(outer)
-    const rootIdx = mesh.addPoint(root)
-    if (previous) {
-      // 牙面：上一段的外点 → 这一段的外点 → 这一段的根 → 上一段的根。
-      mesh.addFace([previous.out, outIdx, rootIdx, previous.root])
-    }
-    previous = { out: outIdx, root: rootIdx }
-  }
-
-  // 两头封口，不然从孔里看进去是空心的。
-  const capBottom = mesh.addLoop(circleLoop(0, 0, -length / 2, rMinor, HOLE_SEGMENTS))
-  mesh.addFace(capBottom.slice().reverse())
-  const capTop = mesh.addLoop(circleLoop(0, 0, length / 2, rMinor, HOLE_SEGMENTS))
-  mesh.addFace(capTop.slice())
-  return mesh
+  const ridge = Math.max(0.15, (rMajor - rMinor) / 2)
+  // 芯杆：牙根以下实心。它和牙脊管在 rMinor 处相接，两头自带端面。
+  const core = cylinderMesh(rMinor * 2, length, 0)
+  // 牙脊管的两头要缩进来一个 ridge：扫掠管在每个路径点上都长出一个半径 ridge
+  // 的截面，路径直接跑满全长的话，端头会各鼓出 ridge 那么一截（实测 ⌀8 螺栓
+  // 底部超出 0.332mm，包络 30 → 30.33，两种模式的包络就对不上了）。
+  // 缩进去之后螺纹刚好收在零件端面以内，包络不受显示模式影响。
+  const span = Math.max(1e-3, length - ridge * 2)
+  const ridgeTube = sweepTube(helixPath(rPitch, span, p, 0), ridge, 6)
+  return mergeMesh(core, ridgeTube)
 }
 
 /** 内六角圆柱头的头径（ISO 4762 近似：1.5d）；盘头/沉头靠 features 再说。 */

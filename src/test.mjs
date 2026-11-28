@@ -380,6 +380,51 @@ test('显示模式：原理 / 真实两档，只改几何细节', () => {
   const zs = tapReal.verts.map((v) => v[2])
   assert.ok(Math.abs(Math.min(...zs) + 6) < 0.01, `孔壁不许超出底面（${Math.min(...zs)}）`)
   assert.ok(Math.abs(Math.max(...zs) - 6) < 0.01, `孔壁不许超出顶面（${Math.max(...zs)}）`)
+
+  // 7) 螺杆（screw）也要有真螺纹。
+  //    以前 screwMesh 根本不看 detail：两种模式一模一样，而且螺距是按
+  //    `直径×0.5` 粗估的（⌀10 给 7.5，60mm 上只绕 8 圈），渲染出来是
+  //    「一根光杆串着几道松垮的环」，完全不像螺钉。
+  const screwOf = (detail) =>
+    compileBoard(ok({ parts: [{ id: 's', shape: 'screw', dims: [10, 60], at: [0, 0, 0], detail }] })).parts[0]
+  const screwPlain = screwOf('principle')
+  const screwReal = screwOf('real')
+  assert.notEqual(
+    screwReal.faces.length,
+    screwPlain.faces.length,
+    '真实模式的螺杆该和原理模式长得不一样',
+  )
+  // 真实螺纹必须在牙顶以内、沿轴向不许超出零件长度。
+  const screwZ = screwReal.verts.map((v) => v[2])
+  assert.ok(Math.abs(Math.min(...screwZ) + 30) < 0.01, `螺杆底部超出（${Math.min(...screwZ)}）`)
+  assert.ok(Math.abs(Math.max(...screwZ) - 30) < 0.01, `螺杆顶部超出（${Math.max(...screwZ)}）`)
+  const screwR = Math.max(...screwReal.verts.map((v) => Math.hypot(v[0], v[1])))
+  assert.ok(screwR <= 5.001, `螺纹不许超出牙顶 ⌀10（实测 r=${screwR}）`)
+
+  // 8) 真实模式必须是**实心**的：芯杆得在，不能只剩一圈壳。
+  //    用「体积 / 理想实心圆柱」来判——以前这条是 0.67，因为螺纹带几乎不占体积，
+  //    中间那根杆是空的，渲染时像一根弹簧。
+  const signedVolume = (piece) => {
+    let total = 0
+    for (const face of piece.faces) {
+      const vs = face.indices.map((i) => piece.verts[i])
+      for (let k = 1; k + 1 < vs.length; k += 1) {
+        const a = vs[0]
+        const b = vs[k]
+        const c = vs[k + 1]
+        total +=
+          (a[0] * (b[1] * c[2] - b[2] * c[1]) -
+            a[1] * (b[0] * c[2] - b[2] * c[0]) +
+            a[2] * (b[0] * c[1] - b[1] * c[0])) /
+          6
+      }
+    }
+    return total
+  }
+  const solidVolume = Math.PI * 5 * 5 * 60
+  const ratio = signedVolume(screwReal) / solidVolume
+  assert.ok(ratio > 0.75, `真实螺杆该是实心的（体积比 ${ratio.toFixed(2)}，太空心说明芯杆丢了）`)
+  assert.ok(ratio < 1.15, `真实螺杆不该比外接圆柱还大（体积比 ${ratio.toFixed(2)}）`)
 })
 
 test('新形状都有中文名，分类面板上不会显示英文 key', () => {
