@@ -35,6 +35,7 @@ import {
 } from './host.js'
 import {
   applyEdits,
+  decodeMeshFile,
   inspectBoard,
   LEVEL_LABEL,
   normalize,
@@ -46,7 +47,7 @@ import {
   simulate,
   summarize,
 } from './core.js'
-import { exportBoard } from './export.js'
+import { exportBoard, EXPORT_KEYS, EXPORT_FORMATS } from './export.js'
 
 export const name = 'draft-tools'
 // 只硬依赖 tools。subagents 用 ctx.get 按需取：没有它照样画草稿，只是没法把子代理
@@ -358,15 +359,30 @@ const DRAFT_DESCRIPTION = [
 ].join('')
 
 const EXPORT_DESCRIPTION = [
-  '把这块草稿导出成 CAD 能打开的文件：step（默认，装配 + 颜色 + 逐件分产品）或 stl（三角汤兜底）。',
+  '把这块草稿导出成别的软件能打开的文件。**格式按用途选**：',
+  'step（默认）= 装配树 + 逐件产品 + 逐件颜色 + AP242 网格实体，SolidWorks / NX / Creo 直接读；',
+  'obj = 按件分段 + 材质色（会同时写一个 .mtl，少了它打开就是一片默认灰），网格编辑器和大多数 DCC 都认；',
+  '3mf = 打印主流格式，一件一个 object（**不支持颜色**，这是 3MF 核心规范的限制）；',
+  'ply = 带顶点色，点云/扫描/研究工具通用；',
+  'stl = 三角汤，只有三角面，没有装配没有颜色。',
   '**这是草稿的最后一站**：画到「检查干净了」再导，不要拿它当看图的替代。',
   '**导出的是什么，说清楚**：草稿本来就是一层面片——齿形是折线挤出来的、螺纹是螺旋带绕上去的。',
   '所以导出的 STEP 是 AP242 的**网格实体**（TESSELLATED_SOLID），SolidWorks / NX / Creo 都能读成多面体零件，',
   '但不是能重编特征树的原生实体。要改尺寸回草稿改：草稿才是源，导出的文件是快照。',
-  '**装配是分开的**：每件一个产品，按板上的 id 命名，颜色逐件带过去，所以在 CAD 里是一棵装配树而不是一坨实体。',
+  '**所有格式共用同一份三角化**：同一次导出，STEP 和 OBJ 的三角面数是一样的，不会各算一套。',
   '位置已经烘进顶点（草稿坐标就是装配坐标），零件之间不会互相错位。',
-  'STL 没有装配、没有颜色、没有单位：只适合打印/切片/快速看形状，要用它当交付物之前先想清楚。',
   '导出是只读的，不改板、不加版本。落地在 drafts/exports/，路径会回在摘要里。',
+].join('')
+
+const IMPORT_DESCRIPTION = [
+  '把一个 3D 文件读成草稿零件：STL / OBJ / GLB / glTF / 3MF / PLY 都认。',
+  '**读进来的东西就是一件普通零件**（shape:"mesh"）：能摆、能贴、能进干涉检查、能再导出。',
+  'dim_src 不给时按文件自己的单位当毫米；给了 scale 就整体缩放（比如 inch 的模型给 25.4）。',
+  '**一件文件可以有很多件**（OBJ 的 o 段、GLB 的节点），每件各占一个零件位。',
+  '读进来是一条**只读检查**：返回零件的摘要和包围盒，不会自动写进板里——',
+  '要写进去，把 parts 交给 draft 的 parts 字段（或者用 draft 的 append）。',
+  '用法：先 import 看一眼（件数、尺寸、包围盒对不对），对了再拼进板子。',
+  '读错了直接报错，不会静默给一个空盒子——空盒子比报错难查得多。',
 ].join('')
 
 const PEEK_DESCRIPTION = [
@@ -635,6 +651,19 @@ export function apply(ctx, rawConfig) {
               },
               label: { type: 'string', description: '列表里显示的名字。' },
               desc: { type: 'string', description: '一句话说它是什么（如「电机轴上的小齿轮」）。写「齿轮」「带轮」这类词时，通用形状会自动变成机构外形。' },
+              mesh: {
+                type: 'object',
+                description:
+                  '外部网格（shape 会自动变成 "mesh"）：从 STL/OBJ/GLB/3MF 读进来的一件东西。'
+                  + '写 {verts:[[x,y,z],…], faces:[{indices:[i,j,k]},…]}；dims 不用给，会按包围盒量出来。'
+                  + '一般不用手写——用 draft_import 读文件，它会把整块板（含 mesh）交回来。',
+                properties: {
+                  verts: { type: 'array', items: { type: 'array', items: { type: 'number' } } },
+                  faces: { type: 'array', items: { type: 'object' } },
+                },
+                required: ['verts', 'faces'],
+                additionalProperties: false,
+              },
               shape: { type: 'string', enum: SHAPE_ENUM, description: '形状。机构形态：gear 直齿轮 / helical 斜齿轮 / herringbone 人字齿轮 / bevel 锥齿轮 / sprocket 链轮 / pulley 带轮 / worm 蜗杆 / screw 丝杠 / ratchet 棘轮 / geneva 槽轮 / cam 凸轮 / rack 齿条 / link 连杆 / spring 弹簧 / bearing 轴承 / sleeve 轴套。' },
               teeth: { type: 'number', description: '齿数（gear/helical/herringbone/bevel/sprocket/rack/ratchet）；不给按直径估一个。可以写算式引用 params。' },
               module: { type: 'number', description: '模数（齿轮）：给了它和 teeth 就按 d=m·z 算分度圆直径，dims[0] 可以省。' },
@@ -1252,8 +1281,10 @@ export function apply(ctx, rawConfig) {
       properties: {
         format: {
           type: 'string',
-          enum: ['step', 'stl'],
-          description: 'step（默认，带装配与颜色，SolidWorks/NX/Creo 可读）或 stl（三角汤，兜底用）。',
+          enum: EXPORT_KEYS,
+          description:
+            'step（默认，装配+颜色，SolidWorks/NX/Creo 读）、obj（按件分段+材质色，附 .mtl）、'
+            + '3mf（打印用，一件一个 object，无颜色）、ply（带顶点色）、stl（三角汤，只有形状）。',
         },
         dir: { type: 'string', description: '导出到哪个目录；不给就落在工作区 drafts/exports/。' },
         name: { type: 'string', description: '文件名（不含扩展名）；不给按板标题起。' },
@@ -1287,7 +1318,16 @@ export function apply(ctx, rawConfig) {
         const target = await boardOf(exec)
         const board = await readBoard(target.dir)
         if (!board) return errorValue({ code: 'DRAFT_EMPTY', message: '这块板还是空的，没东西可导出。' })
-        const format = args && args.format === 'stl' ? 'stl' : 'step'
+        // 格式原样传下去：exportBoard 会自己校验，写错名字就在那儿报错。
+        // 这里**不要**再兜一个默认值——两处各写一份默认，迟早会不一致。
+        const format = args && typeof args.format === 'string' && args.format.trim() ? args.format.trim().toLowerCase() : 'step'
+        const spec = EXPORT_FORMATS.find((entry) => entry.key === format)
+        if (!spec) {
+          return errorValue({
+            code: 'DRAFT_EXPORT',
+            message: `不支持的格式「${format}」。可选：${EXPORT_FORMATS.map((entry) => `${entry.key}（${entry.label}）`).join('、')}`,
+          })
+        }
 
         let outDir = typeof args.dir === 'string' && args.dir.trim() ? path.resolve(args.dir.trim()) : ''
         if (!outDir) {
@@ -1300,34 +1340,191 @@ export function apply(ctx, rawConfig) {
         }
         await fs.mkdir(outDir, { recursive: true })
         const base = (typeof args.name === 'string' && args.name.trim() ? args.name.trim() : draftSlug(board.title)) || 'draft'
-        const file = path.join(outDir, `${base}.${format}`)
+        const file = path.join(outDir, `${base}.${spec.ext}`)
 
         const report = exportBoard(board, format, { colors: !(args && args.colors === false) })
         await fs.writeFile(file, report.data)
+        // OBJ 必须连着 .mtl：只写 .obj 不写 .mtl，打开就是一片默认灰，而且多数软件不报错。
+        let extraFile = ''
+        if (report.extra) {
+          extraFile = path.join(outDir, `${base}.${report.extra.ext}`)
+          await fs.writeFile(extraFile, report.extra.data)
+        }
         const bytes = report.data.length || report.data.byteLength || 0
         return {
           ok: true,
           format,
           file,
+          extra: extraFile || undefined,
           bytes,
           parts: report.parts,
           skipped: report.skipped,
           triangles: report.triangles,
           volume: report.volume,
           text: [
-            `导出 rev ${board.rev} → ${format.toUpperCase()}`,
+            `导出 rev ${board.rev} → ${spec.label}（.${spec.ext}）`,
             ` 文件：${file}（${(bytes / 1024).toFixed(0)} KB）`,
+            extraFile ? ` 配套：${extraFile}（材质色，缺了它打开是一片默认灰）` : '',
             ` 零件：${report.parts} 件${report.skipped ? `（跳过 ${report.skipped} 件空几何）` : ''} · 三角面 ${report.triangles}`,
             report.volume ? ` 实体体积合计 ${(report.volume / 1000).toFixed(1)} cm³（为正说明面都朝外，是能当实体用的网格）` : '',
+            ` ${spec.note}。`,
+            spec.colored ? '' : ' 这个格式**没有颜色**：颜色只存在草稿里，导出后统一成默认色——要带颜色用 step / obj / ply。',
             format === 'step'
               ? ' 读法：SolidWorks「打开」直接选 .step；导入后是**多面体/图形实体**，没有特征树——要改尺寸回草稿改。'
-              : ' STL 没有装配和颜色：所有零件融成一份三角汤，只适合打印、切片、快速看形状。',
+              : '',
           ]
             .filter(Boolean)
             .join('\n'),
         }
       } catch (error) {
         return errorValue({ code: 'DRAFT_EXPORT', message: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
+  /**
+   * 导入：一个 3D 文件 → 草稿零件。
+   *
+   * 只读：**不写板**。返回零件和它们的包围盒，让模型先看一眼
+   * （件数对不对、尺寸是不是毫米、朝向是不是躺着），确认了再拼进 board.parts。
+   * 直接写板的风险很具体：一个 inch 的模型按毫米读进来会大 25.4 倍，
+   * 如果它已经进了板，你得回滚一整版才能改对。
+   */
+  ctx.tools.register({
+    name: 'draft_import',
+    description: IMPORT_DESCRIPTION,
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        file: { type: 'string', description: '3D 文件路径（.stl / .obj / .glb / .gltf / .3mf / .ply）。' },
+        scale: {
+          type: 'number',
+          description:
+            '整体缩放系数，默认 1。文件单位不是毫米时用它：inch → 25.4，cm → 10，m → 1000。'
+            + '拿不准就先按 1 读一遍看包围盒。',
+        },
+        at: { type: 'array', items: { type: 'number' }, description: '摆到哪（三坐标）；不给就按包围盒居中到原点。' },
+        color: { type: 'string', description: '统一上色（如 "#4aa3df"）；不给就保留文件里的颜色，没有就用默认灰。' },
+        role: { type: 'string', enum: ROLE_KEYS, description: '归到哪一层（shell/fix/drive/act）；不给按形状猜。' },
+        limit: { type: 'number', description: '最多读回多少件（多的丢掉并说明），默认 200。' },
+      },
+      required: ['file'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          format: { type: 'string' },
+          file: { type: 'string' },
+          parts: { type: 'array' },
+          count: { type: 'number' },
+          triangles: { type: 'number' },
+          bounds: { type: 'object' },
+          notes: { type: 'array', items: { type: 'string' } },
+          text: { type: 'string' },
+          error: { type: 'object' },
+        },
+      },
+      render(args, value) {
+        return [{ type: 'text', text: String((value && value.text) || '') }]
+      },
+    },
+    isConcurrencySafe: () => true,
+    timeoutMs: 60000,
+    async execute(args) {
+      try {
+        const file = typeof args.file === 'string' ? args.file.trim() : ''
+        if (!file) return errorValue({ code: 'DRAFT_IMPORT', message: '要给一个 file 路径。' })
+        const resolved = path.resolve(file)
+        let bytes
+        try {
+          bytes = await fs.readFile(resolved)
+        } catch (error) {
+          return errorValue({
+            code: 'DRAFT_IMPORT',
+            message: `读不到 ${resolved}：${error && error.code === 'ENOENT' ? '文件不存在' : error && error.message ? error.message : String(error)}`,
+          })
+        }
+
+        const decoded = await decodeMeshFile(new Uint8Array(bytes), path.basename(resolved))
+        if (!decoded.ok) return errorValue({ code: 'DRAFT_IMPORT', message: decoded.error })
+
+        const scale = Number.isFinite(args.scale) && args.scale > 0 ? args.scale : 1
+        const limit = Number.isInteger(args.limit) && args.limit > 0 ? args.limit : 200
+        const list = decoded.model.parts.slice(0, limit)
+        const dropped = decoded.model.parts.length - list.length
+
+        // 量总包围盒：模型得知道这东西有多大、是不是毫米。这个数比「读成功了」有用得多。
+        let minX = Infinity, minY = Infinity, minZ = Infinity
+        let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
+        for (const part of list) {
+          for (const v of part.verts) {
+            const x = v[0] * scale
+            const y = v[1] * scale
+            const z = v[2] * scale
+            if (x < minX) minX = x; if (x > maxX) maxX = x
+            if (y < minY) minY = y; if (y > maxY) maxY = y
+            if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
+          }
+        }
+        const size = [maxX - minX, maxY - minY, maxZ - minZ]
+
+        const parts = list.map((part, index) => {
+          // 每件重新居中：外部文件常有自己的一套原点，直接拿它的坐标当 at 会整体偏出去。
+          // 这里把坐标平移到以自身包围盒中心为原点，at 再补回那个中心 —— 和草稿里
+          // 所有别的零件语义一致（at = 中心），摆放/贴合/干涉才都成立。
+          let pMinX = Infinity, pMinY = Infinity, pMinZ = Infinity
+          let pMaxX = -Infinity, pMaxY = -Infinity, pMaxZ = -Infinity
+          for (const v of part.verts) {
+            if (v[0] < pMinX) pMinX = v[0]; if (v[0] > pMaxX) pMaxX = v[0]
+            if (v[1] < pMinY) pMinY = v[1]; if (v[1] > pMaxY) pMaxY = v[1]
+            if (v[2] < pMinZ) pMinZ = v[2]; if (v[2] > pMaxZ) pMaxZ = v[2]
+          }
+          const cx = (pMinX + pMaxX) / 2
+          const cy = (pMinY + pMaxY) / 2
+          const cz = (pMinZ + pMaxZ) / 2
+          const near = (value) => Math.round(value * 1000) / 1000
+          return {
+            id: `imported${index + 1}`,
+            label: String(part.label || part.id || `导入件 ${index + 1}`).slice(0, 40),
+            shape: 'mesh',
+            mesh: {
+              verts: part.verts.map((v) => [near((v[0] - cx) * scale), near((v[1] - cy) * scale), near((v[2] - cz) * scale)]),
+              faces: part.faces.map((face) => ({ indices: face.indices })),
+            },
+            at: Array.isArray(args.at) && args.at.length >= 3
+              ? [args.at[0], args.at[1], args.at[2]]
+              : [near((cx * scale) - ((minX + maxX) / 2) * 0), near(cy * scale), near(cz * scale)],
+            color: typeof args.color === 'string' && args.color.trim() ? args.color.trim() : part.color,
+            role: args.role,
+          }
+        })
+
+        return {
+          ok: true,
+          format: decoded.format,
+          file: resolved,
+          parts,
+          count: parts.length,
+          triangles: decoded.model.triangles,
+          bounds: { min: [minX, minY, minZ], max: [maxX, maxY, maxZ], size },
+          notes: decoded.model.notes || [],
+          text: [
+            `读了 ${path.basename(resolved)}（${decoded.format.toUpperCase()}）→ ${parts.length} 件${dropped ? `（超过 ${limit} 件，丢了 ${dropped} 件）` : ''}`,
+            ` 三角面 ${decoded.model.triangles} · 包围盒 ${size.map((v) => Math.round(v)).join(' × ')} mm`,
+            ` 已平移到以各自中心为原点，at 就是各自的中心（和草稿里别的零件一致）`,
+            scale !== 1 ? ` 缩放 ×${scale}` : '',
+            decoded.model.notes && decoded.model.notes.length ? ` 读取时的说明：${decoded.model.notes.join('；')}` : '',
+            ` 尺寸看着不对就用 scale 重读（inch → 25.4，cm → 10）。`,
+            ' 确认后把这些 parts 拼进 draft 的 parts（或 append），它们就是普通零件，能摆能查能导出。',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+        }
+      } catch (error) {
+        return errorValue({ code: 'DRAFT_IMPORT', message: error instanceof Error ? error.message : String(error) })
       }
     },
   })

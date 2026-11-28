@@ -53,6 +53,8 @@
   },
   "scripts": {
     "test": "node --test src/test.mjs",
-    "build": "node src/build.mjs"
+    "bundle": "node src/bundle.mjs",
+    "build": "node src/bundle.mjs && node src/build.mjs",
+    "check": "node src/bundle.mjs --check && node src/build.mjs --check"
   }
 }

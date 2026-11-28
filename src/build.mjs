@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const corePath = path.join(here, 'core.js')
+const codecPath = path.join(here, 'meshcodec.js')
 const clientPath = path.join(here, 'client.js')
 const workerPath = path.join(here, 'worker.js')
 
@@ -26,6 +27,9 @@ function plain(source) {
   return source
     .replace(/^import [^\n]*from [^\n]*$/gm, '')
     .replace(/^import [^\n]*$/gm, '')
+    // 合并产物的末尾有一行 `export { a, b, c }`（给 node 侧当 ESM 用）。
+    // 拼进 client/worker 时必须去掉——那里是普通脚本，留着就是 SyntaxError。
+    .replace(/^export \{[^}]*\}\s*$/gm, '')
     .replace(/^export (?=(?:async )?function |const |let |class )/gm, '')
     .replace(/\n{3,}/g, '\n\n')
     .trimEnd()
@@ -43,7 +47,11 @@ function buildClient(core) {
   const start = client.indexOf(START)
   const end = client.indexOf(END)
   if (start === -1 || end === -1 || end < start) throw new Error('client.js 缺少 __CORE 标记')
-  return client.slice(0, start + START.length) + '\n' + indent(plain(core), '    ') + '\n' + client.slice(end)
+  // 网格编解码和 core 一起注入：浏览器侧解 STL/OBJ/GLB 用的是同一份代码。
+  // 放在 core **之前**——core 里的 normalize 会调用 decodeMesh，函数声明会提升，
+  // 但 const 不会，顺序摆在前面就不用去想提升的细节了。
+  const codec = plain(readFileSync(codecPath, 'utf8'))
+  return client.slice(0, start + START.length) + '\n' + indent(codec, '    ') + '\n' + indent(plain(core), '    ') + '\n' + client.slice(end)
 }
 
 /** 渲染 Worker 的入口：投影 + 绘制 + 命中测试，主线程只发消息。 */
@@ -225,6 +233,7 @@ self.postMessage({ type: 'boot-ok' })`
 function buildWorker(core) {
   return `/* 由 node build.mjs 生成，不要手改：投影 + 绘制全在 Worker 里跑，主线程只发消息。 */
 'use strict'
+${plain(readFileSync(codecPath, 'utf8'))}
 ${plain(core)}
 
 ${WORKER_ENTRY}`

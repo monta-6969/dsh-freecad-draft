@@ -6,7 +6,15 @@
  *   2. 浏览器主线程：build.mjs 注入 client.js，Worker 起不来时兜底
  *   3. 渲染 Worker：build.mjs 拼进 worker.js
  * 所以这里不能出现 node: 内置模块，也不能碰 window / document。
+ *
+ * 网格编解码（STL / OBJ / GLB / glTF / 3MF / PLY）走的是下面这条 import。
+ * 它和「三处共用」并不矛盾：meshcodec.js 是 meshio.js + glb.js 的合并产物，
+ * build.mjs 注入 client/worker 时**把它也一起注入**（同一份代码、同一个作用域），
+ * 而这里的 import 只是让 node 侧（测试、export.js）能把它当 ESM 用。
+ * 换句话说：这份 import 在浏览器里会被 build.mjs 剥掉，靠注入的那份顶上。
  */
+import { sniffMeshFormat, decodeStl, decodeObj } from './meshcodec.js'
+import { decodeGlb, decode3mf, decodePly } from './meshcodec.js'
 
 /**
  * 草稿板的几何内核：归一化 → 网格 → 特征边 → 正交投影 → 可绘制列表。
@@ -63,6 +71,13 @@ export const SHAPES = {
   yoke: { dims: 3, defaults: [40, 50, 12], mech: '叉架' },
   // 角码 / L 形支架：两个板面互成直角，装配里最常见的那种连接件。
   bracket: { dims: 3, defaults: [30, 30, 4], mech: '角码' },
+  // 外部网格：从 STL / OBJ / GLB / 3MF 读进来的东西。
+  //
+  // 它和别的形状不是一类：别的形状由 dims 决定外形，这一件的外形在 `mesh` 里，
+  // dims 只当**包围盒**用（也必须有默认值，否则 extent 一算就崩）。
+  // 这样做的好处是加载进来的模型不用另开一条渲染路径——compileBoard 照常拿到
+  // 顶点和面，投影、上色、遮挡、导出全都照旧，外部模型在板子上就是一件普通零件。
+  mesh: { dims: 3, defaults: [40, 40, 40], external: true },
 }
 
 export const SHAPE_NAMES = Object.keys(SHAPES)
@@ -104,6 +119,7 @@ export const SHAPE_LABELS = {
   washer: '垫圈',
   yoke: '叉架',
   bracket: '角码',
+  mesh: '外部网格',
 }
 
 /** 取一个形状的中文名；认不出就退回 key（宁可显示英文，也不要空白）。 */
@@ -118,7 +134,8 @@ export const SHAPE_HINT =
   'box/plate [宽,深,高]；cylinder/sleeve [外径,长]；rod [直径,长]；sphere [直径]；cone [底径,顶径,高]；torus [外径,管径]；capsule [直径,长]；gear/helical/herringbone/bevel [分度圆直径,厚]（也可以只给 module+teeth 让它算）；sprocket [分度圆直径,厚]；pulley [外径,厚]；worm/screw [直径,长]；ratchet/geneva [外径,厚]；cam [基圆直径,升程,厚]；rack [长,宽,高]；link [中心距,宽,厚]；spring [中径,自由长度,线径]；bearing [外径,内径,宽]；'
   // 紧固件与结构件：装配里占件数最多的就是这些，写清尺寸顺序能省掉反复试错。
   + 'bolt [螺纹大径,杆长,头高]（头高可省，按 0.7×大径）；nut [对边宽,厚]；washer [外径,内径,厚]；'
-  + 'yoke [宽,高,厚]（槽口朝 +Y，槽宽缺省 0.5×宽）；bracket [长,宽,板厚]（L 形，两安装面朝 −X / −Y）'
+  + 'yoke [宽,高,厚]（槽口朝 +Y，槽宽缺省 0.5×宽）；bracket [长,宽,板厚]（L 形，两安装面朝 −X / −Y）；'
+  + 'mesh [包围盒宽,深,高]（外部导入的网格，外形在 mesh 里，dims 只当包围盒）'
 
 /** 四个齿轮外形共用齿形轮廓与模数换算，别处按「是不是齿轮」分支时用它。 */
 export const GEAR_SHAPES = ['gear', 'helical', 'herringbone', 'bevel']
@@ -577,6 +594,9 @@ function extentOf(shape, dims, extra) {
       return [dims[0], dims[1], dims[2]]
     case 'bracket':
       // L 形：长 d[0]、宽 d[1]、板厚 d[2] 挤出，所以厚度方向是 d[2]。
+      return [dims[0], dims[1], dims[2]]
+    case 'mesh':
+      // 包围盒由 normalize 从网格本身量出来；这里只兜住「还没量过」的场合。
       return [dims[0], dims[1], dims[2]]
     default:
       return [40, 40, 40]
@@ -1078,6 +1098,20 @@ export function normalize(input, options) {
         `shape 必须是 ${SHAPE_NAMES.join(' / ')} 之一，收到 ${JSON.stringify(raw.shape)}`,
       )
     }
+    // ---- 外部网格：给了 mesh 就是 shape:"mesh" ---------------------------
+    //
+    // 从文件读进来的一件东西，外形在 mesh 里。这里把它量出来（包围盒 → dims 与
+    // meshOffset），后面所有环节就都不用知道它是「外部来的」：
+    // extent 有了、at 有了、localMesh 有分支、导出照旧走编译后的顶点。
+    //
+    // 不认 mesh 里的东西就直接判错：静默画成 40×40×40 的空盒子比报错糟糕得多——
+    // 用户会以为文件读进来了。
+    let external = null
+    if (raw.mesh !== undefined && raw.mesh !== null) {
+      external = readExternalMesh(raw.mesh, field, warnings)
+      if (!external) return invalid(`${field}.mesh`, 'mesh 需要 {verts:[[x,y,z],…], faces:[{indices:[i,j,k]},…]}，且至少有一个三角形')
+      shape = 'mesh'
+    }
     // 描述即形状：label/desc 里写了「齿轮」，圆柱就长成齿轮。已经写明机构形状的不动。
     const guessed = guessShape(raw)
     if (!shape || !Object.prototype.hasOwnProperty.call(SHAPES, shape)) {
@@ -1095,6 +1129,8 @@ export function normalize(input, options) {
       shape = guessed
     }
     const spec = SHAPES[shape]
+    // 外部网格的 dims 是量出来的，不是写出来的：用户写什么都不该覆盖它。
+    if (external) raw.dims = external.dims.map((value) => Math.max(0.01, value))
     // ---- 标准件：写 spec:"M6" 就够了，其余尺寸由标准推 ------------------
     //
     // 螺栓/螺母/垫圈是**同一套标准**里的三个零件，尺寸由同一个 M 规格决定。
@@ -1694,6 +1730,10 @@ export function normalize(input, options) {
       materialFrom: materialGuess ? 'label' : undefined,
       // 这一件的尺寸原本是算式：存着它，下一版改 params 才能整块跟着变。
       expr: raw.expr && typeof raw.expr === 'object' && Object.keys(raw.expr).length ? raw.expr : undefined,
+      // 外部网格：顶点、面，以及「把网格挪到以自身中心为原点」的平移量。
+      // 只有 shape:"mesh" 才有这两样。
+      mesh: external ? external.mesh : undefined,
+      meshOffset: external ? external.offset : undefined,
     })
   }
 
@@ -5178,6 +5218,172 @@ function bearingMesh(outer, inner, width) {
   return mergeMesh.apply(null, [outerRing, innerRing].concat(balls))
 }
 
+/**
+ * 外部网格（shape:"mesh"）→ 局部网格。
+ *
+ * `part.mesh` 的形状是 `{verts:[[x,y,z],…], faces:[{indices:[i,…]},…]}`，
+ * 坐标是**世界坐标/文件坐标**，这里把它挪到以自身包围盒中心为原点。
+ *
+ * 为什么不干脆不挪：板子上每一件的 localMesh 都以自己为中心，at（或者 solver
+ * 算出来的位置）就是这个中心。别的形状都守这条约定，唯独外部件不守，
+ * 那么「贴到 worktop 的 top 面」「装进 hub/f0 孔里」这些解算对它就只对了一半——
+ * 中心点差出去多少，它就偏多少，而且不会有任何报错。
+ *
+ * 平移量记在 part.meshOffset 上，导出时不用管：导出走的是编译后的世界坐标顶点。
+ */
+function externalMesh(part) {
+  const mesh = createMesh()
+  const source = part.mesh
+  if (!source || !Array.isArray(source.verts) || !source.verts.length) return mesh
+  const offset = Array.isArray(part.meshOffset) ? part.meshOffset : [0, 0, 0]
+  const indexMap = new Map()
+  for (const face of source.faces || []) {
+    const indices = []
+    for (const raw of face.indices || face.v || []) {
+      const i = Math.round(raw)
+      if (!(i >= 0 && i < source.verts.length)) continue
+      if (!indexMap.has(i)) {
+        const point = source.verts[i]
+        indexMap.set(i, mesh.addPoint([point[0] - offset[0], point[1] - offset[1], point[2] - offset[2]]))
+      }
+      indices.push(indexMap.get(i))
+    }
+    if (indices.length >= 3) mesh.addFace(indices)
+  }
+  return mesh
+}
+
+/**
+ * 一份网格文件 → 一堆零件（`shape:"mesh"`）。
+ *
+ * 这是「预览 / 导入常见 3D 格式」的总开关：STL、OBJ、GLB、glTF、3MF、PLY 都从这儿进。
+ * 格式分派放在 core，是因为**两边都要用同一套判断**：
+ * Host 侧（draft_import 读磁盘上的文件）和浏览器侧（拖一个文件进预览）
+ * 走的必须是同一个函数，否则同一份文件在两边读出来的东西可能不一样。
+ *
+ * 解码器本身是纯函数（不碰 fs、不碰 window），由 build.mjs 和 core 一起注入，
+ * 所以这个函数在 node 和浏览器里都能跑。
+ */
+export function decodeMeshFile(bytes, name) {
+  const format = sniffMeshFormat(bytes, name)
+  if (!format) {
+    return {
+      ok: false,
+      error: `认不出这是什么格式（支持 STL / OBJ / GLB / glTF / 3MF / PLY）。看开头几个字节：${previewBytes(bytes)}`,
+    }
+  }
+  try {
+    let model = null
+    if (format === 'stl') model = decodeStl(bytes)
+    else if (format === 'obj') model = decodeObj(bytes)
+    else if (format === 'glb' || format === 'gltf') model = decodeGlb(bytes)
+    else if (format === '3mf') model = decode3mf(bytes)
+    else if (format === 'ply') model = decodePly(bytes)
+    if (model && typeof model.then === 'function') {
+      // 3MF 里可能压着 deflate，解压要走 DecompressionStream，天生是异步的。
+      // 这里**不主动 await**：调用方拿到 Promise 自己接，同步格式（STL/OBJ）保持同步，
+      // 不然读一个 20MB 的 STL 也要多绕一个微任务，还会让所有调用点都变成 async。
+      return model.then(
+        (resolved) => finishDecode(resolved, format),
+        (error) => ({
+          ok: false,
+          error: `${format.toUpperCase()} 读失败：${error && error.message ? error.message : String(error)}`,
+        }),
+      )
+    }
+    return finishDecode(model, format)
+  } catch (error) {
+    return { ok: false, error: `${format.toUpperCase()} 读失败：${error && error.message ? error.message : String(error)}` }
+  }
+}
+
+function finishDecode(model, format) {
+  if (!model || !model.parts || !model.parts.length) {
+    return { ok: false, error: `读出来了，但里面没有一个三角面（${format}）` }
+  }
+  return { ok: true, format, model }
+}
+
+/** 认不出格式时把开头几个字节打出来：比「未知格式」有用得多。 */
+function previewBytes(bytes) {
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || [])
+  const head = []
+  for (let index = 0; index < Math.min(16, view.length); index += 1) {
+    const byte = view[index]
+    head.push(byte >= 32 && byte < 127 ? String.fromCharCode(byte) : `\\x${byte.toString(16).padStart(2, '0')}`)
+  }
+  return head.length ? `"${head.join('')}"` : '（空文件）'
+}
+
+/**
+ * 读一份外部网格：校验、量包围盒、算居中平移量。
+ *
+ * 只在**读进来那次**跑一遍。之后零件上留的是顶点数组本身（板子存盘时跟着走），
+ * 每次编译不再重量——一块一万面的模型量一遍包围盒要几十毫秒，
+ * 拖动视角时按帧跑就是灾难。
+ *
+ * 退化面直接丢：STL 里「零面积三角形」很常见（导出器把退化面也写了进去），
+ * 留着它们会让法线算出 0 向量，最后渲染成一块黑斑。
+ */
+function readExternalMesh(raw, field, warnings) {
+  if (!raw || typeof raw !== 'object') return null
+  const sourceVerts = Array.isArray(raw.verts) ? raw.verts : Array.isArray(raw.vertices) ? raw.vertices : null
+  const sourceFaces = Array.isArray(raw.faces) ? raw.faces : Array.isArray(raw.triangles) ? raw.triangles : null
+  if (!sourceVerts || !sourceVerts.length || !sourceFaces || !sourceFaces.length) return null
+
+  const verts = []
+  for (const point of sourceVerts) {
+    if (!Array.isArray(point) || point.length < 3) continue
+    if (!finiteNumber(point[0]) || !finiteNumber(point[1]) || !finiteNumber(point[2])) continue
+    verts.push([point[0], point[1], point[2]])
+  }
+  if (!verts.length) return null
+
+  const faces = []
+  let dropped = 0
+  for (const face of sourceFaces) {
+    const rawIndices = Array.isArray(face) ? face : face && (face.indices || face.v)
+    if (!Array.isArray(rawIndices)) {
+      dropped += 1
+      continue
+    }
+    const indices = []
+    for (const value of rawIndices) {
+      const index = Math.round(value)
+      if (index >= 0 && index < verts.length) indices.push(index)
+    }
+    if (indices.length < 3) {
+      dropped += 1
+      continue
+    }
+    faces.push({ indices })
+  }
+  if (!faces.length) return null
+  if (dropped) warnings.push(`${field}.mesh：丢掉 ${dropped} 个坏面（点不够或下标越界）`)
+
+  // 包围盒 → 尺寸与中心。中心同时就是「挪到原点」要减掉的那个量。
+  let minX = Infinity
+  let minY = Infinity
+  let minZ = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  let maxZ = -Infinity
+  for (const point of verts) {
+    if (point[0] < minX) minX = point[0]
+    if (point[1] < minY) minY = point[1]
+    if (point[2] < minZ) minZ = point[2]
+    if (point[0] > maxX) maxX = point[0]
+    if (point[1] > maxY) maxY = point[1]
+    if (point[2] > maxZ) maxZ = point[2]
+  }
+  const size = [maxX - minX, maxY - minY, maxZ - minZ]
+  // 完全扁的模型（单张薄片）有一边会是 0：extent 里出现 0 会让干涉判定退化，
+  // 夹到一个极小的正数，语义上仍然是「很薄」，但不会除零。
+  const dims = size.map((value) => (value > 1e-6 ? value : 0.01))
+  const offset = [(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2]
+  return { mesh: { verts, faces }, dims, offset }
+}
+
 function localMesh(part) {
   const dims = part.dims
   const features = part.features || []
@@ -5228,6 +5434,13 @@ function localMesh(part) {
       return torusMesh(dims[0], Math.min(dims[1], dims[0] * 0.95))
     case 'capsule':
       return lathe(capsuleProfile(dims[0], dims[1]), SEGMENTS, false, false)
+    // 外部网格：直接把读进来的顶点和面交出去。
+    //
+    // 唯一要做的手脚是**居中**：板子上所有零件的局部坐标都以自己为中心，
+    // at 就是中心。外部模型的坐标是它自己的，可能是以某个角为原点——
+    // 不居中，at 的语义就只对这一件不成立，摆放、贴合、干涉全跟着错位。
+    case 'mesh':
+      return externalMesh(part)
     // ---- 机构形态：轮廓真的按机构长出来 ---------------------------------
     case 'gear': {
       const teeth = Math.max(6, Math.round(part.teeth || 18))

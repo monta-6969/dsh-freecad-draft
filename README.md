@@ -7,7 +7,7 @@
 
 顶层只有三样：`package.json`、`README.md`、`src/`。
 
-## 六个工具
+## 七个工具
 
 | 工具 | 干什么 |
 |---|---|
@@ -16,7 +16,8 @@
 | `draft_check` | 只读检查装得对不对：穿模、摆放角度、传动的两轴不平行、该贴的没贴住。逐条给原因和改法。 |
 | `draft_mech` | 机构目录：怎么写直齿/斜齿/人字/锥齿轮、带、链、凸轮、槽轮、丝杠、轴承、轴套、螺孔……以及传动比公式。 |
 | `draft_animate` | 只读仿真：从动力源沿同轴、啮合、蜗杆副、带链把转速推下去，算出每一件转多快、多久到稳态、会不会堵转，并报出「谁没被带起来」。 |
-| `draft_export` | 把这块板导成 CAD 文件：`step`（装配树 + 颜色 + AP242 网格实体）或 `stl`。只读，不改板。 |
+| `draft_import` | 只读读一个 3D 文件：STL / OBJ / GLB / glTF / 3MF / PLY。读出来是零件（`shape:"mesh"`），确认尺寸后拼进板子。**不写板**。 |
+| `draft_export` | 把这块板导成别的软件能打开的文件：`step`（默认）/ `obj` / `3mf` / `ply` / `stl`。只读，不改板。 |
 
 零件分四层：`shell` 壳 / `fix` 固定机构 / `drive` 传动 / `act` 执行机构。画板底部按层分组，点一下就能隐藏某一层。
 
@@ -594,13 +595,17 @@ dsh plugin install link:C:\Users\mota\Desktop\工程自动化\插件\dsh-freecad
 
 ```
 index.js            Host 半边：HTTP 路由（state / events / worker.js / board / image）+ 文件监视 + SSE
-tools.js            六个工具的 schema 与行为（只在预设作用域注册）
+tools.js            七个工具的 schema 与行为（只在预设作用域注册）
 core.js             内核：几何（形状 / 投影 / 装配 / 落位 / 检查）+ 传动推断 + 仿真 + 渲染。三处共用的唯一真源
 host.js             Host 侧：PNG 光栅化 + 落盘 + 摘要
-export.js           导出：三角化 + STEP AP242 网格实体 + 二进制 STL
+export.js           导出：三角化 + STEP AP242 网格实体 + 二进制 STL + OBJ/3MF/PLY 分派
+meshio.js           STL / OBJ 的读写 + 格式嗅探（纯函数，零 import）
+glb.js              GLB / glTF 读、3MF / PLY 读写（纯函数，零 import）
+meshcodec.js        ← bundle.mjs 生成：上面两份合并成一份，好和 core 一起注入浏览器
 client.js           ← build.mjs 生成：浏览器半边（右栏标签页 + 预览 + 动画循环）
 worker.js           ← build.mjs 生成：渲染 Worker（投影 + 绘制 + 命中测试 + 逐帧姿态）
-build.mjs           把 core.js 注入 client.js、拼出 worker.js
+bundle.mjs          把 meshio.js + glb.js 合并成 meshcodec.js（含重名检查）
+build.mjs           把 meshcodec.js + core.js 注入 client.js、拼出 worker.js
 test.mjs            全部测试：node --test src/test.mjs
 cordis.patch.yml    两行：全局画板行 + 预设行
 icon.svg · locale/  插件列表里的图标、名字和一句话介绍
@@ -620,30 +625,85 @@ icon.svg · locale/  插件列表里的图标、名字和一句话介绍
 ## 开发
 
 ```sh
+node src/bundle.mjs           # 改了 meshio.js / glb.js 之后跑：重写 meshcodec.js
 node src/build.mjs           # 改了 src/core.js 之后必须跑：重写 client.js 与 worker.js
-node src/build.mjs --check   # 只校验，不一致退出码 1
-node --test src/test.mjs     # 222 个测试
+node src/bundle.mjs --check  # 只校验合并产物
+node src/build.mjs --check   # 只校验注入产物，不一致退出码 1
+node --test src/test.mjs     # 309 个测试
 ```
 
-`src/client.js` 和 `src/worker.js` 是产物，不要手改——手改会在下次 `build.mjs` 时被覆盖。
+`src/client.js`、`src/worker.js`、`src/meshcodec.js` 都是**产物**，不要手改——
+手改会在下次构建时被覆盖。手写的代码放在 `client.js` 里 `// __CORE_END__` 之后，那一段不会被覆盖。
+
+**为什么多一层 `bundle.mjs`**：`client.js` / `worker.js` 是**同一作用域**的普通脚本，
+没有模块系统（`build.mjs` 会把 core.js 的 ESM 语法剥掉再拼进去）。
+而网格编解码是两份独立写、各自有内部常量的模块——直接拼会撞名
+（第一次真的撞了 `DEFAULT_COLOR` / `viewOf` / `trianglesOf`）。
+所以先合并成一份再注入，合并时检查重名，撞了就直接报是哪个名字、哪个文件。
 
 
-## 导出到 CAD（STEP / STL）
+## 导出与导入（STEP / OBJ / 3MF / PLY / STL / GLB）
 
-画到「检查干净了」就可以导：`draft_export` 写一个文件到工作区 `drafts/exports/`。
+画到「检查干净了」就可以导：`draft_export` 写文件到工作区 `drafts/exports/`。
 
-| 格式 | 内容 | 什么时候用 |
-|---|---|---|
-| `step`（默认） | 装配树 + 每件一个产品 + 逐件颜色 + AP242 网格实体 | 交给 SolidWorks / NX / Creo 继续用 |
-| `stl` | 三角汤，无装配无颜色 | 打印、切片、快速看形状 |
+### 导出
 
-**导出的到底是什么，说清楚**：草稿上的每一件本来就是一份面片模型——齿形是折线挤出来的、
-螺纹是螺旋带绕上去的。所以导出的是 AP242 的**网格实体**（`TESSELLATED_SOLID` /
-`TRIANGULATED_FACE` / `COORDINATES_LIST`），不是能重编特征树的原生实体。
+| 格式 | 装配 | 颜色 | 什么时候用 |
+|---|---|---|---|
+| `step`（默认） | ✅ 一棵装配树 | ✅ 逐件 | 交给 SolidWorks / NX / Creo 继续用 |
+| `obj` | ✅ 按 `o` 分段 | ✅ 附带 `.mtl` | 网格编辑器、DCC、绝大多数三维软件 |
+| `3mf` | ✅ 一件一个 object | ❌ | 打印（PrusaSlicer / Bambu Studio / Cura） |
+| `ply` | ❌ 融成一份 | ✅ 顶点色 | 点云 / 扫描 / 研究工具 |
+| `stl` | ❌ 三角汤 | ❌ | 打印、切片、快速看形状 |
+| `glb` | — | — | **只做读，不做写**（见下） |
+
+**所有格式共用同一份三角化。** 这不是口号，是有一条测试盯着的：
+同一块板导出的 STEP / OBJ / 3MF / PLY / STL，三角面数必须一模一样。
+各算一套的话，「STEP 里 4 万个面、OBJ 里 1 万个面」这种分叉迟早出现，而且没人会发现。
+
+**格式名写错要立刻报错。** 以前是 `format === 'stl' ? 'stl' : 'step'`——
+写 `'dxf'`、`'3mf '`（带空格）、`'STEP'`（大小写）全都会静默变成 STEP，
+你拿到一份 `.step` 还以为导出的是别的东西。现在认不出就直接抛。
+
+### 导入
+
+`draft_import` 读 **STL / OBJ / GLB / glTF / 3MF / PLY**，读出来的是**普通零件**
+（`shape:"mesh"`）：能摆、能贴、能进干涉检查、能再导出。
+
+读进来的东西不用另开一条渲染路径——`compileBoard` 照常给它顶点和面，
+投影、上色、遮挡、导出全都照旧。为此 `normalize` 会做三件事，每件都有测试：
+
+1. **dims 按包围盒量出来**，用户写什么都不采信。写错 dims 会让包围盒、干涉、贴合
+   全用错的数，而且一声不响。
+2. **平移到以自身中心为原点**。板子上每一件的局部坐标都以自己为中心、`at` 就是中心；
+   唯独外部件不守这条约定的话，「贴到 top 面」「装进 f0 孔里」解出来的位置会整体偏出去，
+   **而且不会有任何报错**。
+3. **坏面丢掉并说一声**（点不够、下标越界）。一面不剩就是错，不会静默画个空盒子。
+
+实测拿 SolidWorks 那边验证过能打开的真实文件：
+
+```
+s955.stl（4.8 MB）→ 100704 三角面 · 50982 顶点
+  解码 240 ms · 归一化 35 ms · 编译 225 ms · 投影 122 ms
+```
+
+**3MF / PLY 只能自己读自己写的**：解码器支持 store 和 deflate 两种 ZIP 压缩、
+`<components>` 嵌套、`item transform`、属性乱序的 PLY、二进制 PLY——
+但**没在第三方导出的文件上验证过**（SolidWorks / PrusaSlicer / Bambu / MeshLab 的样本都没有）。
+这条如实写在这里，别当成「已经全面兼容」。
+
+`glb` 只有读、没有写：写 GLB 要处理 accessor/bufferView 的索引与对齐，
+那是另一段工程量，先不做。要网页里能打开的三维文件，用 `obj` 或 `3mf`。
+
+### 导出的到底是什么，说清楚
+
+草稿上的每一件本来就是一份面片模型——齿形是折线挤出来的、螺纹是螺旋带绕上去的。
+所以 STEP 导出的是 AP242 的**网格实体**（`TESSELLATED_SOLID` / `TRIANGULATED_FACE` /
+`COORDINATES_LIST`），不是能重编特征树的原生实体。
 要改尺寸回草稿改：草稿才是源，导出的文件是快照。
 
 位置已经烘进顶点（草稿坐标就是装配坐标），所以装配里每件的变换是恒等变换，
-零件之间不会互相错位。颜色逐件带过去。
+零件之间不会互相错位。
 
 ### 这个格式踩过的坑（都有回归测试盯着）
 
@@ -733,14 +793,28 @@ node --test src/test.mjs     # 222 个测试
 
 - STEP 打开的装配**视口是空的**。`s955.step<1>` 展开不出任何东西，
   实测连「两个零件」的最小用例也一样。所以**「导入成 SW 装配体」这一条仍未打通**。
-- 对照实验目前指向**我们写法的结构问题**，不是文件语法问题：
-  OCP 读同一个文件，`Shapes` 容器下是 **165 个顶层形状**
-  （1 个 ASM + 164 个独立 PART），而那 164 个零件**同时也是**装配的子件。
-  正确的 STEP 里，子件不该在顶层再出现一次。
-  下一步该做的是把这个双层结构改掉，而不是继续猜 SolidWorks 的导入选项。
-- 上面那条**没有验证过就能不能修好**，别把它当成结论。
+- **「结构写错了」这个怀疑已经被证伪。** 上一版这段写的是
+  「OCP 读同一个文件，`Shapes` 容器下是 165 个顶层形状，那 164 个零件同时也是装配子件」——
+  那是**数错了**：数的是 XCAF 的标签树，不是自由形状。按 `XCAFDoc_ShapeTool::GetFreeShapes`
+  重新数（`C:\temp-sw\probe-free.py`）：
 
-**这一段刻意写得不好看**，因为它是真的没通。
+  | 文件 | free shapes | 装配根 | 子件 | 实体 |
+  |---|---|---|---|---|
+  | `tiny.step`（2 件最小用例） | **1** | 是 | 2 | 2 |
+  | `s955.step`（164 件真板） | **1** | 是 | 164 | 164 |
+  | `ocp-ref2.step`（OCP 自己写的参照） | 1 | 否（是零件） | 0 | 0 |
+
+  也就是说：我们写出来的结构就是「一个装配根 + N 个子件」，
+  和 OCP 自己写装配的思路一致，**没有双注册，没有重复顶层**。
+  证据是实打实的：`s955.step` 读出来 **164 个子件、164 个实体**，不是 328。
+
+- 所以问题的位置变了：不在「装配结构」，而在别处（多面体表示怎么被 SolidWorks 的
+  装配环境接受、模板、导入选项都还没排除完）。**下面这条也没验证过**：
+  把 `TESSELLATED_SHAPE_REPRESENTATION` 换成带 BREP 实体的表示，
+  或者给装配加 `PRODUCT_DEFINITION_SHAPE` 的 `name`，都只是候选，不是结论。
+
+**这一段刻意写得不好看**，因为它是真的没通。之前那版把「165 个顶层形状」当成结论写进
+README，还配了「下一步该改结构」的行动建议——错的方向比没有方向更费时间。
 
 ### 体积：一个「整齐得像是公式错」的坑
 

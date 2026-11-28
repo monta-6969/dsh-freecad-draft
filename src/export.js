@@ -15,6 +15,9 @@
  *   这是刻意的：草稿的坐标就是装配坐标，不存在「几何在本地、再摆到别处」两套真值。
  */
 import { compileBoard, renderHexToRgb, SHAPES } from './core.js'
+// 编码器是纯函数、零依赖（同一份也注入浏览器侧），见 build.mjs / bundle.mjs。
+import { encodeObj } from './meshio.js'
+import { encode3mf, encodePly } from './glb.js'
 
 /** 面积小于它的三角形是退化面：留着只会让下游报「零面积面」。 */
 const DEGENERATE = 1e-9
@@ -613,15 +616,75 @@ export function boardToStep(board, options) {
 // ---------------------------------------------------------------------------
 
 /**
+ * 导出格式清单。工具 schema 和错误信息都从这一份取，免得两处各写一份再对不上。
+ * `assembled` 表示这个格式保得住「一件一件」和颜色，`note` 是给用户看的一句话。
+ */
+export const EXPORT_FORMATS = [
+  { key: 'step', ext: 'step', label: 'STEP AP242', assembled: true, colored: true, note: '装配树 + 逐件颜色，SolidWorks/NX/Creo 直接读' },
+  { key: 'stl', ext: 'stl', label: 'STL', assembled: false, colored: false, note: '三角汤，打印/切片/快速看形状' },
+  { key: 'obj', ext: 'obj', label: 'Wavefront OBJ', assembled: true, colored: true, note: '按件分段 + 材质色，另附 .mtl' },
+  { key: '3mf', ext: '3mf', label: '3MF', assembled: true, colored: false, note: '打印主流格式，一件一个对象（无颜色）' },
+  { key: 'ply', ext: 'ply', label: 'PLY', assembled: false, colored: true, note: '带顶点色，点云/扫描/研究工具都认' },
+]
+
+export const EXPORT_KEYS = EXPORT_FORMATS.map((entry) => entry.key)
+
+/**
+ * 把编译后的零件整理成「编码器要的形状」：每件一份顶点表 + 三角面。
+ *
+ * 编码器（OBJ / 3MF / PLY / GLB）只认三角面，而草稿里的面是多边形（盒子 6 个四边形、
+ * 齿轮齿廓是几十条边的折线）。所以这里复用 STEP 那条路已经在用的 tessellatePart——
+ * 同一套三角化，导出成什么格式都是同一份网格，不会出现「STEP 有 4 万个面、OBJ 只有 1 万个」。
+ */
+function meshPartsOf(compiled, source) {
+  const out = []
+  for (let index = 0; index < compiled.parts.length; index += 1) {
+    const part = compiled.parts[index]
+    if (!part || !part.verts || !part.verts.length) continue
+    const mesh = tessellatePart(part)
+    if (!mesh.faces.length) continue
+    // 每张面各自带点表（tessellatePart 就是这么给的），拼成一份连续的顶点数组。
+    const verts = []
+    const faces = []
+    for (const face of mesh.faces) {
+      const base = verts.length
+      for (const point of face.points) verts.push(point)
+      for (const [a, b, c] of face.triangles) faces.push({ indices: [base + a, base + b, base + c] })
+    }
+    const origin = source[index] || {}
+    out.push({
+      id: origin.id || part.id,
+      label: origin.label || part.label || origin.id || part.id,
+      color: part.color || '#9aa7b4',
+      verts,
+      faces,
+    })
+  }
+  return out
+}
+
+/**
  * 一块板 → 一个文件。工具层只认这一个函数，格式差异全在这里消化。
  *
- * 返回 `{ data, parts, skipped, triangles, volume }`：
+ * 返回 `{ data, parts, skipped, triangles, volume, ext, extra }`：
  *   volume 是**全部零件有符号体积之和**。为正说明每一件都朝外，
  *   这是「这份网格能当实体用」最便宜的全局体检——负体积说明有面反了，
  *   下游会把它当成实心/空心翻过来的东西。
+ *   extra 是额外文件（现在只有 OBJ 的 .mtl），`{name, data}`。
  */
 export function exportBoard(board, format, options) {
-  const kind = format === 'stl' ? 'stl' : 'step'
+  // 认不出的格式**直接报错**，不要悄悄当成 step。
+  // 以前这里写的是 `format === 'stl' ? 'stl' : 'step'`——把 'dxf'、'STEP '、
+  // '3mf'（大小写写错）全都变成 STEP，用户拿到一份 .step 还以为导出的是别的东西。
+  // 写错名字必须立刻知道，而不是半小时后打开文件才发现。
+  const key = String(format === undefined || format === null ? 'step' : format)
+    .trim()
+    .toLowerCase()
+    .replace(/^\./, '')
+  if (!EXPORT_KEYS.includes(key)) {
+    throw new Error(`不支持的导出格式 ${JSON.stringify(format)}（可选：${EXPORT_KEYS.join(' / ')}）`)
+  }
+  const kind = key
   const compiled = compileBoard(board)
   const source = Array.isArray(board && board.parts) ? board.parts : []
   let parts = 0
@@ -643,19 +706,56 @@ export function exportBoard(board, format, options) {
     volume += mesh.volume
     for (const face of mesh.faces) triangles += face.triangles.length
   }
-  void source
+
+  const title = clean(board && board.title, 'draft')
+  const colors = !(options && options.colors === false)
+
+  if (kind === 'step') {
+    return {
+      data: Buffer.from(boardToStep(board, options), 'utf8'),
+      parts,
+      skipped,
+      triangles,
+      volume,
+      ext: 'step',
+    }
+  }
 
   if (kind === 'stl') {
     const built = boardToStl(board)
-    return { data: built.buffer, parts, skipped, triangles: built.triangles, volume }
+    return { data: built.buffer, parts, skipped, triangles: built.triangles, volume, ext: 'stl' }
   }
-  return {
-    data: Buffer.from(boardToStep(board, options), 'utf8'),
-    parts,
-    skipped,
-    triangles,
-    volume,
+
+  // 其余格式走同一份三角化结果。
+  const meshParts = meshPartsOf(compiled, source)
+
+  if (kind === 'obj') {
+    const built = encodeObj(meshParts, { title, materials: colors })
+    return {
+      data: Buffer.from(built.data, 'utf8'),
+      parts,
+      skipped,
+      triangles: built.triangles,
+      volume,
+      ext: 'obj',
+      // .mtl 是和 .obj 成对的：只写 .obj 不写 .mtl，打开就是一片默认灰，
+      // 而且多数软件不会报错，只会「颜色没了」——这种失败特别难查。
+      extra: built.mtl && colors ? { ext: 'mtl', data: Buffer.from(built.mtl, 'utf8') } : null,
+    }
   }
+
+  if (kind === '3mf') {
+    const built = encode3mf(meshParts, { unit: 'millimeter' })
+    return { data: Buffer.from(built.data), parts, skipped, triangles: built.triangles, volume, ext: '3mf' }
+  }
+
+  if (kind === 'ply') {
+    const built = encodePly(meshParts)
+    return { data: Buffer.from(built.data), parts, skipped, triangles: built.triangles, volume, ext: 'ply' }
+  }
+
+  // 到这里只剩 obj 之外的 3mf；GLB 目前只做读、不做写，所以没有分支兜它。
+  throw new Error(`不支持的导出格式 ${kind}（可选：${EXPORT_KEYS.join(' / ')}）`)
 }
 
 // ---------------------------------------------------------------------------

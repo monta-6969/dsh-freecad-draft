@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, metricSizeOf, metricDimsOf, hideRoles, partClasses, shapeLabel, holesOf } from './core.js'
+import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, metricSizeOf, metricDimsOf, hideRoles, partClasses, shapeLabel, holesOf, decodeMeshFile } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText } from './host.js'
 import { boardToStep, boardToStl, exportBoard, tessellatePart, triangulateFace, volumeOfTriangles } from './export.js'
 import { assess, assessText, stageOf, STAGES } from './assess.js'
@@ -7373,3 +7373,157 @@ test('传动链断开：没有一个件写了 spin 时一条都不报', () => {
   assert.equal(issues.length, 0, '没写 spin 的时候不该报断链')
 })
 }
+
+// ---- 外部网格：从文件读进来的东西就是一件普通零件 ------------------------
+{
+function cubeMesh(offset = [0, 0, 0], size = 20) {
+  const [ox, oy, oz] = offset
+  const s = size
+  const verts = [
+    [ox, oy, oz], [ox + s, oy, oz], [ox + s, oy + s, oz], [ox, oy + s, oz],
+    [ox, oy, oz + s], [ox + s, oy, oz + s], [ox + s, oy + s, oz + s], [ox, oy + s, oz + s],
+  ]
+  const faces = [
+    [1, 2, 6, 5], [0, 4, 7, 3], [3, 7, 6, 2], [0, 1, 5, 4], [4, 5, 6, 7], [0, 3, 2, 1],
+  ].map((indices) => ({ indices }))
+  return { verts, faces }
+}
+
+test('外部网格：dims 由包围盒量出来，不是用户写什么就是什么', () => {
+  // 一个 20mm 的立方体，坐标从 100 开始（外部文件的常态：有自己的原点）。
+  // 写错 dims 也不该被采信——量出来的才是真的，否则包围盒、干涉、贴合全用错的数。
+  const result = normalize({
+    parts: [{ id: 'm', label: '导入件', mesh: cubeMesh([100, 200, 300]), dims: [999, 999, 999] }],
+  })
+  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.error))
+  const part = result.board.parts[0]
+  assert.equal(part.shape, 'mesh')
+  assert.deepEqual(part.dims, [20, 20, 20], 'dims 必须按包围盒量，不能被写死的 999 顶掉')
+  assert.deepEqual(part.extent, [20, 20, 20])
+})
+
+test('外部网格：居中——at 的语义对它必须和对别的零件一样', () => {
+  // 这条是最容易埋雷的：外部网格的坐标不从原点开始时，localMesh 不居中，
+  // 「贴到某面」「装进某个孔」解出来的位置就整体偏出去，而且不会有任何报错。
+  const result = normalize({ parts: [{ id: 'm', mesh: cubeMesh([100, 200, 300]) }] })
+  const compiled = compileBoard(result.board)
+  const part = compiled.parts[0]
+  let minX = Infinity
+  let maxX = -Infinity
+  for (const v of part.verts) {
+    if (v[0] < minX) minX = v[0]
+    if (v[0] > maxX) maxX = v[0]
+  }
+  // 顶点必须以这一件的 at 为中心分布（左右各 10mm）。
+  assert.ok(Math.abs((minX + maxX) / 2 - part.center[0]) < 1e-6, `X 上没居中：${minX}…${maxX}，at=${part.center[0]}`)
+  assert.ok(Math.abs(maxX - minX - 20) < 1e-6, `尺寸不对：${maxX - minX}`)
+})
+
+test('外部网格：真的进了渲染管线，不是「没抛异常」', () => {
+  // 只断言 ok===true 等于什么都没验：一块空盒子也 ok。
+  // 这里要有顶点、有面、投影得出来图元，而且和同尺寸的原生方块在一个量级。
+  const result = normalize({
+    parts: [
+      { id: 'imported', mesh: cubeMesh([100, 200, 300]), at: [0, 0, 0] },
+      { id: 'native', shape: 'box', dims: [20, 20, 20], at: [80, 0, 0] },
+    ],
+  })
+  assert.equal(result.ok, true)
+  const compiled = compileBoard(result.board)
+  const imported = compiled.parts[0]
+  const native = compiled.parts[1]
+  assert.equal(imported.verts.length, 8, '立方体应该焊接成 8 个顶点')
+  assert.equal(imported.faces.length, 6)
+  assert.equal(imported.verts.length, native.verts.length, '和同尺寸原生方块顶点数一致')
+  assert.equal(imported.faces.length, native.faces.length)
+
+  const scene = projectBoard(compiled, VIEWS.iso, { viewport: { width: 800, height: 600, padding: 0.12 } })
+  const count = new Map()
+  for (const item of scene.draw) count.set(item.part, (count.get(item.part) || 0) + 1)
+  assert.ok((count.get(0) || 0) > 0, '外部网格一件图元都没投影出来')
+  assert.equal(count.get(0), count.get(1), '外部网格的图元数应该和同尺寸原生方块一样')
+})
+
+test('外部网格：坏面丢掉并说一声，一个面都不剩就是错', () => {
+  const mesh = cubeMesh()
+  mesh.faces.push({ indices: [0, 1] }) // 点不够
+  mesh.faces.push({ indices: [0, 1, 999] }) // 下标越界
+  const result = normalize({ parts: [{ id: 'm', mesh }] })
+  assert.equal(result.ok, true)
+  assert.ok(
+    result.warnings.some((text) => text.includes('坏面')),
+    `丢面没提示：${result.warnings.join('；')}`,
+  )
+
+  const empty = normalize({ parts: [{ id: 'm', mesh: { verts: [[0, 0, 0]], faces: [] } }] })
+  assert.equal(empty.ok, false, '一个三角面都没有的网格必须报错，不能静默画成空盒子')
+})
+}
+
+// ---- 导出：常用格式都要能写，而且写出来的要能读回来 ----------------------
+{
+const exportBoardSpec = {
+  title: '导出真测',
+  parts: [
+    { id: 'plate', label: '底板', shape: 'plate', dims: [100, 60, 6], at: [0, 0, 3] },
+    { id: 'gear', label: '齿轮', shape: 'gear', dims: [40, 10], teeth: 20, hole: 10, at: [0, 0, 20], rot: [90, 0, 0] },
+  ],
+}
+
+test('导出：每种格式的三角面数都和 STEP 一致（不各算一份）', () => {
+  const board = normalize(exportBoardSpec).board
+  const baseline = exportBoard(board, 'step').triangles
+  assert.ok(baseline > 100, `基准面数太少：${baseline}`)
+  for (const key of ['stl', 'obj', '3mf', 'ply']) {
+    const report = exportBoard(board, key)
+    assert.equal(report.triangles, baseline, `${key} 的三角面数和 STEP 不一致`)
+    assert.ok(report.data.length > 200, `${key} 文件太小，八成是空的`)
+    assert.ok(report.volume > 0, `${key} 体积不为正，说明有面反了`)
+  }
+})
+
+test('导出：OBJ 必须连着 .mtl 一起给（否则打开就是一片默认灰）', () => {
+  const board = normalize(exportBoardSpec).board
+  const report = exportBoard(board, 'obj')
+  assert.ok(report.extra && report.extra.ext === 'mtl', 'OBJ 没有附 mtl')
+  assert.match(report.extra.data.toString('utf8'), /newmtl/)
+  assert.match(report.data.toString('utf8'), /usemtl/)
+  assert.match(report.data.toString('utf8'), /^o plate/m, 'OBJ 要按件分段')
+})
+
+test('导出：STL / OBJ 写出去能读回来，面数和包围盒都对得上', () => {
+  // 这也顺带盯着「两份代码各写一套三角化」这类分叉：读回来的面数必须和写出去的一致。
+  const board = normalize(exportBoardSpec).board
+  const compiled = compileBoard(board)
+  let minX = Infinity
+  let maxX = -Infinity
+  for (const part of compiled.parts) {
+    for (const v of part.verts) {
+      if (v[0] < minX) minX = v[0]
+      if (v[0] > maxX) maxX = v[0]
+    }
+  }
+  for (const key of ['stl', 'obj']) {
+    const report = exportBoard(board, key)
+    const decoded = decodeMeshFile(new Uint8Array(report.data), `board.${key}`)
+    assert.equal(decoded.ok, true, `${key} 读不回来：${decoded.ok ? '' : decoded.error}`)
+    assert.equal(decoded.format, key)
+    assert.equal(decoded.model.triangles, report.triangles, `${key} 读回来的面数不一致`)
+    let dMinX = Infinity
+    let dMaxX = -Infinity
+    for (const part of decoded.model.parts) {
+      for (const v of part.verts) {
+        if (v[0] < dMinX) dMinX = v[0]
+        if (v[0] > dMaxX) dMaxX = v[0]
+      }
+    }
+    assert.ok(Math.abs(dMinX - minX) < 0.02 && Math.abs(dMaxX - maxX) < 0.02, `${key} 包围盒对不上`)
+  }
+})
+
+test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
+  const board = normalize(exportBoardSpec).board
+  assert.throws(() => exportBoard(board, 'dxf'), /不支持的导出格式/)
+})
+}
+
