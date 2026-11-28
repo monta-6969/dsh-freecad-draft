@@ -6664,25 +6664,7 @@ function inspectBoard(board, options) {
     // 真正该拦的错——平行轴、交错轴、离得老远的两个锥齿——都被
     // 「两轴相交」这一条挡住了：平行时 den→0，交错时 gap 大。
     if (a.shape === 'bevel' && b.shape === 'bevel') {
-      const u = [a.at[0] - b.at[0], a.at[1] - b.at[1], a.at[2] - b.at[2]]
-      const bb = dot3(A, B)
-      const den = 1 - bb * bb
-      // den → 0 = 两轴平行。锥齿对不可能是平行轴，直接不成立。
-      if (den > 1e-4) {
-        const dd = dot3(u, A)
-        const ee = dot3(u, B)
-        const t = (bb * ee - dd) / den
-        const s = (ee - bb * dd) / den
-        const pa = [a.at[0] + A[0] * t, a.at[1] + A[1] * t, a.at[2] + A[2] * t]
-        const pb = [b.at[0] + B[0] * s, b.at[1] + B[1] * s, b.at[2] + B[2] * s]
-        const gap = Math.hypot(pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2])
-        // 交点必须在两件自己的尺度范围内，不能是「远处理论上相交」。
-        const reachA = Math.hypot(a.at[0] - pa[0], a.at[1] - pa[1], a.at[2] - pa[2])
-        const reachB = Math.hypot(b.at[0] - pb[0], b.at[1] - pb[1], b.at[2] - pb[2])
-        const limitA = Math.max(a.extent[0], a.extent[2]) * 1.5 + 2
-        const limitB = Math.max(b.extent[0], b.extent[2]) * 1.5 + 2
-        if (gap <= 0.5 && reachA <= limitA && reachB <= limitB) return 'fit'
-      }
+      if (bevelPairGap(a, b)) return 'fit'
     }
 
     return 'clash'
@@ -6928,12 +6910,47 @@ function inspectBoard(board, options) {
           continue
         }
         // 机械上它就是「轮子套在轴上」，缺的是那圈内孔。这比「挪开」更接近真问题。
+        //
+        // ⚠ 但**只在它真的套正了的时候**这么说。
+        //
+        // 这条判据（coaxialPair）宽松到「轴心线落在轴的半径圈内 + 1mm」，为的是
+        // 容忍真实的配合间隙——⌀30 的轴、⌀30 的孔，摆的时候差个零点几毫米不算错。
+        // 可这份宽松**不能**借给「所以它们是同一根轴」那个判断：真板子上四个
+        // ⌀50 蜗轮套在 ⌀30 进料套管上，偏心整整 7.00mm。coaxialPair 说「套在轴上」，
+        // inferDrive/coaxialGap 说「不在同一根轴」——两句都对，只是问题不同：
+        // 前者是「这两件有轴孔关系」，后者是「转速通不通」。
+        //
+        // 用户读到的是前者，会以为这句提示只差「补个孔」。可补完孔之后它照样
+        // 转不起来——偏心 7mm 的齿轮咬不到任何东西。所以偏心超差时，提示要改成
+        // 先说**位置**，再说孔。
+        const axisA = axisOfPart(pair.disc)
+        const axisB = axisOfPart(pair.shaft)
+        const delta = [
+          pair.shaft.at[0] - pair.disc.at[0],
+          pair.shaft.at[1] - pair.disc.at[1],
+          pair.shaft.at[2] - pair.disc.at[2],
+        ]
+        const along = dot3(delta, axisA)
+        const offAxis = Math.hypot(
+          delta[0] - axisA[0] * along,
+          delta[1] - axisA[1] * along,
+          delta[2] - axisA[2] * along,
+        )
+        // 和 coaxialGap 同一档容差：横向偏差超过 min(半径)*12% 就不算套正。
+        const R = Math.min(roundOf(pair.disc) ? roundOf(pair.disc).radius : 0, roundOf(pair.shaft) ? roundOf(pair.shaft).radius : 0)
+        const slack = Math.max(0.6, R * 0.12)
+        const askew = offAxis > slack
         missingBore.push({
           code: 'bore',
           level: 'warn',
           parts: [pair.disc.id, pair.shaft.id],
-          message: `${labelOf(pair.disc)} 套在 ${labelOf(pair.shaft)} 上，但这件没有内孔`,
-          hint: `给 ${pair.disc.id} 加 features:[{kind:"bore", dia:轴径}]（建议 ⌀${Math.round(pair.shaft.extent[0])}），或用 insert 声明压配`,
+          message: askew
+            ? `${labelOf(pair.disc)} 和 ${labelOf(pair.shaft)} 轴心差了 ${round2(offAxis)} mm，算不上套在轴上`
+            : `${labelOf(pair.disc)} 套在 ${labelOf(pair.shaft)} 上，但这件没有内孔`,
+          hint: askew
+            ? `先把 ${pair.disc.id} 挪到轴上（横向差 ${round2(offAxis)} mm，容差 ${round2(slack)} mm）——`
+              + `光补内孔它还是转不起来，因为偏心这么大咬不到任何东西。挪正之后再看孔`
+            : `给 ${pair.disc.id} 加 features:[{kind:"bore", dia:轴径}]（建议 ⌀${Math.round(pair.shaft.extent[0])}），或用 insert 声明压配`,
         })
         continue
       }
@@ -9895,6 +9912,58 @@ function commonPerpendicular(a, b, axisA, axisB) {
   return Math.abs(dot3(del, cross))
 }
 
+/**
+ * 两个锥齿轮是不是一对**相交轴**锥齿副（节锥相切）。
+ *
+ * 返回 { gap, reachA, reachB } 或 null（不成立）。判据只有三条：
+ *   1. 两轴不平行（den > 1e-4）——锥齿副是相交轴，平行轴上的两只锥齿是真撞了；
+ *   2. 两条轴线**真的相交**（异面直线最近距离 gap ≤ 0.5mm）；
+ *   3. 交点落在两件自己的尺度范围内，不是「远处理论上相交」。
+ *
+ * ⚠ 这条判据**故意**不去验证节锥角/锥距，理由：本代码库里的 bevel 其实是个
+ * **直齿圆柱**（bevelMesh 按 dims[0]/2 的半径、dims[1] 的宽画，再往小端收 0.55），
+ * 模型里根本没有节锥角这个自由度。硬凑一个「节锥相切」的公式，只会得到一个
+ * 看似严谨、实则和真几何无关的数字（试过 `|√(rA²+rB²) − 中心距| ≤ 齿宽·0.6`，
+ * 真板子上算出 4.525 > 3.840 直接判失败：那式子假设 OBB 中心在外锥距上，
+ * 而实际中心在齿宽中点，差半个齿宽）。
+ *
+ * 所以它的定位是**降噪 + 认副**，不是精确判定：真正该拦的错——平行轴、
+ * 交错轴、离得老远的两个锥齿——都被上面三条挡住了。
+ *
+ * 抽成函数是因为它有两个调用方，而它们**必须**用同一套判据：
+ *   contactOf  —— 把它们从「穿模 error」降成「配合 warn」（不然 4 对好好的
+ *                 锥齿副会被报成穿了 8mm）；
+ *   mechsOf    —— 把它们认成一条传动副（不然锥齿盘永远没有转速，动画里一动不动）。
+ * 从前 mechsOf 完全不认锥齿副，于是 `spinsOf` 推转速时走到刀锥齿盘就断了：
+ * 真板子上 4 个角锥齿轮 + 4 个刀锥齿盘共 8 件，只有 4 个刀锥齿盘拿到转速
+ * （靠同轴串联从刀轴传过来的），4 个角锥齿轮一个转数都没有。
+ */
+function bevelPairGap(a, b) {
+  if (!a || !b) return null
+  if (a.shape !== 'bevel' || b.shape !== 'bevel') return null
+  if (!Array.isArray(a.at) || !Array.isArray(b.at)) return null
+  const A = axisOfPart(a)
+  const B = axisOfPart(b)
+  const u = [a.at[0] - b.at[0], a.at[1] - b.at[1], a.at[2] - b.at[2]]
+  const bb = dot3(A, B)
+  const den = 1 - bb * bb
+  // den → 0 = 两轴平行。锥齿对不可能是平行轴，直接不成立。
+  if (!(den > 1e-4)) return null
+  const dd = dot3(u, A)
+  const ee = dot3(u, B)
+  const t = (bb * ee - dd) / den
+  const s = (ee - bb * dd) / den
+  const pa = [a.at[0] + A[0] * t, a.at[1] + A[1] * t, a.at[2] + A[2] * t]
+  const pb = [b.at[0] + B[0] * s, b.at[1] + B[1] * s, b.at[2] + B[2] * s]
+  const gap = Math.hypot(pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2])
+  const reachA = Math.hypot(a.at[0] - pa[0], a.at[1] - pa[1], a.at[2] - pa[2])
+  const reachB = Math.hypot(b.at[0] - pb[0], b.at[1] - pb[1], b.at[2] - pb[2])
+  const limitA = Math.max(a.extent[0], a.extent[2]) * 1.5 + 2
+  const limitB = Math.max(b.extent[0], b.extent[2]) * 1.5 + 2
+  if (!(gap <= 0.5) || !(reachA <= limitA) || !(reachB <= limitB)) return null
+  return { gap, reachA, reachB }
+}
+
 // ---------------------------------------------------------------------------
 // 啮合求解：声明 kind:"mesh" 就该真的咬上 —— 摆到中心距上 + 齿槽对上
 // ---------------------------------------------------------------------------
@@ -10420,6 +10489,27 @@ function mechsOf(board) {
       add('worm', a.id, b.id, { auto: true })
     }
   }
+
+  // 锥齿副：两轴**相交**、交点落在两件尺度内，就是一对节锥相切的锥齿。
+  //
+  // 这一段以前完全没有。后果是锥齿副在 mechsOf 里根本不存在，于是：
+  //   · 4 对「刀锥齿盘 ↔ 角锥齿轮」一条传动副都认不出来；
+  //   · spinsOf 推转速时走到锥齿盘就断，4 个角锥齿轮永远没有转数；
+  //   · 动画里锥齿盘跟着刀轴转，可咬在它上面的角锥齿轮一动不动——
+  //     那是最刺眼的一种「看着像在动，其实没接上」。
+  //
+  // 判据复用 bevelPairGap：和 contactOf 里「把锥齿从穿模降成配合」用的是
+  // **同一个函数**，两处对「什么算一对锥齿副」不可能各说各的。
+  for (let index = 0; index < parts.length; index += 1) {
+    const a = parts[index]
+    if (a.shape !== 'bevel') continue
+    for (let other = index + 1; other < parts.length; other += 1) {
+      const b = parts[other]
+      if (b.shape !== 'bevel') continue
+      if (!bevelPairGap(a, b)) continue
+      add('bevel', a.id, b.id, { auto: true })
+    }
+  }
   return mechs
 }
 
@@ -10556,6 +10646,21 @@ function stepOf(mech, from, to) {
     if (!teethFrom || !teethTo) return null
     return { ratio: teethTo / teethFrom, sign: reversesOf(mech, from, to) ? -1 : 1 }
   }
+  // 锥齿副：相交轴，齿数比照常用 n_to = n_from · z_from / z_to。
+  //
+  // 真正严格的锥齿应该用「锥距比」，但那要节锥角，而本仓库的 bevel 是个
+  // **直齿圆柱**（见 bevelPairGap 的说明）——没有锥角可用。好在等齿数的
+  // miter 对（真板子上就是 24 对 24）两套说法给出同一个数，而齿数比至少
+  // 保证了「大轮慢、小轮快」这个方向是对的。这比「完全不传」诚实得多：
+  // 以前锥齿副根本不成边，角锥齿轮连转数都没有。
+  if (mech.kind === 'bevel') {
+    const teethFrom = Math.round(from.teeth || 0)
+    const teethTo = Math.round(to.teeth || 0)
+    if (!teethFrom || !teethTo) return null
+    // 相交轴的两只锥齿，从节点看过去是**反向**转（一只的齿从另一只的齿槽里出来）。
+    // 真板子上的 4 对 miter 都是 90° 交角、等齿数，正是教科书里的换向副。
+    return { ratio: teethTo / teethFrom, sign: -1 }
+  }
   // 同轴串联：同一根轴上的两件，转速**一模一样**（传动比 1、同向）。
   //
   // 这一支必须单独写。以前 coaxial 掉进了下面「带/链」那条兜底，
@@ -10634,29 +10739,30 @@ function rotationLinksOf(board) {
   }
 
   // 并查集：两件轴线重合就并成一组（同一根物理轴）。
+  //
+  // ⚠ 这里**必须**调 coaxialGap，不能自己再写一份容差。
+  //
+  // 从前这里手算的是 `Math.max(1, min(radiusA, radiusB) * 0.5)`，而
+  // coaxialGap（inferDrive 用的那份）是 `max(0.6, ... * 0.12)`——同一个问题
+  // 「这两件在不在同一根轴上」，两块代码给出差 4 倍的答案。
+  //
+  // 后果不是数字难看，是**一处真实的装配错误被藏住了**：真板子上四个蜗轮
+  // （⌀50）套在 ⌀30 的进料套管上，偏心整整 **7.00mm**——根本装不上去。
+  // coaxialGap 算出来 7.0 > 1.8，判定「不在同一根轴」，inferDrive 于是
+  // 认不出这条同轴关系（simulate 把四个蜗轮列进 unreached，这是对的）；
+  // 可这里的 7.5mm 容差把它放过，spinsOf 于是理直气壮地说四个蜗轮
+  // 「被套管带到了 28.8rpm」——检查器一边说没接上、一边算出转速。
+  //
+  // 现在只有一份判据。同轴就是同轴，偏心 7mm 的两个件**不是**一根轴。
   const gaps = new Map()
   for (let i = 0; i < seated.length; i += 1) {
     for (let j = i + 1; j < seated.length; j += 1) {
       const a = seated[i]
       const b = seated[j]
-      const A = roundOf(a)
-      const B = roundOf(b)
-      // 轴向必须平行。
-      const dot = Math.abs(A.axis[0] * B.axis[0] + A.axis[1] * B.axis[1] + A.axis[2] * B.axis[2])
-      if (dot < 0.995) continue
-      // 横向偏差：b 的中心到 a 的轴线有多远。
-      const delta = [b.at[0] - a.at[0], b.at[1] - a.at[1], b.at[2] - a.at[2]]
-      const along = dot3(delta, A.axis)
-      const perp = Math.hypot(
-        delta[0] - A.axis[0] * along,
-        delta[1] - A.axis[1] * along,
-        delta[2] - A.axis[2] * along,
-      )
-      // 容差：较细那件的半径，但不小于 1mm。轴上的件本来就该贴得很准。
-      const radius = Math.min(A.radius, B.radius)
-      if (perp > Math.max(1, radius * 0.5)) continue
+      const gap = coaxialGap(a, b)
+      if (!gap || !gap.ok) continue
       union(a.id, b.id)
-      gaps.set(key(a.id, b.id), { along, perp })
+      gaps.set(key(a.id, b.id), { along: gap.along, perp: gap.perp })
     }
   }
 
@@ -10768,6 +10874,22 @@ function spinsOf(board) {
       }
     }
   }
+  // 支撑件（轴承/轴承座）从「报告」里摘掉，但**不**从传播图里摘。
+  //
+  // 它们焊在机架上，转速这一栏不该有它们：真板子上 8 个蜗杆座全部拿到
+  // 「1440rpm 正」，于是 driveText 印出「上蜗杆座 前 1440rpm 正、前蜗杆座 后
+  // 1440rpm 正……」——四个铸件被说成跟蜗杆同速在转。
+  //
+  // 为什么不干脆不让它们进图：轴是从轴承内孔里穿过去的，这条轴向关系是真的，
+  // 留着它当传导点，将来要区分「内圈转、外圈不转」时还有地方挂。
+  // 后果也要说清楚：摘掉之后同一条直线上的件仍然**相邻**（中间点去掉不影响
+  // 剩下的两件相邻），所以传播不受影响——这一点在测试里钉住了。
+  for (const part of parts) {
+    if (!SUPPORT_SHAPES.includes(part.shape)) continue
+    // 除非用户**显式**给它写了 spin——那就照用户的意思来，别自作主张。
+    if (finiteNumber(part.spin) && part.spin !== 0) continue
+    spins.delete(part.id)
+  }
   return { spins, racks, loops, seeds: seeds.map((part) => part.id) }
 }
 
@@ -10845,6 +10967,7 @@ function coaxialGap(a, b) {
 const SPIN_SHAPES = ['gear', 'helical', 'herringbone', 'sprocket', 'pulley', 'ratchet', 'geneva', 'cam', 'worm', 'screw']
 
 /**
+
  * 「会转」但**不进传动比推断**的形状。
  *
  * 上面的 SPIN_SHAPES 兼着两个身份：① 判定「这件转不转」（动画要不要让它转）
@@ -10860,6 +10983,35 @@ const SPIN_SHAPES = ['gear', 'helical', 'herringbone', 'sprocket', 'pulley', 'ra
  * 转速就照传。声明是用户的判断，不该被「我推断不出来」连坐。
  */
 const SPIN_DECLARED_SHAPES = [...SPIN_SHAPES, 'bevel']
+
+/**
+ * 固定在机架上、**永远不是回转件**的形状。
+ *
+ * `bearing` 在这个模型里是 [外径, 内孔, 宽] 的轴承/轴承座，它是**支撑**：
+ * 轴从它的内孔里穿过去，它自己焊在机架上不动。
+ *
+ * 三个地方必须对这件事有同一个答案，从前各写各的：
+ *   · 带/链检查   —— 带绕不到轴承座上（上一轮修的）；
+ *   · 转速传播   —— 顺着同轴串联推转速时，**不能把轴承座算成被带动的件**；
+ *   · 动画         —— 它不该转。
+ *
+ * 第二处漏掉的后果是具体的一组假数字：真板子上 8 个蜗杆座全部拿到
+ * 「1440rpm 正」，`driveText` 于是印出「上蜗杆座 前 1440rpm 正、
+ * 前蜗杆座 后 1440rpm 正……」——四个焊死的铸件被说成在转，而且转速跟蜗杆一样。
+ * 它们确实和蜗杆**同一根轴线**（轴从里面穿过去），可「同轴」不等于「同一个转速」：
+ * 轴在轴承里转，轴承不动。
+ *
+ * ⚠ 只是**不报**，不是从图里删掉。轴穿过轴承的两端仍然是同一根轴——把轴承
+ * 从同轴串联里摘掉不会断开传播（同一条直线上去掉中间点，两边的件照样相邻），
+ * 但留着它当代导点更稳妥，将来要做「轴承内外圈分别有转速」时也有地方挂。
+ */
+const SUPPORT_SHAPES = ['bearing']
+
+/** 这件是回转件吗（会转、且转速该被报出来）。 */
+function isRotor(part) {
+  if (!part) return false
+  return SPIN_DECLARED_SHAPES.includes(part.shape) && !SUPPORT_SHAPES.includes(part.shape)
+}
 
 /**
  * 从几何推断传动拓扑。返回边表，每条边说清楚「谁带谁、什么关系、比是多少、凭什么这么认」。
@@ -11842,7 +11994,11 @@ function simulate(board, options) {
     }
     // 用 SPIN_DECLARED_SHAPES：锥齿轮不进传动比推断（相交轴是另一套算法），
     // 但只要 links 里声明过关系，转速就该照传——否则声明了也白声明。
-    if (!SPIN_DECLARED_SHAPES.includes(part.shape)) continue
+    //
+    // ⚠ 支撑件（轴承座）要挡在这里：它和蜗杆**同轴**（轴从内孔里穿过去），
+    // 可它焊在机架上不转。镀进 speeds 的后果是摘要把四个铸件印成「1440rpm 正」，
+    // 而且动画会让它们跟着转。判据和 spinsOf 用同一个 isRotor。
+    if (!isRotor(part)) continue
     speeds.push({
       id: part.id,
       label: labelOf(part),

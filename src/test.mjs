@@ -2894,7 +2894,19 @@ test('相交轴锥齿轮副按配合处理，交错/平行轴的锥齿对仍然�
   })
   const miterReport = inspectBoard(miter.board)
   assert.equal(miterReport.counts.clash, 0, '相交轴锥齿对不该报 clash')
-  assert.equal(miterReport.counts.fitlike, 1, '它该落进「按配合处理」那一列，而不是消失')
+  // ⚠ 这一条以前断言的是 fitlike === 1（「落进按配合处理那一列」）。
+  //
+  // 现在它更强：mechsOf 把这对**认成了一条锥齿传动副**，于是它和齿轮啮合
+  // 走同一条路——先进 allied，再由 declaredIssue 判「物理上装不装得进去」。
+  // 认成传动副比「含糊地按配合处理」准得多：前者说得出这是哪一对、
+  // 谁带动谁、转速多少；后者只是把 error 降成 warn。
+  //
+  // 所以 fitlike 归 0 是**变好**，不是消失。要钉的是「仍然一条 error 都没有，
+  // 而且这对确实被认成了传动副」。
+  assert.equal(miterReport.counts.fitlike, 0, '认成传动副之后不必再单列「按配合处理」')
+  assert.equal(miterReport.counts.errors, 0, '相交轴锥齿对一条 error 都不该有')
+  const miterMechs = mechsOf(miter.board).filter((mech) => mech.kind === 'bevel')
+  assert.equal(miterMechs.length, 1, '这对锥齿必须被认成一条传动副，而不是被静默放过')
 
   // 反例一：交叉轴（两轴垂直但**错开 6mm**，并不相交）——必须仍然报 clash。
   // 这一组是关键：只判「两轴垂直」会把它放过，而它真的是两件硬怼在一起。
@@ -9066,5 +9078,175 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     const report = inspectBoard(board)
     const crossed = report.families.filter((family) => family.suggest === null && family.why.some((x) => x.includes('跨工位')))
     assert.ok(crossed.length >= 1, '跨工位的族该被标出来：' + JSON.stringify(report.families.map((f) => [f.a.name, f.b.name, f.why])))
+  })
+}
+
+// ---- 转速该不该算给这一件：三条判据各管一件事 -------------------------------
+{
+  test('锥齿副要真的成「一对」：相交轴认、交错/平行/离太远都不认', () => {
+    // mechsOf 从前**完全不认锥齿副**。后果是一副实实在在的相交轴锥齿
+    // 在传动链里不存在：刀锥齿盘跟着刀轴转，咬在它上面的角锥齿轮一动不动，
+    // spinsOf 推转速时走到锥齿盘就断了。
+    //
+    // 现在它按 bevelPairGap 认，判据和 contactOf 里「把锥齿从穿模降成配合」
+    // 共用同一个函数——两处对「什么算一对锥齿」不可能各说各的。
+
+    // 正例：真板子那对（刀锥齿盘 p49 ↔ 角锥齿轮 p50）。
+    const miter = normalize({
+      parts: [
+        { id: 'disc', label: '上刀锥齿盘', shape: 'bevel', dims: [40, 6.4], teeth: 24, hole: 15, at: [0, -52.2, 69], rot: [90, 0, 0] },
+        { id: 'pinion', label: 'A 角锥齿轮', shape: 'bevel', dims: [40, 6.4], teeth: 24, hole: 20, at: [16.8, -69, 69], rot: [0, 90, 0] },
+      ],
+    }).board
+    const pairs = mechsOf(miter).filter((mech) => mech.kind === 'bevel')
+    assert.equal(pairs.length, 1, `相交轴锥齿对必须认成一副，得到 ${pairs.length}`)
+    assert.deepEqual([pairs[0].a, pairs[0].b].sort(), ['disc', 'pinion'])
+
+    // 反例一：交错轴（垂直但错开 6mm，两轴并不相交）。
+    const skew = normalize({
+      parts: [
+        { id: 'a', shape: 'bevel', dims: [40, 20], teeth: 24, hole: 10, at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'b', shape: 'bevel', dims: [40, 20], teeth: 24, hole: 10, at: [0, 0, 6], rot: [0, 90, 0] },
+      ],
+    }).board
+    assert.equal(mechsOf(skew).filter((m) => m.kind === 'bevel').length, 0, '交错轴不是锥齿副')
+
+    // 反例二：平行轴（den → 0）。
+    const parallel = normalize({
+      parts: [
+        { id: 'a', shape: 'bevel', dims: [40, 20], teeth: 24, hole: 10, at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'b', shape: 'bevel', dims: [40, 20], teeth: 24, hole: 10, at: [30, 0, 0], rot: [90, 0, 0] },
+      ],
+    }).board
+    assert.equal(mechsOf(parallel).filter((m) => m.kind === 'bevel').length, 0, '平行轴不是锥齿副')
+
+    // 反例三：真正相交，可交点在 90mm 开外——出了两件自己的尺度。
+    const far = normalize({
+      parts: [
+        { id: 'a', shape: 'bevel', dims: [40, 20], teeth: 24, hole: 10, at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'b', shape: 'bevel', dims: [200, 20], teeth: 24, hole: 10, at: [0, 90, 0], rot: [0, 90, 0] },
+      ],
+    }).board
+    assert.equal(mechsOf(far).filter((m) => m.kind === 'bevel').length, 0, '交点在两件尺度之外，不是这一对在啮合')
+  })
+
+  test('锥齿副真的把转速传下去了，而且换向', () => {
+    // 「认成一副」还不够——要真的推得出转速。这一条钉两件事：
+    //   1. stepOf 认 bevel 这种 kind（少了它，边在图里但转速永远是空的）；
+    //   2. 相交轴锥齿从节点看过去反向（sign = -1）。
+    //
+    // 不给这一条的话，删掉 stepOf 里那个 if (mech.kind === 'bevel') 会**静默通过**：
+    // 边还在，问「有没有这副」照样答有。
+    const board = normalize({
+      parts: [
+        { id: 'shaft', label: '刀轴', shape: 'cylinder', dims: [30, 200], at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'disc', label: '刀锥齿盘', shape: 'bevel', dims: [40, 6.4], teeth: 24, hole: 30, at: [0, -52.2, 0], rot: [90, 0, 0] },
+        { id: 'pinion', label: '角锥齿轮', shape: 'bevel', dims: [40, 6.4], teeth: 24, hole: 20, at: [16.8, -69, 0], rot: [0, 90, 0] },
+      ],
+    }).board
+    // 把驱动源写在轴上，让转速流经同轴边到锥齿盘，再经锥齿副到角锥齿轮。
+    board.parts.find((part) => part.id === 'shaft').spin = 240
+    const { spins } = spinsOf(board)
+    assert.ok(spins.has('disc'), '锥齿盘该从轴上拿到转速')
+    assert.ok(spins.has('pinion'), '角锥齿轮必须被锥齿副带起来——这是这条测试的全部意义')
+    const disc = spins.get('disc').rpm
+    const pinion = spins.get('pinion').rpm
+    assert.equal(Math.abs(pinion), Math.abs(disc), '等齿数的 miter 对，转速大小该一样')
+    assert.equal(Math.sign(pinion), -Math.sign(disc), '相交轴锥齿反向')
+  })
+
+  test('轴承座焊在机架上：转速表里不该有它，但同轴传动不能被它掐断', () => {
+    // 真板子上 8 个蜗杆座全部拿到「1440rpm 正」，driveText 印出
+    // 「上蜗杆座 前 1440rpm 正、前蜗杆座 后 1440rpm 正……」——
+    // 四个铸件被说成跟蜗杆同速在转。
+    //
+    // 原因：蜗杆轴从轴承内孔里穿过去，两件**同一根轴线**，同轴串联就把转速
+    // 顺着传给了轴承座。可「同轴」不等于「同一个转速」：轴在轴承里转，轴承不动。
+    const board = normalize({
+      parts: [
+        { id: 'worm', label: '上蜗杆', shape: 'worm', dims: [14, 180], at: [0, 0, 0], rot: [0, 90, 0] },
+        { id: 'brg', label: '上蜗杆座 前', shape: 'bearing', dims: [30, 14, 10], at: [-55, 0, 0], rot: [0, 90, 0] },
+        { id: 'pul', label: '上蜗杆分动轮', shape: 'pulley', dims: [38, 14], at: [95, 0, 0], rot: [0, 90, 0] },
+      ],
+    }).board
+    board.parts.find((part) => part.id === 'worm').spin = 1440
+    const { spins } = spinsOf(board)
+    assert.ok(spins.has('worm'), '主动件自己当然在转')
+    assert.equal(spins.has('brg'), false, '轴承座焊在机架上，转速表里不该有它')
+    // ⚠ 关键的一半：轴承座是轴上的**中间点**，把它摘掉不能把传播掐断。
+    // 只断言「brg 不在」的话，一个「干脆不要同轴边」的实现也能通过——
+    // 而那会让分动轮一起消失，链路反而断得更彻底。
+    assert.ok(spins.has('pul'), '轴承座只是不报，不能顺手把跨过它的同轴关系也掐掉')
+
+    // 显式写了 spin 就照用户的意思来——那是用户明确说「这圈在转」
+    // （比如轴承内圈、或者干脆是别的件）。
+    const explicit = normalize({
+      parts: [
+        { id: 'worm', label: '上蜗杆', shape: 'worm', dims: [14, 180], at: [0, 0, 0], rot: [0, 90, 0] },
+        { id: 'brg', label: '转速计测头', shape: 'bearing', dims: [30, 14, 10], at: [-55, 0, 0], rot: [0, 90, 0] },
+      ],
+    }).board
+    explicit.parts.find((part) => part.id === 'brg').spin = 60
+    assert.ok(spinsOf(explicit).spins.has('brg'), '用户显式写了 spin 就该留着')
+  })
+
+  test('偏心装的轮子不算「套在轴上」——别让补内孔的提示盖住真问题', () => {
+    // 真板子上四个 ⌀50 蜗轮套在 ⌀30 进料套管上，偏心整整 7.00mm，根本装不上去。
+    //
+    // 旧话是「上蜗轮 套在 上进料套管 上，但这件没有内孔」——用户读完只会去补孔，
+    // 补完照样转不起来：偏心 7mm 的齿轮咬不到任何东西。
+    //
+    // 两件事必须分开说：套正了缺孔 → 补孔；没套正 → 先挪位置。
+    const askew = normalize({
+      parts: [
+        { id: 'tube', label: '进料套管', shape: 'sleeve', dims: [30, 88], at: [0, 26, 69], rot: [90, 0, 0] },
+        { id: 'wheel', label: '上蜗轮', shape: 'gear', dims: [50, 12], teeth: 50, at: [0, 62, 76], rot: [90, 0, 0] },
+      ],
+    }).board
+    const bad = inspectBoard(askew).issues.filter((issue) => issue.code === 'bore')
+    assert.equal(bad.length, 1, `该有一条 bore 提示，得到 ${JSON.stringify(bad.map((i) => i.message))}`)
+    assert.match(bad[0].message, /差了 7 mm/, '要说清差了多少毫米，不能只说「没套正」')
+    assert.match(bad[0].message, /算不上套在轴上/, '不能一边偏 7mm 一边说它套在轴上')
+    assert.match(bad[0].hint, /挪|位置/, '提示要先说位置问题')
+    assert.doesNotMatch(bad[0].message, /没有内孔/, '偏心的时候缺孔不是首要问题')
+
+    // 正面对照：真套正了（偏心 0）还是那句「没有内孔」。
+    // 少了这一组，一个「永远报偏心」的实现照样通过。
+    const straight = normalize({
+      parts: [
+        { id: 'tube', label: '进料套管', shape: 'sleeve', dims: [30, 88], at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'wheel', label: '上蜗轮', shape: 'gear', dims: [50, 12], teeth: 50, at: [0, 0, 0], rot: [90, 0, 0] },
+      ],
+    }).board
+    const good = inspectBoard(straight).issues.filter((issue) => issue.code === 'bore')
+    assert.equal(good.length, 1, '套正的轮子照样缺孔')
+    assert.match(good[0].message, /没有内孔/, '套正的才该说缺内孔')
+  })
+
+  test('同轴容差只有一份：偏心 7mm 的件不许被当成同一根轴', () => {
+    // rotationLinksOf 曾经自己手算容差 `max(1, min(rA,rB) * 0.5)`，
+    // 而 coaxialGap（inferDrive 用的那份）是 `max(0.6, ... * 0.12)`——
+    // 同一个「这两件在不在同一根轴上」，两块代码给出差 4 倍的答案。
+    //
+    // 后果不是数字难看，是一处真实的装配错误被藏住了：7mm 偏心被
+    // 7.5mm 的容差放过，spinsOf 于是说四个蜗轮「被套管带到了 28.8rpm」，
+    // 而同一块板上的 simulate 说它们根本没被带起来——检查器自相矛盾。
+    const build = (perp) => normalize({
+      parts: [
+        { id: 'tube', label: '进料套管', shape: 'sleeve', dims: [30, 88], at: [0, 0, 0], rot: [0, 90, 0] },
+        { id: 'wheel', label: '上蜗轮', shape: 'gear', dims: [50, 12], teeth: 50, at: [0, perp, 0], rot: [0, 90, 0] },
+        { id: 'driver', label: '电机', shape: 'cylinder', dims: [40, 60], at: [-100, 0, 0], rot: [0, 90, 0] },
+      ],
+    }).board
+    // 驱动源放在套管轴线上，转速要沿同轴关系走到轮子那里。
+    const near = build(0)
+    near.parts.find((part) => part.id === 'tube').spin = 600
+    assert.ok(spinsOf(near).spins.has('wheel'), '套正的轮子该被同轴带到')
+
+    // 偏心 7mm：min radius = 15，容差 1.8mm。必须挡住。
+    // ⚠ 这一组是关键——7mm 正好落在旧容差（7.5mm）内侧、新容差（1.8mm）外侧。
+    const far = build(7)
+    far.parts.find((part) => part.id === 'tube').spin = 600
+    assert.equal(spinsOf(far).spins.has('wheel'), false, '偏心 7mm 不是同一根轴，不许传转速')
   })
 }
