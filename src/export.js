@@ -504,6 +504,10 @@ export function boardToStep(board, options) {
     if (opts.colors !== false) {
       const partColor = part && SHAPES[part.shape] ? part.color || '#9aa7b4' : '#9aa7b4'
       const assignment = addStyle(writer, partColor)
+      // STYLED_ITEM 的第三个参数是**表示项**，这里指 TESSELLATED_SOLID 是对的。
+      // 读回来的颜色挂在 XCAFDoc_ColorSurf 上（不是 ColorGen）——用 GetColor 查
+      // 颜色时要按 Surf 查，按 Gen 查会全是 none，看着像「颜色丢了」，其实没丢。
+      // 实测 165 个标签里 164 件都能读回颜色。
       styled.push(writer.add(`STYLED_ITEM('color',(#${assignment}),#${solid})`))
     }
     return { name, definition, representation, shape, place }

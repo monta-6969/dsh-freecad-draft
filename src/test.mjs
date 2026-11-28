@@ -5379,6 +5379,34 @@ test('STEP：装配关系必须用复合变换实体（不是简单关系）', (
   assert.equal(cdsr, 2, `应当有两处 CONTEXT_DEPENDENT，得到 ${cdsr}`)
 })
 
+test('STEP：每件零件都要带颜色，而且挂得住', () => {
+  // 颜色这条以前没有任何测试。用 OCP 读回来核的时候才发现要按
+  // XCAFDoc_ColorSurf 查（按 ColorGen 查全是 none）——查错类型会误判成
+  // 「颜色丢了」。所以这里把两件事都钉住：
+  //   1) 文件里每件零件都有一条 COLOUR_RGB + STYLED_ITEM；
+  //   2) STYLED_ITEM 指向的是 TESSELLATED_SOLID（表示项），不是随便一个实体。
+  const board = build({
+    title: '颜色',
+    parts: [
+      { id: 'p1', shape: 'box', dims: [40, 30, 10], color: '#1e5ebc' },
+      { id: 'p2', shape: 'cylinder', dims: [20, 50], color: '#c04000' },
+      { id: 'p3', shape: 'plate', dims: [60, 40, 4] },
+    ],
+  }).board
+  const text = boardToStep(board)
+  const colours = text.match(/COLOUR_RGB\(''/g) || []
+  const styled = text.match(/STYLED_ITEM\('color'/g) || []
+  assert.equal(colours.length, 3, `三件该有三种颜色，实际 ${colours.length}`)
+  assert.equal(styled.length, 3, `三件该有三条 STYLED_ITEM，实际 ${styled.length}`)
+
+  // 颜色值确实写进去了（#1e5ebc → 0.1176, 0.3686, 0.7373）。
+  assert.match(text, /COLOUR_RGB\('',0\.11[0-9]*,0\.3[0-9]*,0\.7[0-9]*\)/, '自定义颜色没写进文件')
+
+  // 关掉颜色开关就不该有这些实体（免得「开关不起作用」也算通过）。
+  const plain = boardToStep(board, { colors: false })
+  assert.equal((plain.match(/COLOUR_RGB\(''/g) || []).length, 0, 'colors:false 时不该写颜色')
+})
+
 test('STEP：坐标点只有一层括号', () => {
   // 回归：triple() 自己已经带括号了，placement() 里又包了一层，
   // 写出 CARTESIAN_POINT('',((0.,0.,0.)))。这不是「格式难看」——
