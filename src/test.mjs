@@ -352,6 +352,34 @@ test('显示模式：原理 / 真实两档，只改几何细节', () => {
   const realIssues = inspectBoard({ ...real, parts: real.parts.map((p) => ({ ...p, at: [0, 0, 0] })) })
   const clashOf = (result) => result.issues.filter((issue) => issue.code === 'clash').length
   assert.equal(clashOf(plainIssues), clashOf(realIssues), '换显示模式不该改变装不装得上')
+
+  // 6) 螺孔的孔壁也要有真螺纹。
+  //    以前 tap 那条分支根本不看 detail：两种模式产出**逐字节相同**的网格
+  //    （⌀8 通孔都是 104 顶点 / 54 面），真实模式对螺纹孔什么都没做。
+  //    「螺丝和螺纹孔一模一样于现实」里，螺纹孔这一半一直是缺的。
+  const tapBoard = (detail) =>
+    ok({
+      parts: [
+        {
+          id: 'plate',
+          shape: 'plate',
+          dims: [80, 60, 12],
+          at: [0, 0, 0],
+          detail,
+          features: [{ kind: 'tap', at: [0, 0], dia: 8, pitch: 1.25 }],
+        },
+      ],
+    })
+  const tapPlain = compileBoard(tapBoard('principle')).parts[0]
+  const tapReal = compileBoard(tapBoard('real')).parts[0]
+  assert.ok(
+    tapReal.faces.length > tapPlain.faces.length * 1.5,
+    `螺孔在真实模式该有真牙（面数 ${tapReal.faces.length} vs ${tapPlain.faces.length}）`,
+  )
+  // 螺纹必须待在板的厚度里，不许戳出来。
+  const zs = tapReal.verts.map((v) => v[2])
+  assert.ok(Math.abs(Math.min(...zs) + 6) < 0.01, `孔壁不许超出底面（${Math.min(...zs)}）`)
+  assert.ok(Math.abs(Math.max(...zs) - 6) < 0.01, `孔壁不许超出顶面（${Math.max(...zs)}）`)
 })
 
 test('新形状都有中文名，分类面板上不会显示英文 key', () => {

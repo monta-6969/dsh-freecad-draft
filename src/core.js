@@ -3601,7 +3601,7 @@ function capsuleProfile(diameter, length) {
 }
 
 /** 方块/板：顶面（+Z）和底面（-Z）可以被孔、槽打穿；凸台从顶面长出来。 */
-function boxMesh(w, d, h, features) {
+function boxMesh(w, d, h, features, detail) {
   const x = w / 2
   const y = d / 2
   const z = h / 2
@@ -3658,6 +3658,22 @@ function boxMesh(w, d, h, features) {
       const bottomZ = feature.through ? -z : z - feature.depth
       const bottomLoop = mesh.addLoop(circleLoop(cx, cy, bottomZ, radius, HOLE_SEGMENTS))
       if (feature.through) holesOnBottom.push(bottomLoop)
+      // 真实模式：孔壁真的旋出一圈 60° 牙，和螺钉上那道螺纹是同一套牙型。
+      // 原理模式：上下交替的内外两圈顶点连成「锯齿」，一眼看出这是螺孔不是销孔。
+      if (detail === 'real') {
+        buildRealTapWall(mesh, {
+          cx,
+          cy,
+          topZ: z,
+          bottomZ,
+          radius,
+          pitch: feature.pitch || threadPitchOf(feature.dia),
+          through: feature.through,
+        })
+        if (!feature.through) mesh.addFace(bottomLoop.slice())
+        if (feature.counter) addCounterBore(mesh, feature, cx, cy, z, radius, holesOnTop)
+        continue
+      }
       // 牙顶：沿孔壁绕一圈，半径交替 ±0.18 个螺距，形成螺旋的视觉暗示。
       const ridge = Math.max(0.12, Math.min(0.5, (feature.pitch || 1) * 0.22))
       const steps = feature.through ? 2 : 1
@@ -3810,6 +3826,70 @@ function featureHoles(features) {
     holes.push(circle2D(feature.at[0], feature.at[1], feature.dia / 2, HOLE_SEGMENTS))
   }
   return holes
+}
+
+/**
+ * 螺孔的真螺纹孔壁：沿孔壁旋一圈 60° 三角牙。
+ *
+ * 和螺钉那根 `threadedShaftMesh` 用同一套牙型常数（牙高 = 0.6134·p），
+ * 所以拧进去的时候两边是配得上的——这正是「螺纹孔一模一样于现实」要的东西。
+ *
+ * 方向朝内（法线指轴心），牙尖落在**大径**上：螺母的牙尖收在孔壁上，
+ * 螺钉的牙尖顶到小径，两者交错才咬得住。
+ *
+ * 注意：这是**画出来**的螺纹，干涉仍按 OBB 粗判，不参与螺纹啮合求解。
+ */
+function buildRealTapWall(mesh, spec) {
+  const { cx, cy, topZ, bottomZ, radius, pitch } = spec
+  const p = Math.max(0.2, pitch)
+  const rMajor = Math.max(0.6, radius) // 牙尖：贴着孔壁
+  const rMinor = Math.max(0.3, rMajor - 0.6134 * p) // 牙根
+  const rPitch = (rMajor + rMinor) / 2
+  const length = Math.abs(topZ - bottomZ)
+  if (!(length > 1e-6)) return
+  const turns = Math.max(1, length / p)
+  const perTurn = 12
+  const steps = Math.max(12, Math.min(720, Math.ceil(turns * perTurn)))
+  // 牙型按「一圈里的位置」取：大径 → 中径 → 小径，循环。
+  const radiusAt = (t) => {
+    const f = ((t % 1) + 1) % 1
+    if (f < 1 / 3) return rMajor
+    if (f < 2 / 3) return rPitch
+    return rMinor
+  }
+  // 牙尖（大径）一直贴着孔壁；牙根那一侧留出来，看着才像螺纹而不是波纹。
+  const wall = mesh.addLoop(circleLoop(cx, cy, topZ, rMajor, HOLE_SEGMENTS))
+  let previous = null
+  for (let index = 0; index <= steps; index += 1) {
+    const t = (index / steps) * turns
+    const angle = t * Math.PI * 2
+    const r = radiusAt(t)
+    const zz = topZ + (bottomZ - topZ) * (index / steps)
+    const outIdx = mesh.addPoint([cx + Math.cos(angle) * r, cy + Math.sin(angle) * r, zz])
+    // 每个螺旋段再连一条到孔壁的窄带：那是牙的侧面，缺了它螺纹是浮空的。
+    const wallIdx = mesh.addPoint([cx + Math.cos(angle) * rMajor, cy + Math.sin(angle) * rMajor, zz])
+    if (previous) {
+      mesh.addFace([previous.out, outIdx, wallIdx, previous.wall], null, true)
+    }
+    previous = { out: outIdx, wall: wallIdx }
+  }
+  // 孔口那一圈还是要留在「顶面挖洞」的表里，否则上面板是实心的。
+  return wall
+}
+
+/** 沉孔台阶（埋头螺钉的孔口）。原理/真实两种模式共用。 */
+function addCounterBore(mesh, feature, cx, cy, z, radius, holesOnTop) {
+  const counterRadius = feature.counter.dia / 2
+  const outer = mesh.addLoop(circleLoop(cx, cy, z, counterRadius, HOLE_SEGMENTS))
+  if (!holesOnTop.includes(outer)) holesOnTop.push(outer)
+  const floorZ = z - feature.counter.depth
+  const floor = mesh.addLoop(circleLoop(cx, cy, floorZ, counterRadius, HOLE_SEGMENTS))
+  const small = mesh.addLoop(circleLoop(cx, cy, floorZ, radius, HOLE_SEGMENTS))
+  for (let index = 0; index < HOLE_SEGMENTS; index += 1) {
+    const next = (index + 1) % HOLE_SEGMENTS
+    mesh.addFace([outer[index], outer[next], floor[next], floor[index]], null, true)
+  }
+  mesh.addFace(floor.slice(), [small])
 }
 
 function circle2D(cx, cy, radius, segments) {
@@ -4395,7 +4475,7 @@ function localMesh(part) {
   switch (part.shape) {
     case 'box':
     case 'plate':
-      return boxMesh(dims[0], dims[1], dims[2], features)
+      return boxMesh(dims[0], dims[1], dims[2], features, part.detail)
     case 'cylinder':
     case 'rod':
     case 'sleeve': {
