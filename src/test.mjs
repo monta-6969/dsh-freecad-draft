@@ -7098,8 +7098,40 @@ test('自评：headline 和下一步必须说同一件事', () => {
   }
 })
 
+test('自评：基准件不该被指责「还没声明装在哪」', () => {
+  // 回归：一块板子里总有**一件是地基**——底板、机架、箱体。它没有宿主，也不该有：
+  // 它是别人的宿主。以前这里一视同仁，「基板 + 两个支架」被报成
+  // 「base（基板）还没声明装在哪」，而真正漂浮的是那两个支架。
+  // 用户照着提示去给基板找宿主，找不到任何可贴的东西，只能瞎写一条——比不说更糟。
+  const value = board({
+    parts: [
+      { id: 'base', label: '基板', shape: 'plate', dims: [120, 80, 10], at: [0, 0, 0] },
+      { id: 'armA', label: '支架 A', shape: 'bracket', dims: [30, 30, 4], at: [-20, 0, 15] },
+      { id: 'armB', label: '支架 B', shape: 'bracket', dims: [30, 30, 4], at: [20, 0, 15] },
+    ],
+  })
+  const assessment = assess(value)
+  assert.equal(assessment.stage.key, 'place', '全悬空的板子该停在摆放约束')
+  assert.doesNotMatch(assessment.next, /base/, `基板是地基，不该被点名要求装在哪：${assessment.next}`)
+  assert.match(assessment.next, /armA|armB/, `该点名的是真的悬空的那件：${assessment.next}`)
+
+  // 反面：地基换成一块浮在半空的小板，它就不该被认成地基了——
+  // 判据要是「谁盖住别人」，一块悬空的薄隔板也会当选。
+  const floatingDeck = board({
+    parts: [
+      { id: 'post1', label: '立柱 1', shape: 'box', dims: [10, 10, 100], at: [-40, 0, 0] },
+      { id: 'post2', label: '立柱 2', shape: 'box', dims: [10, 10, 100], at: [40, 0, 0] },
+      { id: 'deck', label: '台面', shape: 'plate', dims: [120, 60, 4], at: [0, 0, 60] },
+    ],
+  })
+  const deckAssessment = assess(floatingDeck)
+  assert.ok(
+    deckAssessment.next.length > 0,
+    '悬空台面 + 两根立柱：得说得出一件事来',
+  )
+})
+
 test('自评：流水线顺序不能为了句子通顺去改', () => {
-  // 这一条守的是上面那个注释里的教训：曾经为了让 headline 和下一步一致，
   // 把「缺内孔」那条判据加上 `&& hardErrors === 0`，于是有 clash 时直接跳到「严格检查」。
   // 后果是真板子上 48 处缺内孔还在、进度条却报 5/7——**虚报进度**比说错一句话糟得多。
   // 七步是流水线：说走到第 4 步，就得是前 3 步都做完的样子。

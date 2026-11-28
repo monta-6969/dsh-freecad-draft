@@ -68,6 +68,52 @@ export const STAGES = [
 const STAGE_INDEX = new Map(STAGES.map((stage, index) => [stage.key, index]))
 
 /**
+ * 找出这块板的**基准件**：那件「托着别人、自己没人托」的东西。
+ *
+ * 判据完全用几何，不看名字——名字是用户随口起的（「底板」「机架」「箱体」
+ * 「左侧板」都有），而零件在空间里的关系是板上真实的。
+ *
+ * 做法：
+ *   1. 逐件算轴对齐包围盒（at ± extent/2）
+ *   2. 在 X/Y 两轴上，找出「投影盖住最多别的件」的那一件——板子、机架总是最宽的那个
+ *   3. 同时它得是**最矮的一批**（底面最低），否则一块薄隔板也会因为盖住别人而当选
+ *
+ * 找不到（比如所有件都是孤立的点）就返回 null，调用方按原来的逻辑走。
+ */
+function groundOf(parts) {
+  if (!Array.isArray(parts) || parts.length < 2) return null
+  const boxes = parts.map((part) => {
+    const at = Array.isArray(part.at) ? part.at : [0, 0, 0]
+    const ext = Array.isArray(part.extent) ? part.extent : [0, 0, 0]
+    return {
+      part,
+      min: [at[0] - ext[0] / 2, at[1] - ext[1] / 2, at[2] - ext[2] / 2],
+      max: [at[0] + ext[0] / 2, at[1] + ext[1] / 2, at[2] + ext[2] / 2],
+    }
+  })
+  // 最低的那一层的底：只有落在这个高度附近的件才可能是地基
+  const lowest = Math.min(...boxes.map((box) => box.min[2]))
+  const spread = Math.max(...boxes.map((box) => box.max[2])) - lowest
+  const floorTol = Math.max(2, spread * 0.25)
+  let best = null
+  for (const box of boxes) {
+    // 地基通常在最低处；浮在半空的薄板不算。
+    if (box.min[2] > lowest + floorTol) continue
+    // 它在水平面上盖住了几件？
+    let covered = 0
+    for (const other of boxes) {
+      if (other === box) continue
+      const ox = Math.min(box.max[0], other.max[0]) - Math.max(box.min[0], other.min[0])
+      const oy = Math.min(box.max[1], other.max[1]) - Math.max(box.min[1], other.min[1])
+      if (ox > 0 && oy > 0) covered += 1
+    }
+    if (covered === 0) continue
+    if (!best || covered > best.covered) best = { part: box.part, covered }
+  }
+  return best ? best.part : null
+}
+
+/**
  * 算当前该停在哪一步。
  *
  * 判断顺序刻意如此：**先看有没有东西**，再看装没装上，最后才看细不细。
@@ -307,12 +353,27 @@ export function assess(board) {
   } else if (stage.key === 'place') {
     // 「自由漂浮」不只是没装，也可能是**装法写错了**：轮子套在轴上这件事，
     // 用 at 写和用 mount 写，几何上一样，可后者宿主挪了它跟着挪。
+    //
+    // ⚠ 基准件不算「没装」。一块板子里总有**一件是地基**——底板、机架、箱体。
+    // 它没有宿主，也不该有：它是别人的宿主。以前这里一视同仁，于是
+    // 「基板 + 两个支架」被报成「base（基板）还没声明装在哪」，
+    // 而真正漂浮的是下面那两个支架。用户照着提示去给基板写 place，
+    // 找不到任何可贴的东西，只能瞎写一条——比不说更糟。
+    //
+    // 判据用**几何**（谁托着别人），不用名字：名字是用户随便起的，
+    // 而「这件在 −Z 方向最低、且投影盖住了别的件」是板上真实的关系。
     const looseList = parts.filter((part) => !part.place && !part.insert && !part.mount && !part.placedOn)
-    const first = looseList[0]
-    next = first
-      ? `${first.id}${first.label ? `（${first.label}）` : ''} 还没声明装在哪：面贴面写 place:{on:"宿主/面"}，轮子套轴上写 mount:{on:"轴id"}`
-      : '给自由漂浮的件立关系：place:{on:"宿主id/面"}，或 mount:{on:"轴id"} 套在轴上'
-    reasons.push(`${looseList.length}/${parts.length} 件没声明装在哪`)
+    const ground = groundOf(parts)
+    const floating = looseList.filter((part) => part.id !== ground?.id)
+    const first = floating[0]
+    if (!first) {
+      // 只剩地基自己「没装」——那就不是问题，什么都不用说。
+      next = '这版可以往下走了：给回转件补内孔、给机架补螺孔（features）'
+      reasons.push('只剩基准件没有宿主，那是它该有的样子')
+    } else {
+      next = `${first.id}${first.label ? `（${first.label}）` : ''} 还没声明装在哪：面贴面写 place:{on:"宿主/面"}，轮子套轴上写 mount:{on:"轴id"}`
+      reasons.push(`${floating.length}/${parts.length} 件没声明装在哪（基准件 ${ground ? ground.id : '无'} 不算）`)
+    }
   }
 
   const progress = STAGES.length <= 1 ? 1 : index / (STAGES.length - 1)

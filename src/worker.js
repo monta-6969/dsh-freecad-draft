@@ -3003,6 +3003,7 @@ const SHAPE_HINT =
   'box/plate [宽,深,高]；cylinder/sleeve [外径,长]；rod [直径,长]；sphere [直径]；cone [底径,顶径,高]；torus [外径,管径]；capsule [直径,长]；gear/helical/herringbone/bevel [分度圆直径,厚]（也可以只给 module+teeth 让它算）；sprocket [分度圆直径,厚]；pulley [外径,厚]；worm/screw [直径,长]；ratchet/geneva [外径,厚]；cam [基圆直径,升程,厚]；rack [长,宽,高]；link [中心距,宽,厚]；spring [中径,自由长度,线径]；bearing [外径,内径,宽]；'
   // 紧固件与结构件：装配里占件数最多的就是这些，写清尺寸顺序能省掉反复试错。
   + 'bolt [螺纹大径,杆长,头高]（头高可省，按 0.7×大径）；nut [对边宽,厚]；washer [外径,内径,厚]；'
+  + 'pin [直径,长度]（光杆，没有头也没有螺纹——别用 bolt 代替）；'
   + 'yoke [宽,高,厚]（槽口朝 +Y，槽宽缺省 0.5×宽）；bracket [长,宽,板厚]（L 形，两安装面朝 −X / −Y）；'
   + 'mesh [包围盒宽,深,高]（外部导入的网格，外形在 mesh 里，dims 只当包围盒）'
 
@@ -4065,10 +4066,6 @@ function normalize(input, options) {
       }
       if (!finiteNumber(filled[0]) || filled[0] <= 0) filled[0] = fastener.dia
       if (!finiteNumber(filled[2]) || filled[2] <= 0) filled[2] = fastener.headHeight
-      // 头高也用**最终定下来的**大径去查标准，而不是 spec 里那个——
-      // 两者现在一致了，但万一以后有别的分支改了 filled[0]，这里也不会悄悄地错开。
-      const headHeight = metricDimsOf('bolt', filled[0])
-      if (headHeight) filled[2] = headHeight.headHeight
       if (finiteNumber(filled[0]) && finiteNumber(filled[2])) {
         warnings.push(`${field}：按 ${raw.spec || raw.metric} 补成 M${round2(filled[0])}，头⌀${boltHeadDia(filled[0])}×${round2(filled[2])}（头径由 ISO 4762 定，不再按 1.5d 估）`)
       }
