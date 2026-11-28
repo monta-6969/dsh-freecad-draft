@@ -8789,6 +8789,22 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
       1,
       '同样位置换成 gear 就该成副——否则说明这条测试根本没走到判据里',
     )
+
+    // 另一条闸门：两轴必须**垂直**（交错轴）。和蜗杆同轴的齿轮不许成副。
+    // 只写「bevel 排除」那条时，删掉垂直闸门这个变异体照样通过——
+    // 因为上面的正例本来就是垂直摆的。这里给一个同轴的负例把它钉住。
+    const sameAxis = normalize({
+      parts: [
+        { id: 'w', label: '蜗杆', shape: 'worm', dims: [14, 180], at: [30, 62, 44], rot: [0, 90, 0] },
+        { id: 'onAxis', label: '同轴齿轮', shape: 'gear', dims: [40, 6.4], teeth: 24, at: [0, 62, 44], rot: [0, 90, 0] },
+      ],
+      links: [],
+    })
+    assert.equal(
+      mechsOf(sameAxis.board).filter((mech) => mech.kind === 'worm').length,
+      0,
+      '蜗杆和同轴齿轮不是蜗杆副——两轴得垂直',
+    )
   })
 
   test('带/链必须绕在能转的轮上，不能连轴承座', () => {
@@ -8833,6 +8849,22 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     const halfBad = inspectBoard(half.board).issues.filter((issue) => /绕不上去/.test(issue.message))
     assert.equal(halfBad.length, 1, '一端是轴承座就得报，不能只看一端')
     assert.match(halfBad[0].message, /轴承座/, '点名那头不转的')
+
+    // SPINNING 那张表里的每一种都得放行，表外的都得报。
+    // 少一个（比如把 gear 漏掉）就会有真带轮被误报，而上面几组都是用 pulley 测的，
+    // 只看 pulley 的话删掉表里任何一项都照样通过。
+    for (const shape of ['gear', 'helical', 'herringbone', 'sprocket', 'pulley', 'ratchet', 'geneva', 'bevel', 'worm', 'screw']) {
+      const dims = shape === 'worm' || shape === 'screw' ? [20, 100] : [60, 14]
+      const pair = normalize({
+        parts: [
+          { id: 'a', shape, dims, at: [-55, 62, 44], rot: [0, 90, 0] },
+          { id: 'b', shape, dims, at: [55, 62, 44], rot: [0, 90, 0] },
+        ],
+        links: [{ a: 'a', b: 'b', kind: 'belt', mech: true }],
+      })
+      const hit = inspectBoard(pair.board).issues.filter((issue) => /绕不上去/.test(issue.message))
+      assert.equal(hit.length, 0, `${shape} 是能转的轮，挂带不该报：${hit.map((i) => i.message).join(' / ')}`)
+    }
   })
 }
 
