@@ -2946,8 +2946,18 @@ export function inspectBoard(board, options) {
       }
       if (Array.isArray(worm.at) && Array.isArray(wheel.at)) {
         const want = WA.pitch + WB.pitch
-        const off = centerGap(worm, wheel, WA.axis).planar
-        if (Math.abs(off - want) > Math.max(2, want * MESH_GAP_TOL)) {
+        // 中心距 = **两条轴之间**的公垂线距离，不是「到蜗杆轴的垂直距离」。
+        //
+        // 这里以前写的是 centerGap(worm, wheel, WA.axis).planar，也就是只把 delta
+        // 投到垂直于蜗杆轴的方向上，等于假设蜗轮的轴心就落在那个垂足上。可蜗轮是
+        // **沿自己的轴**摆开的，它偏出去的那一段被一起算进了距离：实测蜗轮沿自己
+        // 的轴各偏 20mm、公垂线距离正好是 32 的时候，planar 给出 37.74，于是报
+        // 「37.74 ≠ 32」——一对摆得完全正确的蜗杆副被报成错的。
+        //
+        // 这和 inferDrive 里那段是同一个量、同一种错。那边上一轮已经改成公垂线，
+        // 这里漏了——两个地方算同一个东西，就该只有一个实现。
+        const off = commonPerpendicular(worm, wheel, WA.axis, WB.axis)
+        if (off !== null && Math.abs(off - want) > Math.max(2, want * MESH_GAP_TOL)) {
           issues.push({
             code: 'fit',
             level: 'warn',
@@ -4697,6 +4707,26 @@ function centerGap(a, b, axis) {
   return { planar: Math.hypot(planar[0], planar[1], planar[2]), along, delta }
 }
 
+/**
+ * 两条**异面直线的公垂线距离**——交错轴传动（蜗杆副、准双曲面）的中心距就是它。
+ *
+ * 为什么不能沿用 centerGap(...).planar：那个是「到第一条轴的垂直距离」，等于
+ * 假设第二条轴的轴心就落在垂足上。可蜗轮是**沿自己的轴**摆开的，偏出去的那段
+ * 会被算进距离里。实测：蜗杆轴 +X、蜗轮轴 −Y、沿蜗轮轴各偏 0/5/10/20/−30mm，
+ * 真实中心距始终是 32，planar 却给出 32.00/32.39/33.53/37.74/43.86——
+ * 偏到 20mm 就开始误报（容差 2.56）。一块板上蜗轮沿轴偏个十几毫米很常见。
+ *
+ * 方向取两轴叉积（已归一化），距离就是 delta 在该方向上的投影。
+ * 两轴平行时叉积退化，返回 null 让调用方自己决定怎么退。
+ */
+function commonPerpendicular(a, b, axisA, axisB) {
+  if (!Array.isArray(a && a.at) || !Array.isArray(b && b.at)) return null
+  const del = [b.at[0] - a.at[0], b.at[1] - a.at[1], b.at[2] - a.at[2]]
+  const cross = crossNorm(axisA, axisB)
+  if (!cross) return null
+  return Math.abs(dot3(del, cross))
+}
+
 // ---------------------------------------------------------------------------
 // 啮合求解：声明 kind:"mesh" 就该真的咬上 —— 摆到中心距上 + 齿槽对上
 // ---------------------------------------------------------------------------
@@ -5786,29 +5816,10 @@ export function inferDrive(board) {
         // 不做这条限制的话，「蜗杆和对面那根轴上的刀轮」也会被算成一副，
         // 因为两轴同样垂直、公垂线距离也碰巧落在容差里——一块板上一次报 16 条，全淹了。
         if (!GEAR_SHAPES.includes(wheel.shape)) continue
-        const d = [b.at[0] - a.at[0], b.at[1] - a.at[1], b.at[2] - a.at[2]]
         // 公垂线距离 = **两条轴之间**的距离，不是「到蜗杆轴的垂直距离」。
-        //
-        // 这里以前只把 delta 投到垂直于蜗杆轴的方向上，等于假设蜗轮的轴心
-        // 就落在那个垂足上。可蜗轮是**沿自己的轴**摆开的，它偏出去的那一段
-        // 被算进了距离里：实测板上 p68×p64，两轴垂直、垂直距离 25（正确），
-        // 可三维中心距是 √(25²+30²)=39.05，于是报「39.05 ≠ 32，差 7.05」——
-        // 一对摆得完全正确的蜗杆副被报成断链，四条假 error 把真问题全盖住了。
-        //
-        // 正确做法：两条异面直线的公垂线。方向是两轴叉积，
-        // 距离就是 delta 在叉积方向上的投影（crossNorm 已归一化）。
-        const cross = crossNorm(A.axis, B.axis)
-        let distance
-        if (cross) {
-          // 两轴垂直时这是精确的公垂线距离。
-          distance = Math.abs(dot3(d, cross))
-        } else {
-          // 两轴几乎平行（理论上这一支进不来，parallel < 0.08 已经筛掉），
-          // 退回「到蜗杆轴的垂直距离」，至少不会给出 NaN。
-          const along = dot3(d, A.axis)
-          const perp = [d[0] - A.axis[0] * along, d[1] - A.axis[1] * along, d[2] - A.axis[2] * along]
-          distance = Math.hypot(perp[0], perp[1], perp[2])
-        }
+        // 详见 commonPerpendicular 的注释：planar 会把蜗轮沿自身轴的偏移算进中心距。
+        const distance = commonPerpendicular(a, b, A.axis, B.axis)
+        if (distance === null) continue
         const off = Math.abs(distance - want)
         const tight = Math.max(1, want * 0.08)
         const loose = Math.max(4, want * 0.35)

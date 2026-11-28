@@ -1890,13 +1890,31 @@ test('蜗杆：两轴平行时报错，中心距不对也报错', () => {
   const far = normalize({
     parts: [
       { id: 'w1', shape: 'worm', dims: [40, 120], at: [0, 0, 0], rot: [90, 0, 0] },
-      { id: 'g2', shape: 'gear', dims: [80, 14], teeth: 40, at: [300, 0, 0], rot: [90, 0, 90] },
+      // 中心距要**垂直于两轴**才测得出来。w1 轴沿 −Y，g2（rot=[90,0,90]）轴沿 +X，
+      // 两者公垂线沿 Z——所以只能沿 Z 拉开。以前这里写 at:[300,0,0]，正好是沿着
+      // g2 自己的轴挪，两条轴线其实相交、中心距是 0；旧的 planar 公式把「到蜗杆轴
+      // 的垂直距离」当成中心距，才算出 300 来。那条用例当时就在测一个错误的值。
+      { id: 'g2', shape: 'gear', dims: [80, 14], teeth: 40, at: [0, 0, 300], rot: [90, 0, 90] },
     ],
     links: [{ a: 'w1', b: 'g2', kind: 'worm' }],
   })
   const fit = inspectBoard(far.board).issues.find((issue) => issue.code === 'fit')
   assert.ok(fit, '中心距 300 ≠ 60 必须报')
   assert.match(fit.message, /中心距 300/)
+
+  // 反过来的那一面：沿蜗轮**自己的轴**滑开 300，中心距一点没变，不该报。
+  // 这正是旧公式会误报的情形——蜗轮是个盘，沿自身轴挪动不影响啮合。
+  const slid = normalize({
+    parts: [
+      { id: 'w1', shape: 'worm', dims: [40, 120], at: [0, 0, 0], rot: [90, 0, 0] },
+      { id: 'g2', shape: 'gear', dims: [80, 14], teeth: 40, at: [300, 0, 60], rot: [90, 0, 90] },
+    ],
+    links: [{ a: 'w1', b: 'g2', kind: 'worm' }],
+  })
+  const slidFit = inspectBoard(slid.board).issues.find(
+    (issue) => issue.code === 'fit' && /蜗轮蜗杆/.test(issue.message),
+  )
+  assert.equal(slidFit, undefined, '蜗轮沿自身轴滑开、中心距仍为 60 时不该报中心距')
 })
 
 test('带/链：两轮套在一起要报出来', () => {
