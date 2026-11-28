@@ -6381,6 +6381,30 @@ window.__ModuleLoader__.load({
         const disc = ROTARY.includes(a.shape) ? a : ROTARY.includes(b.shape) ? b : null
         const shaft = disc === a ? b : a
         if (!disc || !isShaftLike(shaft)) return null
+        // ⚠ 「同轴 + 套在轴上」这两条几何前提必须**先**判，任何按 disc.hole 分叉的分支
+        // 都得排在它们后面。
+        //
+        // 这里踩过一个很贵的坑：`disc.hole` 那条提前分叉一度写在同轴判断**之前**，
+        // 于是「孔太小」这一支从来不检查几何——只要两件的包围盒碰上，就报
+        // 「内孔 ⌀15 比 角轴（⌀20）细，套不进去」。
+        //
+        // 真板子上 8 个锥齿轮全部中招，7 条误报：锥齿轮和角轴是**正交啮合**的
+        // 一对（|dot| = 0.0000，主轴中心距 62.5mm），它们本来就该互相垂直、
+        // 本来就不共线，根本不存在「套不套得进去」这个问题。
+        // 那条错误还特别有欺骗性：⌀15 和 ⌀20 确实差 5mm，用户照着改成 ⌀20
+        // 反而会把一个本来对的锥齿轮改坏。
+        //
+        // 判据是完整的：共线（|dot| ≥ 0.995）+ 轴心线落在轴的半径圈内。
+        // 两条缺一不可——只判共线会放过「偏心 40mm 戳在实心处」。
+        const A = axisOfPart(disc)
+        const B = axisOfPart(shaft)
+        const dot = Math.abs(dot3(A, B))
+        if (dot < 0.995) return null
+        const d = [shaft.at[0] - disc.at[0], shaft.at[1] - disc.at[1], shaft.at[2] - disc.at[2]]
+        const along = dot3(d, A)
+        const perp = [d[0] - along * A[0], d[1] - along * A[1], d[2] - along * A[2]]
+        // 轴的半径范围内就算「套在轴上」。
+        if (Math.hypot(perp[0], perp[1], perp[2]) > shaft.extent[0] / 2 + 1) return null
         // 已经有内孔的盘要**单独判**：孔够大就是正常配合，孔太小才是「轴比孔粗」。
         //
         // 以前这里一句 `if (disc.hole) return null` 把它整个放过去了，于是
@@ -6391,15 +6415,6 @@ window.__ModuleLoader__.load({
         // 但「孔够大」那种**必须原样返回 null**：那是标准配合，一条都不该报。
         // 一度把它也塞进返回值里，结果装得好好的齿轮反而开始报警。
         if (disc.hole) return disc.hole < shaft.extent[0] - 0.05 ? { disc, shaft, boreTooSmall: true } : null
-        const A = axisOfPart(disc)
-        const B = axisOfPart(shaft)
-        const dot = Math.abs(dot3(A, B))
-        if (dot < 0.995) return null
-        const d = [shaft.at[0] - disc.at[0], shaft.at[1] - disc.at[1], shaft.at[2] - disc.at[2]]
-        const along = dot3(d, A)
-        const perp = [d[0] - along * A[0], d[1] - along * A[1], d[2] - along * A[2]]
-        // 轴的半径范围内就算「套在轴上」。
-        if (Math.hypot(perp[0], perp[1], perp[2]) > shaft.extent[0] / 2 + 1) return null
         return { disc, shaft }
       }
     
@@ -6946,8 +6961,20 @@ window.__ModuleLoader__.load({
           level: 'warn',
           parts: [part.id],
           message: `${labelOf(part)} 名字是齿轮，形状却是 cone（实心圆台 ${dims.map(round2).join('×')}）——没有齿、没有内孔，也永远不会转`,
+          // ⚠ 这里必须**指名道姓**说清楚三个数各是哪个，否则会被换错。
+          //
+          // 那条泛指的说法（「dims 改成 [分度圆直径, 齿宽]」）真的把人坑过：
+          // 一件 cone 是 dims:[40, 27.3, 6.4] = [底径 40, 顶径 27.3, 高 6.4]，
+          // 照着「改成 bevel 写法」把前两个数留下来，得到 [40, 27.3]——
+          // 也就是一个 **27.3mm 厚**的锥齿轮，可它原本只有 6.4mm 厚。
+          // 厚度翻了四倍，画面看不出来（还是那个盘），检查器却立刻多出 12 处穿模：
+          // 锥齿轮咬到了相邻工位的蜗轮和进料套管。第 29 轮在真板子上正是这么错的。
+          //
+          // 齿宽 = cone 的**第三个**数（高），不是第二个（顶径）。
           hint: `改成 shape:"bevel" 并给 teeth 和 hole（cone 是给真正的圆台件的：导套、漏斗、排屑口）。`
-            + `dims 也要照 bevel 的写法改成 [分度圆直径, 齿宽]，现在这三个数是 cone 的 [底径,顶径,高]`,
+            + `dims 要改成 [分度圆直径, 齿宽]：分度圆直径取 ${dims.length >= 1 ? round2(dims[0]) : '底径'}，`
+            + `**齿宽取第三个数是高${dims.length >= 3 ? ` ${round2(dims[2])}` : ''}**——`
+            + `现在这三个数是 cone 的 [底径, 顶径, 高]，第二个数（顶径${dims.length >= 2 ? ` ${round2(dims[1])}` : ''}）是圆锥收口，不是厚度`,
         })
       }
     

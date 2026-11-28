@@ -2688,6 +2688,41 @@ test('回归：凡是「会套在轴上」的形状，缺内孔都要报 bore �
   assert.equal(inspectBoard(board).counts.clash, 1, '轴偏出孔口就是戳在板里，必须报 clash')
 })
 
+test('两条轴正交啮合，不许报「内孔比轴细，套不进去」', () => {
+  // 回归：真板子上 8 个锥齿轮全部中招，7 条误报。
+  //
+  // 根因是 `coaxialPair` 里 `disc.hole` 那条分叉写在了同轴判断**之前**：
+  // 只要盘有孔、孔比「轴」细，就直接返回 boreTooSmall，根本不看这两件
+  // 是不是共线。于是「锥齿轮（⌀15 孔）和角轴（⌀20）」这个**正交啮合**的
+  // 组合被报成「孔细套不进去」——它们本来就不该共线，也不存在套进去这回事。
+  //
+  // 这条错误特别有欺骗性：⌀15 和 ⌀20 确实差 5mm，用户照着把孔改成 ⌀20
+  // 会直接改坏一个本来正确的锥齿轮。
+  const { board } = build({
+    parts: [
+      // 锥齿轮：轴线沿 X，中心在原点
+      { id: 'bevel', shape: 'bevel', dims: [40, 8], teeth: 24, hole: 15, at: [0, 0, 0], rot: [0, 90, 0] },
+      // 轴：轴线沿 Z，正交、离齿轮中心 62.5mm —— 相交轴传动的标准摆法
+      { id: 'axis', shape: 'cylinder', dims: [20, 265], at: [62.5, 0, 0], rot: [90, 0, 0] },
+    ],
+  })
+  const report = inspectBoard(board)
+  const bore = report.issues.filter((item) => item.code === 'bore')
+  assert.equal(bore.length, 0, `正交的两件不该谈「套不套得进去」：${bore.map((i) => i.message).join(' / ')}`)
+
+  // 对照组：把轴**摆成同轴**，孔确实比轴细 —— 这时必须报 boreTooSmall。
+  // 有这一组才能证明上面那条不是「怎么都不报」。
+  const coaxial = build({
+    parts: [
+      { id: 'bevel', shape: 'bevel', dims: [40, 8], teeth: 24, hole: 15, at: [0, 0, 0], rot: [0, 90, 0] },
+      { id: 'axis', shape: 'cylinder', dims: [20, 265], at: [0, 0, 0], rot: [0, 90, 0] },
+    ],
+  })
+  const tight = inspectBoard(coaxial.board).issues.filter((item) => item.code === 'bore')
+  assert.equal(tight.length, 1, '同轴且孔比轴细，必须报 bore')
+  assert.match(tight[0].message, /细|套不进去/, `措辞该说清是「孔细」：${tight[0].message}`)
+})
+
 test('回归：齿轮套在轴上却没给内孔，提示补孔而不是让挪位置', () => {
   const { board } = build({
     parts: [
@@ -8389,6 +8424,34 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
       links: [],
     }).board
     assert.equal(inspectBoard(board).issues.filter((issue) => /cone/.test(issue.message)).length, 0)
+  })
+
+  test('cone→bevel 的提示必须说清「齿宽取第三个数」，否则会被换成顶径', () => {
+    // 回归：这条提示原来只写「dims 改成 [分度圆直径, 齿宽]」，没指名道姓。
+    // 真板子上照做一次，得到的是 [40, 27.3] —— 把一个 **6.4mm 厚**的锥齿轮
+    // 换成了 **27.3mm 厚**的。厚度翻四倍，画面还是那个盘，看不出来；
+    // 但马上多出 12 处穿模（锥齿轮咬到相邻工位的蜗轮和进料套管）。
+    //
+    // 断言的是「提示里出现了 6.4」这个**正确值**，以及它被**明确叫成齿宽**。
+    const board = build({
+      parts: [
+        { id: 'g', label: '刀锥齿盘', shape: 'cone', dims: [40, 27.3, 6.4], at: [0, 0, 0] },
+      ],
+      links: [],
+    }).board
+    const issue = inspectBoard(board).issues.find((item) => /cone/.test(item.message))
+    assert.ok(issue, '名字是齿轮的 cone 必须报')
+    assert.match(issue.hint, /6\.4/, `提示该给出正确的齿宽 6.4（cone 的第三个数是高）：${issue.hint}`)
+    assert.match(issue.hint, /齿宽/, `提示该说明齿宽取哪个数：${issue.hint}`)
+    // 反向：不能把 27.3 当成要填进齿宽位置的那个数。
+    // 允许它作为「顶径」在一个句子里被点名（那是必须给的对照），
+    // 但不允许它出现在「齿宽取…」这半句本身里。
+    // 切到分号为止——「第二个数（顶径 27.3）是圆锥收口」是**解释**，不是规则。
+    const widthClaim = /齿宽取[^；]*/.exec(issue.hint)
+    assert.ok(widthClaim, `提示里该有一句「齿宽取…」：${issue.hint}`)
+    const rule = widthClaim[0].split('——')[0]
+    assert.match(rule, /6\.4/, `规则本身该说 6.4：${rule}`)
+    assert.doesNotMatch(rule, /27\.3/, `规则本身说的是 6.4，不是顶径 27.3：${rule}`)
   })
 
   test('蜗杆副差 7mm：提示要给出能直接抄的坐标，而且抄完真的对', () => {
