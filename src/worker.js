@@ -372,8 +372,17 @@ const ALIGN_DOT = 0.9
 const FEATURE_KINDS = ['bore', 'boss', 'slot', 'tap']
 const LINK_KINDS = ['bolt', 'press', 'slide', 'pin', 'auto']
 
-/** 传动副：a/b 直接写零件 id（不带 /端口）。画板会自动补出带、链、分度圆。 */
-const MECH_KINDS = ['belt', 'chain', 'mesh', 'rack', 'worm']
+/**
+ * 传动副：a/b 直接写零件 id（不带 /端口）。画板会自动补出带、链、分度圆。
+ *
+ * `coaxial` 必须在这张表里。它以前不在，于是用户写 `kind:"coaxial"`
+ * 会被下面 normalize 的兜底静默改成 `"mesh"` ——不报错、不警告，
+ * 只是把一个「同轴串联、转速一模一样」的关系当成了「两轮外啮合」。
+ * 后果很具体：电机（cylinder）与它带动的齿轮写 coaxial，被当成 mesh，
+ * 而 mesh 要求两个都是齿轮，stepOf 直接返回 null，整条链从源头就断了：
+ * 电机转、下游一个都带不起来，而板子上那条 link 明明写得好好的。
+ */
+const MECH_KINDS = ['belt', 'chain', 'mesh', 'rack', 'worm', 'coaxial']
 
 /**
  * 描述 → 形态：只从「通用形状」升格（cylinder→gear 这种），已经写明机构形状的不动。
@@ -6693,6 +6702,44 @@ function simulate(board, options) {
 
   // 执行机构阻力：默认 0.6 N·m（刀片切竹子的量级），可调。
   const loadTorque = finiteNumber(opts.load) ? opts.load : 0.6
+
+  // ---- 负载挂在哪个件上，以及它折算到电机轴是多少 -------------------------
+  //
+  // 这一段以前是**直接拿负载当电机轴上的阻力**，等于假设负载就装在电机轴上。
+  // 后果：减速比完全不参与，一块 10:1 的减速箱和一根直连轴算出同样的稳态转速。
+  // 实测 20:200 减速的机器抗负载能力被低估 80%（稳态 332 rpm，真实该 1648 rpm）——
+  // 那等于说「装不装减速箱一样」，而这正是仿真最该回答的问题之一。
+  //
+  // 正确的物理是功率守恒：P = T·ω。负载挂在末端、以 ω_load 转动，
+  //   T_电机 · ω_电机 = T_负载 · ω_负载
+  //   ⇒ T_电机 = T_负载 · (ω_负载/ω_电机) = T_负载 · ratio
+  // 而减速比 i = 1/ratio，于是 T_电机 = T_负载 / i —— 这就是减速机「放大扭矩」。
+  //
+  // 「末端」怎么定：默认取**被带动的回转件里最慢的那一个**（|ratio| 最小），
+  // 那正是执行机构。直连时 ratio=1，折算前后一样，不会影响老行为。
+  // 用户想指定就写 loadAt。
+  let loadRatio = 1
+  let loadAt = null
+  if (opts.loadAt && ratioTo.has(opts.loadAt)) {
+    loadRatio = ratioTo.get(opts.loadAt)
+    loadAt = opts.loadAt
+  } else if (ratioTo.size > 1) {
+    let slowest = null
+    for (const part of parts) {
+      if (!SPIN_SHAPES.includes(part.shape)) continue
+      const ratio = ratioTo.get(part.id)
+      if (ratio === undefined) continue
+      const magnitude = Math.abs(ratio)
+      if (slowest === null || magnitude < slowest.magnitude) slowest = { id: part.id, ratio, magnitude }
+    }
+    if (slowest) {
+      loadRatio = slowest.ratio
+      loadAt = slowest.id
+    }
+  }
+  // 折算后的阻力矩。用绝对值：负载总是「反抗运动」，方向和转向无关。
+  const reflectedLoad = Math.abs(loadTorque * loadRatio)
+
   const friction = finiteNumber(opts.friction) ? opts.friction : bottleneckTorque(ratioTo, byId) || 0.05
 
   // ---- 欧拉积分 -----------------------------------------------------------
@@ -6706,18 +6753,19 @@ function simulate(board, options) {
   for (let step = 0; step < steps; step += 1) {
     // 电机的外特性：转速越高，能给出来的转矩越小。
     const torque = stallTorque * Math.max(0, 1 - omega / omega0)
-    const drag = friction + (omega > 1e-9 ? loadTorque * (omega / omega0) : 0)
+    // 阻力用**折算到电机轴**的那个负载（reflectedLoad），不是原始 loadTorque。
+    const drag = friction + (omega > 1e-9 ? reflectedLoad * (omega / omega0) : 0)
     const alpha = (torque - drag) / inertia
     omega += alpha * dt
     if (omega < 0) omega = 0
     if (step % recordEvery === 0) trace.push({ t: (step * dt), omega })
     if (settleAt === null && step > 20) {
-      const target = steadyOmega(stallTorque, omega0, loadTorque, friction)
+      const target = steadyOmega(stallTorque, omega0, reflectedLoad, friction)
       if (Math.abs(omega - target) < Math.max(0.01, target * 0.02)) settleAt = step * dt
     }
   }
   const finalOmega = omega
-  const targetOmega = steadyOmega(stallTorque, omega0, loadTorque, friction)
+  const targetOmega = steadyOmega(stallTorque, omega0, reflectedLoad, friction)
 
   // ---- 现算每一件的转速 / 线速度 ------------------------------------------
   // 齿条不转，它沿轴向平移：v = π·d·n / 60（d 是配对齿轮的分度圆直径）。
@@ -6787,7 +6835,13 @@ function simulate(board, options) {
       omega0: round2((omega0 * 60) / (Math.PI * 2)),
       stallTorque: round2(stallTorque),
       inertia: Math.round(inertia * 1e6) / 1e6,
+      // load 是用户给的原始值（挂在执行机构上）；loadAt/loadRatio/reflected
+      // 是把它折算到电机轴之后的结果。三个都要给出来，否则「我明明写了 20N·m
+      // 为什么堵转判断不变」这个问题在输出里查不到。
       load: loadTorque,
+      loadAt,
+      loadRatio: Math.round(loadRatio * 1000) / 1000,
+      reflected: round2(reflectedLoad),
       friction: round2(friction),
     },
     result: {
@@ -6854,6 +6908,18 @@ function simulateText(sim) {
   if (sim.result.stalled) bits.push('堵转')
   const locked = sim.lockers.filter((item) => item.locking).map((item) => item.label)
   if (locked.length) bits.push(`${locked.join('/')} 自锁`)
+  // 减速比会放大扭矩，所以「挂在末端的 20N·m」和「电机轴上的 20N·m」不是一回事。
+  // 折算前后差得远的时候必须说出来，否则用户看到「我写了 20N·m 为什么不堵转」查不到原因。
+  const model = sim.model || {}
+  if (
+    finiteNumber(model.load) &&
+    finiteNumber(model.reflected) &&
+    Math.abs(model.reflected - model.load) > Math.max(0.01, Math.abs(model.load) * 0.02)
+  ) {
+    const ratio = finiteNumber(model.loadRatio) ? model.loadRatio : 1
+    const gear = ratio > 0 ? `（减速比 ${Math.round((1 / ratio) * 100) / 100}）` : ''
+    bits.push(`负载 ${model.load}N·m${gear}折算到电机轴 ${model.reflected}N·m`)
+  }
   return bits.join(' · ')
 }
 

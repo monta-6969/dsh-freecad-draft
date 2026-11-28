@@ -4761,6 +4761,130 @@ test('仿真：功率越大稳态越高', () => {
   assert.ok(high.result.rpm > low.result.rpm, `750W ${high.result.rpm} 该比 100W ${low.result.rpm} 快`)
 })
 
+test('减速比必须放大扭矩——负载要折算到电机轴，不是直接当电机阻力', () => {
+  // 这条守的是一个「看着像没问题、其实物理全错」的实现：
+  //
+  // 以前 load 是**直接**当成电机轴上的阻力用的，等于假设负载就装在电机轴上。
+  // 于是减速比完全不参与，一块 10:1 的减速箱和一根直连轴算出同样的稳态转速。
+  // 实测 20:200 的机器抗负载能力被低估 80%（稳态 332 rpm，真实该 1648 rpm）——
+  // 那等于说「装不装减速箱一样」，而这正是仿真最该回答的问题之一。
+  //
+  // 正确物理：功率守恒 P = T·ω，负载挂在末端、以 ω_load 转，
+  //   T_电机 = T_负载 · (ω_load/ω_电机) = T_负载 · ratio = T_负载 / i
+  // 所以 i 越大，折算到电机的阻力越小，稳态越高。
+  //
+  // 注意**这条测试以前不存在**：271 条测试全绿，而减速比对堵转毫无影响。
+  // 已有的负载测试用的是单齿轮板（ratio 恒为 1），从结构上就碰不到这段。
+  const geared = (small, big) =>
+    normalize({
+      rev: 1,
+      params: {},
+      parts: [
+        { id: 'motor', shape: 'cylinder', dims: [60, 100], at: [0, 0, -80], label: '主电机', spin: 3000 },
+        { id: 'g1', shape: 'gear', dims: [small, 20], teeth: small, at: [0, 0, 0], hole: 10, label: '小齿轮' },
+        {
+          id: 'g2',
+          shape: 'gear',
+          dims: [big, 20],
+          teeth: big,
+          at: [(small + big) / 2, 0, 0],
+          hole: 10,
+          label: '大齿轮',
+        },
+      ],
+      links: [
+        { a: 'motor', b: 'g1', kind: 'coaxial' },
+        { a: 'g1', b: 'g2', kind: 'mesh' },
+      ],
+    }).board
+
+  const direct = simulate(geared(20, 20), { load: 20, duration: 3 })
+  const gearedUp = simulate(geared(20, 200), { load: 20, duration: 3 })
+
+  // 传动链本身要通：大齿轮转起来，而且比小齿轮慢 10 倍。
+  const slow = gearedUp.speeds.find((item) => item.id === 'g2')
+  assert.ok(slow, `大齿轮没被带起来：${JSON.stringify(gearedUp.unreached)}`)
+  const fast = gearedUp.speeds.find((item) => item.id === 'g1')
+  assert.ok(Math.abs(Math.abs(slow.rpm) - Math.abs(fast.rpm) / 10) < 1, `10:1 减速后该慢 10 倍：${slow.rpm} vs ${fast.rpm}`)
+
+  // 负载折算：末端最慢件的 ratio 是 0.1，所以电机看到的阻力是 20×0.1 = 2 N·m。
+  assert.ok(
+    Math.abs(gearedUp.model.loadRatio - 0.1) < 1e-9,
+    `末端传动比该是 0.1，实际 ${gearedUp.model.loadRatio}`,
+  )
+  assert.ok(Math.abs(gearedUp.model.reflected - 2) < 0.01, `折算后该是 2 N·m，实际 ${gearedUp.model.reflected}`)
+  assert.equal(gearedUp.model.loadAt, 'g2', `负载该认到最慢的那件（大齿轮），实际 ${gearedUp.model.loadAt}`)
+
+  // 关键断言：同样 20 N·m 的负载，带减速箱的稳态必须明显更高。
+  assert.ok(
+    gearedUp.result.rpm > direct.result.rpm * 3,
+    `10:1 减速该抗得住更多负载：直接 ${direct.result.rpm} rpm，减速后 ${gearedUp.result.rpm} rpm`,
+  )
+
+  // 想指定负载挂在哪一件上也行。
+  const pinned = simulate(geared(20, 200), { load: 20, loadAt: 'g1', duration: 3 })
+  assert.equal(pinned.model.loadAt, 'g1')
+  assert.ok(Math.abs(pinned.model.reflected - 20) < 0.01, `指定挂 g1 时不该被折算：${pinned.model.reflected}`)
+
+  // targetRpm 是「解析解预测的稳态」，rpm 是「积分跑出来的稳态」，两者必须一致。
+  //
+  // 这一条不是凑数：targetRpm 以前用的是**未折算**的 loadTorque，而积分用折算后的，
+  // 于是减速板上「预测稳态 332rpm、实际跑出 1648rpm」——同一个输出里两个数自相矛盾。
+  // 变异测试发现没有任何断言盯着 targetRpm（改错它一条测试都不红），所以补在这里。
+  for (const sim of [direct, gearedUp, pinned]) {
+    const gap = Math.abs(sim.result.targetRpm - sim.result.rpm)
+    assert.ok(
+      gap < Math.max(2, Math.abs(sim.result.rpm) * 0.01),
+      `解析解和积分的稳态该一致：target ${sim.result.targetRpm} vs 实测 ${sim.result.rpm}`,
+    )
+  }
+})
+
+test('同轴串联是一种传动副，写 kind:"coaxial" 不能被偷偷改成 mesh', () => {
+  // MECH_KINDS 以前漏了 coaxial：用户写 kind:"coaxial" 会被 normalize 的兜底
+  // 静默改成 "mesh"，不报错也不警告。而 mesh 要求两端都是齿轮，
+  // 于是「电机（cylinder）→ 齿轮」这条最常见的同轴串联从源头就断了：
+  // 电机转、下游一个都带不起来，板子上那条 link 却写得好好的。
+  //
+  // 另一个坑：coaxial 的 link 必须写 mech:true，否则 mechsOf 根本不收它。
+  const board = normalize({
+    rev: 1,
+    params: {},
+    parts: [
+      { id: 'motor', shape: 'cylinder', dims: [60, 100], at: [0, 0, -80], label: '主电机', spin: 3000 },
+      { id: 'shaft', shape: 'cylinder', dims: [20, 100], at: [0, 0, 0], label: '轴' },
+      { id: 'g', shape: 'gear', dims: [60, 20], teeth: 30, at: [0, 0, 60], hole: 20, label: '齿轮' },
+    ],
+    links: [
+      { a: 'motor', b: 'shaft', kind: 'coaxial', mech: true },
+      { a: 'shaft', b: 'g', kind: 'coaxial', mech: true },
+    ],
+  })
+  assert.equal(board.ok, true, JSON.stringify(board.error))
+  const kept = board.board.links.filter((link) => link.mech)
+  assert.equal(kept.length, 2, `两条 coaxial 都该留下：${JSON.stringify(board.board.links)}`)
+  assert.deepEqual(
+    kept.map((link) => link.kind),
+    ['coaxial', 'coaxial'],
+    `kind 被改掉了：${JSON.stringify(kept.map((link) => link.kind))}`,
+  )
+
+  // 转速必须一路传到底，而且同轴串联是**等速**（传动比 1、同向）。
+  const { spins } = spinsOf(board.board)
+  assert.ok(spins.has('shaft'), '轴该被带起来')
+  assert.ok(spins.has('g'), '齿轮该被带起来')
+  assert.equal(spins.get('shaft').rpm, 3000, '同轴件转速一模一样')
+  assert.equal(spins.get('g').rpm, 3000, '同轴件转速一模一样')
+
+  // 走仿真也要能带起来。
+  const sim = simulate(board.board, { duration: 1 })
+  assert.equal(sim.unreached.length, 0, `不该有带不动的件：${JSON.stringify(sim.unreached)}`)
+  // speeds 里只有齿轮：SPIN_SHAPES 是「会转的机构件」，圆柱轴只做传动不做转速输出。
+  // 轴在 ratioTo 里被带到（所以不算 unreached），但不出现在 speeds —— 这是对的。
+  assert.deepEqual(sim.speeds.map((item) => item.id), ['g'], `speeds 该只有齿轮：${JSON.stringify(sim.speeds)}`)
+  assert.equal(sim.speeds[0].ratio, 1, '同轴串联的传动比是 1')
+})
+
 test('仿真：认得出动力源，认不出也不炸', () => {
   // 名字里带「电机」的优先。
   const sim = simulate(simBoard(), { duration: 1 })

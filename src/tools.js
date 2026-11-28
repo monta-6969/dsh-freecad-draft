@@ -963,7 +963,8 @@ export function apply(ctx, rawConfig) {
         rpm: { type: 'number', description: '电机空载转速 rpm；不给用主动件上的 spin，再不给 3000。' },
         power: { type: 'number', description: '电机功率 W，用来估堵转转矩（默认 400）。给了 torque 就不看它。' },
         torque: { type: 'number', description: '堵转转矩 N·m，直接指定，覆盖功率估算。' },
-        load: { type: 'number', description: '执行机构阻力矩 N·m（默认 0.6，切竹子的量级）。调大看会不会堵转。' },
+        load: { type: 'number', description: '执行机构阻力矩 N·m（默认 0.6，切竹子的量级）。调大看会不会堵转。会按传动比折算到电机轴——减速比越大越抗负载。' },
+        loadAt: { type: 'string', description: '负载挂在哪个零件上；不给就取被带动的回转件里最慢的那一个（执行机构）。' },
         friction: { type: 'number', description: '常数摩擦 N·m，影响起步与自锁判断；不给按轴承数量估。' },
         duration: { type: 'number', description: '仿真时长 s，默认 3。' },
       },
@@ -999,6 +1000,7 @@ export function apply(ctx, rawConfig) {
           power: args && args.power,
           torque: args && args.torque,
           load: args && args.load,
+          loadAt: args && args.loadAt,
           friction: args && args.friction,
           duration: args && args.duration,
         })
