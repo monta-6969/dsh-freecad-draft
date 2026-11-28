@@ -8,7 +8,7 @@ import path from 'node:path'
 import vm from 'node:vm'
 import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, inertiaOf, wormSelfLocking, MATERIALS, hideRoles, partClasses, shapeLabel } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText } from './host.js'
-import { boardToStep, boardToStl, exportBoard, tessellatePart, triangulateFace } from './export.js'
+import { boardToStep, boardToStl, exportBoard, tessellatePart, triangulateFace, volumeOfTriangles } from './export.js'
 import { assess, assessText, stageOf, STAGES } from './assess.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -4380,31 +4380,204 @@ test('材质密度认中英文名，认不出退回钢', () => {
   assert.equal(densityOf(undefined), MATERIALS.steel.density)
 })
 
-test('体积按外形估，齿轮按 0.92 折实体，内孔挖掉', () => {
-  const box = volumeOf({ shape: 'box', dims: [10, 20, 30] })
-  assert.equal(box, 6000)
-  // φ100×20 实心圆柱
+test('体积按外形估：每一种都和画出来的网格对得上', () => {
+  // 这个测试以前断言的是「齿轮 = 圆柱 × 0.92²」那个近似系数。
+  // 系数本身就是错的来源：volumeOf 是质量、惯量、电机选型、仿真阻力矩的共同底座，
+  // 它一偏，后面每个数都跟着偏。现在改成**与真实网格比对**：
+  // 同一个零件既画一份网格、又算一次体积，两者必须一致。
+  // 这样「画出来的」和「算出来的」不可能再分叉。
+  // 用真实网格算体积。**必须走 tessellatePart/triangulateFace**，
+  // 不能拿顶圈按扇形铺开：那些端面是带孔的多边形（螺母、垫圈、齿轮的中心孔），
+  // 扇形铺开会把孔整个盖住，算出来的 "网格体积" 是错的——
+  // 第一版这个测试就是这么写的，于是螺母被误报成「低估 17%」。
+  const meshVolume = (compiledPart) => {
+    let sum = 0
+    for (const face of tessellatePart(compiledPart).faces) {
+      sum += volumeOfTriangles(face.points, face.triangles)
+    }
+    return Math.abs(sum)
+  }
+  const cases = [
+    ['box', [40, 40, 40]],
+    ['plate', [80, 40, 6]],
+    ['cylinder', [60, 100]],
+    ['rod', [12, 80]],
+    ['sphere', [40]],
+    ['torus', [60, 10]],
+    ['capsule', [30, 60]],
+    ['sleeve', [30, 20]],
+    ['gear', [120, 14]],
+    ['helical', [120, 24]],
+    ['herringbone', [120, 30]],
+    ['bevel', [100, 22]],
+    ['sprocket', [100, 12]],
+    ['pulley', [80, 30]],
+    ['worm', [40, 120]],
+    ['ratchet', [90, 10]],
+    ['geneva', [80, 10]],
+    ['cam', [80, 20, 12]],
+    ['rack', [200, 24, 20]],
+    ['link', [120, 18, 8]],
+    ['bearing', [52, 25, 12]],
+    ['bolt', [8, 30, 0]],
+    ['nut', [13, 6.5]],
+    ['washer', [16, 8.4, 1.6]],
+    ['yoke', [40, 50, 12]],
+    ['bracket', [30, 30, 4]],
+  ]
+  const board = normalize({
+    rev: 1,
+    params: {},
+    parts: cases.map(([shape, dims], index) => ({ id: `v${index}`, shape, dims, at: [index * 400, 0, 0], role: 'fix' })),
+    links: [],
+  })
+  assert.equal(board.ok, true, JSON.stringify(board.error))
+  const compiled = compileBoard(board.board)
+  const off = []
+  for (let index = 0; index < cases.length; index += 1) {
+    const [shape] = cases[index]
+    const part = board.board.parts[index]
+    const mesh = meshVolume(compiled.parts.find((item) => item.id === part.id))
+    const estimate = volumeOf(part)
+    const ratio = estimate / mesh
+    if (!(ratio > 0.88 && ratio < 1.12)) off.push(`${shape} 估${estimate.toFixed(0)}/网格${mesh.toFixed(0)}=${ratio.toFixed(2)}`)
+  }
+  assert.deepEqual(off, [], `这些形状的体积估算和画出来的网格对不上：\n${off.join('\n')}`)
+
+  // 几个必须精确的：没有离散化折扣的简单形状。
+  assert.equal(volumeOf({ shape: 'box', dims: [10, 20, 30] }), 6000)
   const solid = Math.PI * 50 * 50 * 20
-  assert.ok(Math.abs(volumeOf({ shape: 'cylinder', dims: [100, 20] }) - solid) < 1e-6)
-  // 齿轮少 8%（齿顶齿根差不多抵掉）
-  const gear = volumeOf({ shape: 'gear', dims: [100, 20], teeth: 30 })
-  assert.ok(Math.abs(gear - solid * 0.92 * 0.92) < 1e-6, `齿轮体积 ${gear}`)
-  // 内孔挖掉
-  const bored = volumeOf({ shape: 'cylinder', dims: [100, 20], hole: 40 })
-  assert.ok(Math.abs(bored - (solid - Math.PI * 20 * 20 * 20)) < 1e-6)
-  assert.equal(volumeOf({ shape: 'box' }), 0)
+  assert.ok(Math.abs(volumeOf({ shape: 'cylinder', dims: [100, 20] }) - solid) < 1, '实心圆柱')
+  assert.ok(Math.abs(volumeOf({ shape: 'cylinder', dims: [100, 20], hole: 40 }) - (solid - Math.PI * 20 * 20 * 20)) < 1, '挖了孔')
+  assert.equal(volumeOf({ shape: 'box' }), 0, '没有 dims 时是 0')
+
+  // 紧固件与结构件**不能再掉进方块兜底**：
+  // 以前它们既不在任何 case 里，就落到 default 的「长×宽×高」，
+  // L 形角码被当成实心方块（+302%）、螺钉被当成整根长方体（+295%）。
+  const bracket = volumeOf({ shape: 'bracket', dims: [30, 30, 4] })
+  assert.ok(bracket < 30 * 30 * 4 * 0.5, `角码是 L 形，不该按实心方块算：${bracket}`)
+  // ⌀8×30 的螺钉：杆 ⌀8×23.6 加个头 ⌀12×5.6，再扣掉内六角坑，约 1770mm³。
+  // 掉进「长×宽×高」兜底会是 8×8×30=1920 —— 那个差得不多，所以**这颗螺钉
+  // 判不出来**。真正暴露问题的是角码和弹簧，前面那两条断言才是主力。
+  const bolt = volumeOf({ shape: 'bolt', dims: [8, 30, 0] })
+  assert.ok(bolt > 800 && bolt < 2000, `螺钉体积不合理：${bolt}`)
+  // 弹簧是钢丝，不是它扫过的圆柱
+  const spring = volumeOf({ shape: 'spring', dims: [20, 60, 6] })
+  assert.ok(spring > 1000, `弹簧是那根钢丝的体积，不该是 0：${spring}`)
 })
 
-test('质量与惯量跟着材质走：铝比钢轻，惯量按 ½mr² 的同量级', () => {
+test('凹轮廓的端面法线要朝外——只看前三个点会把顶盖算反', () => {
+  // 这条守的是一个很隐蔽的 bug，两层后果，第二层是硬伤。
+  //
+  // 法线以前用「面片前三个点」的叉积算。对三角形对，对多边形错：
+  // 凹轮廓（链轮的齿根、棘轮的锯口、齿条两齿之间）的前三个点常常构成一个
+  // 「往回收」的小三角，叉积方向和整张面真正的朝向正好相反。
+  //
+  // 后果 1（画面）：这个渲染器**不做背面剔除**，所以不会「缺一块」，
+  //                但顶盖按 −Z 参与 Lambert，亮度只有 1/1.35，看着偏暗。
+  // 后果 2（几何，严重）：导出的 TESSELLATED_SOLID 里那张端面绕向反了，
+  //                有符号体积少 1/3 —— 实测比值正好 1.500（槽轮 3.000）。
+  //                而体积是质量/惯量/电机选型/阻力矩的共同底座。
+  //
+  // 所以这条既查「顶盖朝外」，也查「轮廓面积 × 厚 == 网格体积」。
+  const cases = [
+    ['sprocket', [100, 20], { teeth: 8 }],
+    ['ratchet', [100, 20], { teeth: 12 }],
+    ['geneva', [100, 20], { slots: 4 }],
+    ['rack', [200, 40, 24], { teeth: 12 }],
+    // 凸轮廓做对照：它们以前就没问题，不能被「修」坏
+    ['gear', [100, 20], { teeth: 16 }],
+    ['nut', [50, 20], {}],
+    ['yoke', [80, 90, 24], {}],
+  ]
+  const board = normalize({
+    rev: 1,
+    params: {},
+    parts: cases.map(([shape, dims, extra], index) => ({
+      id: `w${index}`,
+      shape,
+      dims,
+      at: [index * 300, 0, 0],
+      role: 'fix',
+      ...extra,
+    })),
+    links: [],
+  })
+  assert.equal(board.ok, true)
+  const compiled = compileBoard(board.board)
+  for (let index = 0; index < cases.length; index += 1) {
+    const [shape] = cases[index]
+    const part = board.board.parts[index]
+    const cp = compiled.parts.find((item) => item.id === part.id)
+    // 端面：法线沿 Z 的那两张面。
+    const caps = cp.faces.filter((face) => Math.abs(face.normal[2]) > 0.5)
+    const up = caps.filter((face) => face.normal[2] > 0)
+    const down = caps.filter((face) => face.normal[2] < 0)
+    assert.equal(up.length > 0, true, `${shape} 的顶盖法线朝里了（没有 +Z 面），从上面看会是一张背光面`)
+    assert.equal(down.length > 0, true, `${shape} 的底面法线朝里了（没有 −Z 面）`)
+    // 顶盖绕向必须和它的法线一致：+Z 法线对应逆时针。
+    const cap = up[0]
+    let twice = 0
+    for (let k = 0; k < cap.indices.length; k += 1) {
+      const a = cp.verts[cap.indices[k]]
+      const b = cp.verts[cap.indices[(k + 1) % cap.indices.length]]
+      twice += a[0] * b[1] - b[0] * a[1]
+    }
+    assert.ok(twice > 0, `${shape} 的顶盖绕向是顺时针，但法线却是 +Z —— 两者矛盾`)
+    // 体积必须对得上（端面绕向反了会少 1/3）。
+    let meshVolume = 0
+    for (const face of tessellatePart(cp).faces) meshVolume += volumeOfTriangles(face.points, face.triangles)
+    meshVolume = Math.abs(meshVolume)
+    const estimate = volumeOf(part)
+    assert.ok(
+      Math.abs(estimate / meshVolume - 1) < 0.02,
+      `${shape} 的体积和网格对不上：估 ${estimate.toFixed(0)} / 网格 ${meshVolume.toFixed(0)} = ${(estimate / meshVolume).toFixed(3)}`,
+    )
+  }
+})
+
+test('质量与惯量跟着材质走：铝比钢轻，惯量按形状取对 k', () => {
   const steel = massOf({ shape: 'cylinder', dims: [100, 20], material: 'steel' })
   const alu = massOf({ shape: 'cylinder', dims: [100, 20], material: 'aluminum' })
   assert.ok(steel > alu, '同体积钢该比铝重')
   assert.ok(Math.abs(steel / alu - 7.85 / 2.7) < 1e-6)
   // φ100×20 钢件：π·0.05²·0.02 m³ ≈ 1.57e-4 m³ × 7850 ≈ 1.23kg
   assert.ok(steel > 1 && steel < 1.5, `钢件质量 ${steel}kg`)
-  const j = inertiaOf({ shape: 'cylinder', dims: [100, 20], material: 'steel' })
-  // 0.6·m·r² ，r = 0.05m
-  assert.ok(Math.abs(j - 0.6 * steel * 0.05 * 0.05) < 1e-9, `惯量 ${j}`)
+
+  // 惯量的 k 必须按形状走。
+  //
+  // 这里以前断言的是 0.6·m·r²——但源码里那行 `const shape = 'cylinder'`
+  // 让三元表达式永远取 0.6，于是**所有件**都按 0.6 算，包括本该 0.5 的实心轴
+  // 和本该 1.0 的薄环。测试照着错值写，等于把 bug 锁死了。
+  const solidCylinder = inertiaOf({ shape: 'cylinder', dims: [100, 100], material: 'steel' })
+  const m = massOf({ shape: 'cylinder', dims: [100, 100], material: 'steel' })
+  assert.ok(
+    Math.abs(solidCylinder - 0.5 * m * 0.05 * 0.05) < 1e-9,
+    `实心圆柱绕自身轴是 ½mr²，实际 I/(mr²)=${(solidCylinder / (m * 0.05 * 0.05)).toFixed(4)}`,
+  )
+  // 薄环（卡簧）的材料几乎全在中径上，I ≈ m·R²。
+  const ring = inertiaOf({ shape: 'torus', dims: [60, 10], material: 'steel' })
+  const ringMass = massOf({ shape: 'torus', dims: [60, 10], material: 'steel' })
+  const ringR = (60 - 10) / 2 / 1000
+  assert.ok(
+    Math.abs(ring - ringMass * ringR * ringR) < 1e-12,
+    `薄环惯量该是 m·R²，实际 ${(ring / (ringMass * ringR * ringR)).toFixed(4)}`,
+  )
+  // 球绕任意轴都是 2/5。
+  const ball = inertiaOf({ shape: 'sphere', dims: [100], material: 'steel' })
+  const ballMass = massOf({ shape: 'sphere', dims: [100], material: 'steel' })
+  assert.ok(
+    Math.abs(ball - 0.4 * ballMass * 0.05 * 0.05) < 1e-12,
+    `球惯量该是 2/5·mr²，实际 ${(ball / (ballMass * 0.05 * 0.05)).toFixed(4)}`,
+  )
+  // 管子（空心圆柱）的 k 介于 0.5 和 1 之间，用 (1+ρ²)/2。
+  const tube = inertiaOf({ shape: 'sleeve', dims: [100, 50], material: 'steel' })
+  const tubeMass = massOf({ shape: 'sleeve', dims: [100, 50], material: 'steel' })
+  const rho = 0.55
+  assert.ok(
+    Math.abs(tube - 0.5 * (1 + rho * rho) * tubeMass * 0.05 * 0.05) < 1e-9,
+    `空心圆柱的 k 该是 (1+ρ²)/2，实际 ${(tube / (tubeMass * 0.05 * 0.05)).toFixed(4)}`,
+  )
 })
 
 test('蜗杆自锁：单头容易锁，多头不锁', () => {

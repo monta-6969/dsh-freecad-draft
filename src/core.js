@@ -4060,15 +4060,60 @@ function mergeMesh() {
  * 任意二维轮廓沿 Z 挤出（带孔）。齿轮/齿条/凸轮/棘轮/槽轮/连杆都走这一条路，
  * 所以「写个形状」和「真的长出齿」之间只差一个轮廓函数。
  */
+/**
+ * 平面轮廓的有符号面积（鞋带公式）。>0 逆时针，<0 顺时针。
+ * 只用来在测试和推导里核对绕向；挤出不再依赖它。
+ */
+function loopArea(loop) {
+  let sum = 0
+  for (let index = 0; index < loop.length; index += 1) {
+    const [x0, y0] = loop[index]
+    const [x1, y1] = loop[(index + 1) % loop.length]
+    sum += x0 * y1 - x1 * y0
+  }
+  return sum / 2
+}
+
+/**
+ * 凹轮廓的端面朝向问题，以及为什么修在 faceNormal 而不是挤出这一步。
+ *
+ * 原来的 faceNormal 只取面片前三个点（ab×ac）。对三角形对，对多边形错：
+ * 凹轮廓（链轮的齿根、棘轮的锯口、齿条两齿之间）的前三个点经常构成一个
+ * 「往回收」的小三角，叉积方向和整张面真正的朝向正好相反。
+ * 于是链轮、棘轮的顶盖法线算成了 −Z。
+ *
+ * 后果分两层，第二层才是硬伤：
+ *   1. 画面：**不影响可见性**（这个渲染器不做背面剔除，只有孔壁按 face.inner
+ *      挑朝向），但影响明暗——顶盖按 −Z 参与 Lambert，亮度只有本该的 1/1.35。
+ *   2. 几何：导出的 TESSELLATED_SOLID 里那张端面绕向反了，有符号体积少 1/3。
+ *      实测「网格体积 / 轮廓面积×厚」正好是 1.500（链轮/棘轮/齿条）、3.000（槽轮），
+ *      整齐得像是公式错，实际是端面绕向错。体积又是质量/惯量/电机选型/阻力矩
+ *      的共同底座，错在这里后面每个数都跟着错。
+ *
+ * 修在 faceNormal 里（Newell 求和）而不是挤出时翻转轮廓，原因很实在：
+ * 所有轮廓生成器本来就是逆时针，挤出后再翻转是**永远不会触发的保险**——
+ * 实测把它改成恒等函数一条测试都不红，是纯死代码。而前三点求法对凹轮廓
+ * 是真的会错，改那里才治本。
+ */
 function prismMesh(loop, thickness, holes) {
   const mesh = createMesh()
   const half = thickness / 2
+  // 这里**不需要**先把轮廓规整成逆时针：所有轮廓生成器（gearProfile / sprocketProfile /
+  // ratchetProfile / genevaProfile / camProfile / rackProfile / linkProfile /
+  // hexProfile / circle2D / yoke / bracket）本来就是逆时针。
+  // 曾经加过一个 ccwLoop() 来「保险」，实测它一次都没翻转过轮廓，
+  // 是纯死代码——变异测试里把它改成恒等函数，一条测试都不红。
+  // 顶盖朝向的真正保险在 faceNormal 的 Newell 求和里（那里对凹轮廓也成立），
+  // 不在挤出这一步。
   const top = mesh.addLoop(loop.map(([x, y]) => [x, y, half]))
   const bottom = mesh.addLoop(loop.map(([x, y]) => [x, y, -half]))
   const topHoles = []
   const bottomHoles = []
 
   for (const hole of holes || []) {
+    // 孔不规整绕向：孔的「实体在外侧」，它的绕向本来就该和外轮廓相反，
+    // 调用方（circle2D / 齿形孔）给的就是这个朝向。这里一动反而把孔算成了实体
+    // （实测螺母、垫圈、齿条的体积因此掉到 0.55 倍）。外轮廓必须规整，孔不能动。
     const topLoop = mesh.addLoop(hole.map(([x, y]) => [x, y, half]))
     const bottomLoop = mesh.addLoop(hole.map(([x, y]) => [x, y, -half]))
     topHoles.push(topLoop)
@@ -4315,17 +4360,32 @@ function rackProfile(length, width, teeth) {
   const halfWidth = width / 2
   const pitch = length / Math.max(1, teeth)
   const height = Math.min(width * 0.32, pitch * 0.62)
+  // 第三个点是「右上角」，也就是第一个齿的齿根起点；所以循环里**第一次**
+  // 不能再推一次同一点。以前这里推了，轮廓里出现两个完全相同的点，
+  // 于是有一条零长度边，earClip 把整条轮廓判成自交（实测自交对 [[1,3]]）、
+  // 退回扇形兜底，齿条体积被算成真值的 3.67 倍。
   const points = [[-halfLength, -halfWidth], [halfLength, -halfWidth], [halfLength, halfWidth - height]]
+  const push = (x, y) => {
+    const last = points[points.length - 1]
+    // 同一点就别推了：零长度边是三角化最讨厌的输入，能省则省。
+    if (Math.abs(last[0] - x) < 1e-9 && Math.abs(last[1] - y) < 1e-9) return
+    points.push([x, y])
+  }
   for (let index = 0; index < teeth; index += 1) {
     const x0 = halfLength - index * pitch
-    const x1 = x0 - pitch
-    points.push([x0, halfWidth - height])
-    points.push([x0 - pitch * 0.18, halfWidth])
-    points.push([x0 - pitch * 0.62, halfWidth])
-    points.push([x0 - pitch * 0.8, halfWidth - height])
-    if (x1 < -halfLength) break
+    push(x0, halfWidth - height)
+    push(x0 - pitch * 0.18, halfWidth)
+    push(x0 - pitch * 0.62, halfWidth)
+    push(x0 - pitch * 0.8, halfWidth - height)
+    if (x0 - pitch < -halfLength) break
   }
-  points.push([-halfLength, halfWidth - height])
+  // 收口：齿顶那条线要连回左上角，再从左边竖下来闭合。
+  push(-halfLength, halfWidth - height)
+  push(-halfLength, -halfWidth)
+  // 闭合点如果和起点重合，去掉（轮廓是隐式闭合的，不需要显式重复）。
+  const first = points[0]
+  const last = points[points.length - 1]
+  if (Math.abs(first[0] - last[0]) < 1e-9 && Math.abs(first[1] - last[1]) < 1e-9) points.pop()
   return points
 }
 
@@ -4346,14 +4406,20 @@ function linkProfile(length, width) {
   return points
 }
 
-/** 带轮：两侧挡边 + 中间 V 槽的回转体。 */
-function pulleyMesh(outer, length, inner) {
+/**
+ * 带轮的轮廓：两侧挡边 + 中间 V 槽的回转体 —— 外圆 + 那道槽 + 中心孔壁。
+ *
+ * 抽成独立函数是因为**体积要用同一份轮廓**。以前 pulley 的体积按「光圆柱 − 内孔」
+ * 算，而画出来的带轮中间削掉了一圈 V 槽——槽里是空的，体积被高估 15%。
+ * 两处各写一份几何，迟早会分叉；现在只有一个来源。
+ */
+function pulleyProfile(outer, length, inner) {
   const ro = outer / 2
   const half = length / 2
   const ri = Math.max(0.8, inner ? inner / 2 : ro * 0.3)
   const grooveHalf = Math.max(0.6, Math.min(length * 0.16, ro * 0.16))
   const grooveRadius = Math.max(ri + 0.75, ro - Math.max(1.1, ro * 0.1))
-  const profile = [
+  return [
     [ri, -half],
     [ro, -half],
     [ro, -grooveHalf],
@@ -4363,6 +4429,12 @@ function pulleyMesh(outer, length, inner) {
     [ri, half],
     [ri, -half],
   ]
+}
+
+function pulleyMesh(outer, length, inner) {
+  const ro = outer / 2
+  const ri = Math.max(0.8, inner ? inner / 2 : ro * 0.3)
+  const profile = pulleyProfile(outer, length, inner)
   const mesh = lathe(profile, SEGMENTS, false, false)
   markInnerWall(mesh, ri)
   return mesh
@@ -4853,15 +4925,42 @@ function bracketMesh(length, width, thickness) {
   return prismMesh(loop, t, [])
 }
 
+/**
+ * 多边形面的法线。
+ *
+ * **不能只看前三个点**（ab×ac）。那个做法对三角形是对的，对多边形是错的：
+ * 一个 n 边形的「前三个点」只覆盖了它一小段边缘，如果那段边缘正好拐了个凹角
+ * （齿轮的齿槽、链轮的齿根、齿条两齿之间、L 形角码的拐角），
+ * 叉积的方向和整张面真正的朝向**正好相反**。
+ *
+ * 实测：链轮、棘轮的顶盖法线算成了 −Z。这个渲染器不做背面剔除，
+ * 所以画面上不会「缺一块」，但明暗按 −Z 算，顶盖会偏暗（1/1.35）；
+ * 真正的硬伤在导出：TESSELLATED_SOLID 里那张端面绕向反了，
+ * 有符号体积少掉 1/3（实测 1.500 倍，槽轮 3.000 倍）。
+ *
+ * 正确做法：对「以第一个点为扇心的扇形分解」逐片叉积再求和。每个三角片
+ * 按它自己的面积带符号累加，凹角那一片会被周围的片抵消，剩下的是真正的面积矢量
+ * （Newell 法，三维也适用）。副产品：向量长度 = 2×面积，退化面自动落回 [0,0,0]。
+ */
 function faceNormal(verts, indices) {
-  const a = verts[indices[0]]
-  const b = verts[indices[1]]
-  const c = verts[indices[2]]
-  const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
-  const ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
-  const nx = ab[1] * ac[2] - ab[2] * ac[1]
-  const ny = ab[2] * ac[0] - ab[0] * ac[2]
-  const nz = ab[0] * ac[1] - ab[1] * ac[0]
+  if (!indices || indices.length < 3) return [0, 0, 0]
+  const origin = verts[indices[0]]
+  let nx = 0
+  let ny = 0
+  let nz = 0
+  for (let index = 1; index + 1 < indices.length; index += 1) {
+    const p = verts[indices[index]]
+    const q = verts[indices[index + 1]]
+    const ux = p[0] - origin[0]
+    const uy = p[1] - origin[1]
+    const uz = p[2] - origin[2]
+    const vx = q[0] - origin[0]
+    const vy = q[1] - origin[1]
+    const vz = q[2] - origin[2]
+    nx += uy * vz - uz * vy
+    ny += uz * vx - ux * vz
+    nz += ux * vy - uy * vx
+  }
   const length = Math.hypot(nx, ny, nz)
   if (length < 1e-12) return [0, 0, 0]
   return [nx / length, ny / length, nz / length]
@@ -6139,59 +6238,265 @@ export function densityOf(material) {
 }
 
 /**
- * 按外形估体积（mm³）。都是外接的简化几何，够估惯量和重量，不适合当加工图纸。
- * 回转件按圆柱 / 圆台，盒子按长方体，齿条连杆按板条。
+ * 回转体轮廓 → 体积（mm³）。轮廓是 [[半径, z], …] 的闭合环，和 lathe() 吃的是同一种东西。
+ *
+ * 用圆盘积分（∫πr²dz 的梯形展开）而不是「圆柱近似」：
+ *   两个相邻点 (r0,z0)→(r1,z1) 之间那一圈是个圆台，体积 = π(z1−z0)(r0²+r0r1+r1²)/3。
+ * 对所有段求和就是这个回转体的体积，凸的凹的、带槽的砂漏形全都对。
+ *
+ * 这个式子对**绕向不敏感**（正着绕、反着绕都得正数），所以调用方不必关心轮廓
+ * 是顺时针写的还是逆时针写的——实测两种绕向结果一致。
+ */
+function latheVolume(profile) {
+  let sum = 0
+  for (let index = 0; index < profile.length; index += 1) {
+    const [r0, z0] = profile[index]
+    const [r1, z1] = profile[(index + 1) % profile.length]
+    sum += (r0 * r0 + r0 * r1 + r1 * r1) * (z1 - z0)
+  }
+  return Math.abs((Math.PI / 3) * sum)
+}
+
+/**
+ * 平面轮廓 → 拉伸体体积（mm³）。轮廓按多边形算，holes 逐个挖掉。
+ *
+ * 用鞋带公式，取绝对值：轮廓绕向不影响结果。齿形轮廓、U 形叉架、L 形角码
+ * 都是「一个多边形沿厚度挤出」，所以它们共用这一个式子，不必各自写一个近似。
+ */
+function prismVolume(loop, thickness, holes) {
+  const area = (points) => {
+    let sum = 0
+    for (let index = 0; index < points.length; index += 1) {
+      const [x0, y0] = points[index]
+      const [x1, y1] = points[(index + 1) % points.length]
+      sum += x0 * y1 - x1 * y0
+    }
+    return Math.abs(sum) / 2
+  }
+  let net = area(loop)
+  for (const hole of holes || []) net -= area(hole)
+  return Math.max(0, net) * Math.abs(thickness)
+}
+
+/** 环形件的体积：外圆面积减内圆面积，再乘厚度。 */
+function ringVolume(outer, inner, thickness) {
+  const ro = Math.max(0, outer / 2)
+  const ri = Math.max(0, (inner || 0) / 2)
+  return Math.max(0, Math.PI * (ro * ro - ri * ri)) * Math.abs(thickness)
+}
+
+/**
+ * 按外形估体积（mm³）。够估惯量和重量，不适合当加工图纸。
+ *
+ * **为什么不能再用「圆柱 × 系数」糊过去**：这个函数是质量、惯量、电机选型、
+ * 仿真阻力矩的共同底座，估偏了后面每一个数都跟着偏。实测按网格真值比对，
+ * 旧实现对 29 种形状里的 11 种偏差超过 15%，最狠的两个：
+ *   bracket（L 形角码）+302%、bolt +295%——它们压根没有自己的分支，
+ *   悄悄掉进了 `default` 那条「长×宽×高」的方块兜底；
+ *   spring −73%（弹簧的真实体积是那根钢丝，不是它扫过的圆柱）。
+ * 一个 L 形支架被当成实心方块，惯量就大了 4 倍，堵转判断也跟着错。
+ *
+ * 现在的做法：**和画网格用同一份几何**。回转件走 lathe 的同一副轮廓，
+ * 挤出件走 prism 的同一个轮廓函数，于是「画出来的」和「算出来的」不可能再分叉。
  */
 export function volumeOf(part) {
   if (!part || !Array.isArray(part.dims)) return 0
   const d = part.dims
+  const flat = part.features || []
   switch (part.shape) {
     case 'box':
-    case 'plate':
-    case 'rack':
-    case 'link':
-      return d[0] * d[1] * (d[2] || d[1])
+    case 'plate': {
+      // 方块：长方体挖掉通孔/螺孔，加上凸台。
+      let v = Math.abs(d[0] * d[1] * (d[2] || d[1]))
+      for (const feature of flat) {
+        if (feature.derived) continue
+        const depth = feature.through === false ? Math.min(feature.depth || d[2] || 0, d[2] || 0) : d[2] || 0
+        if (feature.kind === 'bore' || feature.kind === 'tap') {
+          v -= Math.PI * (feature.dia / 2) ** 2 * depth
+        } else if (feature.kind === 'slot') {
+          v -= (feature.size[0] * feature.size[1]) * depth
+        } else if (feature.kind === 'boss') {
+          v += ringVolume(feature.dia, feature.bore || 0, feature.height)
+        }
+      }
+      return Math.max(0, v)
+    }
     case 'cylinder':
     case 'rod':
-    case 'sleeve':
+    case 'sleeve': {
+      // 和 localMesh 同一行：sleeve 的孔按 0.55×外径缺省。
+      const inner = part.hole || (part.shape === 'sleeve' ? d[0] * 0.55 : 0)
+      return ringVolume(d[0], inner, d[1])
+    }
     case 'pulley':
+      // 带轮有那道 V 形槽，槽里是真空的——用 lathe 那副轮廓算，别拿光圆柱糊。
+      return latheVolume(pulleyProfile(d[0], d[1], part.hole))
     case 'gear':
-    case 'helical':
-    case 'herringbone':
     case 'sprocket':
     case 'ratchet':
     case 'geneva':
-    case 'worm':
-    case 'screw':
     case 'cam': {
-      // 齿轮类按分度圆直径的 92% 估实体（齿顶、齿根差不多抵掉）。
-      const k = GEAR_SHAPES.includes(part.shape) || part.shape === 'sprocket' ? 0.92 : 1
-      const r = (d[0] * k) / 2
-      const thickness = d[1] || d[0]
-      const solid = Math.PI * r * r * thickness
-      // 有内孔就挖掉。
-      const bore = part.hole ? Math.PI * (part.hole / 2) ** 2 * thickness : 0
-      return Math.max(0, solid - bore)
+      const loop =
+        part.shape === 'gear'
+          ? gearProfile(d[0] / 2, Math.max(6, Math.round(part.teeth || 18)))
+          : part.shape === 'sprocket'
+            ? sprocketProfile(d[0] / 2, Math.max(6, Math.round(part.teeth || 18)))
+            : part.shape === 'ratchet'
+              ? ratchetProfile(d[0] / 2, Math.max(4, Math.round(part.teeth || 12)))
+              : part.shape === 'geneva'
+                ? genevaProfile(d[0] / 2, Math.max(3, Math.round(part.slots || 4)))
+                : camProfile(d[0] / 2, d[1])
+      const holes = part.hole ? [circle2D(0, 0, part.hole / 2, HOLE_SEGMENTS)] : []
+      return prismVolume(loop, part.shape === 'cam' ? d[2] : d[1], holes)
     }
+    case 'helical':
+    case 'herringbone':
     case 'bevel': {
-      // 截锥：大端 d0、小端按 0.55 缩。
-      const r0 = d[0] / 2
-      const r1 = r0 * 0.55
-      return (Math.PI * (d[1] || d[0]) / 3) * (r0 * r0 + r0 * r1 + r1 * r1)
+      // 扭转挤出：每一层是同一个轮廓转了角、缩了比例。体积按各层的棱柱体积
+      // 梯形求和（相邻两层之间近似线性），缩放层的面积按 ratio² 折。
+      const loop = gearProfile(d[0] / 2, Math.max(6, Math.round(part.teeth || 18)))
+      const area = prismVolume(loop, 1, part.hole ? [circle2D(0, 0, part.hole / 2, HOLE_SEGMENTS)] : [])
+      const half = d[1] / 2
+      if (part.shape === 'bevel') {
+        // 从 1 线性缩到 0.55，面积按 scale² 走：∫s²ds = (1−0.55³)/3
+        const ratio = 0.55
+        return (area * half * 2 * (1 - ratio ** 3)) / (3 * (1 - ratio))
+      }
+      // 斜齿轮/人字齿轮：扭转不改变截面积，直接面积×厚。人字是对折，总厚不变。
+      return area * half * 2
     }
-    case 'cone':
-      return (Math.PI * (d[2] || 0) / 3) * ((d[0] / 2) ** 2 + (d[0] / 2) * (d[1] / 2) + (d[1] / 2) ** 2)
+    case 'cone': {
+      // 有 hole 就是锥套（和 localMesh 一致），没有就是实心锥。
+      const bore = finiteNumber(part.hole) && part.hole > 0 ? part.hole : 0
+      const ri = bore > 0 ? Math.min(bore / 2, Math.min(d[0], d[1]) / 2 - 0.2) : 0
+      const h = d[2] / 2
+      if (ri > 0) {
+        return latheVolume([
+          [d[0] / 2, -h],
+          [d[1] / 2, h],
+          [ri, h],
+          [ri, -h],
+        ])
+      }
+      if (d[1] > 1e-6) return latheVolume([[d[0] / 2, -h], [d[1] / 2, h], [0, h], [0, -h]])
+      // 顶径 0 的尖锥：轮廓退化成一条斜线 + 轴线。
+      return (Math.PI * (d[2] || 0) * (d[0] / 2) ** 2) / 3
+    }
     case 'sphere':
       return (4 / 3) * Math.PI * (d[0] / 2) ** 3
-    case 'torus':
-      return 2 * Math.PI * Math.PI * (d[0] / 2) * (d[1] / 2) ** 2
+    case 'torus': {
+      // 和 torusMesh 同一行：major 由 outer−tube 推出来，不是 d[0]/2。
+      const tube = Math.min(d[1], d[0] * 0.95)
+      const major = Math.max((d[0] - tube) / 2, 0.5)
+      return 2 * Math.PI * Math.PI * major * (tube / 2) ** 2
+    }
     case 'capsule':
-      return Math.PI * (d[0] / 2) ** 2 * (d[1] || 0)
-    case 'spring':
-      return Math.PI * (d[2] / 2) ** 2 * 2 * Math.PI * (d[0] / 2)
+      // 圆柱段 + 两头半球：πr²·L + (4/3)πr³。旧实现漏了两个半球。
+      return Math.PI * (d[0] / 2) ** 2 * (d[1] || 0) + (4 / 3) * Math.PI * (d[0] / 2) ** 3
+    case 'spring': {
+      // 弹簧是那根钢丝的体积，不是它扫过的圆柱。
+      //
+      // 关键是钢丝**沿轴要往前走一个节距**：一圈的真实长度是 √((πD)² + 节距²)，
+      // 不是 πD。旧式子用 πD，短了 16%，再乘圈数就少了同样比例——
+      // 实测 ⌀20×60 线径6 的弹簧，旧算法 1777mm³，实际钢丝 7594mm³。
+      // 和 springMesh 用同一个节距算式，两边的圈数才对得上。
+      const coil = Math.max(d[2] * 2.4, d[0] * 0.55)
+      const turns = Math.max(0, d[1]) / coil
+      const perTurn = Math.hypot(Math.PI * d[0], coil)
+      return Math.PI * (d[2] / 2) ** 2 * perTurn * turns
+    }
     case 'bearing':
-      return Math.PI * (((d[0] / 2) ** 2) - ((d[1] / 2) ** 2)) * (d[2] || d[1])
+      return ringVolume(d[0], d[1], d[2] || d[1])
+    case 'worm':
+    case 'screw': {
+      // 蜗杆 = 芯轴 + 绕上去的牙；丝杠同理。牙按 sweepTube 的截面估。
+      const body = ringVolume(d[0], part.hole || 0, d[1])
+      if (part.shape === 'worm') {
+        const threads = Math.max(1, Math.min(4, part.starts || 1))
+        const pitch = Math.max(d[0] * 0.55, d[1] / Math.max(2, Math.round(d[1] / (d[0] * 0.9))))
+        const ridge = Math.max(1.2, d[0] * 0.12)
+        return body + threads * (Math.PI * ridge * ridge * Math.hypot(Math.PI * d[0], pitch) * (d[1] / pitch))
+      }
+      return body
+    }
+    case 'rack':
+      return prismVolume(
+        rackProfile(d[0], d[1], Math.max(4, Math.round(part.teeth || 16))),
+        d[2],
+        featureHoles(flat),
+      )
+    case 'link': {
+      const pin = linkPin(d, flat)
+      const holes = [
+        circle2D(-d[0] / 2, 0, pin / 2, HOLE_SEGMENTS),
+        circle2D(d[0] / 2, 0, pin / 2, HOLE_SEGMENTS),
+      ]
+      return prismVolume(linkProfile(d[0], d[1]), d[2], holes)
+    }
+    case 'bolt': {
+      // 和 boltMesh 一致：杆是 d[1]−头高 那么长，头是一个圆柱（内六角坑的
+      // 体积按 0.27d 的六边形 × 头高扣掉）。
+      const hh = d[2] > 0 ? d[2] : d[0] * 0.7
+      const shaft = Math.max(0.5, d[1] - hh)
+      const head = ringVolume(boltHeadDia(d[0]), 0, hh)
+      const socket = hexProfile(d[0] * 0.27, 6)
+      const socketVolume = prismVolume(socket, hh, [])
+      return Math.max(0, ringVolume(d[0], 0, shaft) + head - socketVolume)
+    }
+    case 'nut': {
+      const inner = part.hole > 0 ? part.hole : nutBoreFor(d[0])
+      return prismVolume(hexProfile(d[0] / 2, 6), d[1], [circle2D(0, 0, inner / 2, HOLE_SEGMENTS)])
+    }
+    case 'washer': {
+      const o = Math.max(1, d[0])
+      const i = d[1] > 0 && d[1] < o ? d[1] : o * 0.52
+      return ringVolume(o, i, d[2])
+    }
+    case 'yoke': {
+      // 和 yokeMesh 同一个「冂」形轮廓：两腿 + 底，中间是那条槽。
+      const w = Math.max(4, d[0])
+      const h = Math.max(4, d[1])
+      const t = Math.max(0.6, d[2])
+      const sw = part.hole > 0 && part.hole < w * 0.9 ? part.hole : w * 0.5
+      const halfW = w / 2
+      const halfS = sw / 2
+      const top = h / 2
+      const bottom = -h / 2
+      return prismVolume(
+        [
+          [-halfW, bottom],
+          [halfW, bottom],
+          [halfW, top],
+          [halfS, top],
+          [halfS, bottom + h * 0.42],
+          [-halfS, bottom + h * 0.42],
+          [-halfS, top],
+          [-halfW, top],
+        ],
+        t,
+        [],
+      )
+    }
+    case 'bracket': {
+      // 和 bracketMesh 同一个 L 形轮廓。
+      const l = Math.max(4, d[0])
+      const w = Math.max(4, d[1])
+      const t = Math.max(0.6, Math.min(d[2], Math.min(l, w) / 3))
+      return prismVolume(
+        [
+          [0, 0],
+          [l, 0],
+          [l, t],
+          [t, t],
+          [t, w],
+          [0, w],
+        ],
+        t,
+        [],
+      )
+    }
     default:
+      // 认不出的形状：退回包围盒。至少是个上界，不会算出 0。
       return d[0] * (d[1] || d[0]) * (d[2] || d[1])
   }
 }
@@ -6204,16 +6509,50 @@ export function massOf(part) {
 /**
  * 绕自身轴的回转惯量 kg·m²。
  *
- * 先用体积 × 密度得质量（kg），再按「实心圆柱」取 ½mr²，齿轮类乘 0.6 修正
- * （齿的材料都堆在外圈，惯量比实心圆柱小一点）。单位统一到 SI。
+ * 先用体积 × 密度得质量（kg），再按 I = k·m·r² 取。k 由**形状**决定：
+ *   实心圆柱 ½、薄壁环/卡簧 1、带轮和齿轮 ~0.6（材料堆在外圈）、
+ *   球 0.4（绕任意轴都是 2/5）、长轴类 ~0.5。
+ *
+ * 这里以前有一行 `const shape = 'cylinder'`，于是 k 恒等于 0.6——
+ * 那个三元表达式从来没走过另一个分支。所有件都按 0.6 算，包括本该是 1.0 的
+ * 薄环（卡簧、垫圈）和本该是 0.5 的实心轴。实测 ⌀100×100 的实心圆柱
+ * 算出 I/(mr²)=0.6000，而真值是 0.5——惯量整体偏大 20%，
+ * 而惯量直接决定「多久到稳态」和堵转判断。
+ *
+ * 半径同样按形状取：长轴类用 (d[0]/2)，环类用中径，薄盘类用外径。
  */
 export function inertiaOf(part) {
   const mass = massOf(part)
   if (!(mass > 0)) return 0
-  const d = part.dims || [0, 0]
-  const radius = (d[0] / 2) * (GEAR_SHAPES.includes(part.shape) || part.shape === 'sprocket' ? 0.92 : 1) / 1000
-  const shape = 'cylinder'
-  const k = shape === 'cylinder' ? 0.6 : 0.5
+  const d = Array.isArray(part.dims) ? part.dims : [0, 0]
+  const shape = part.shape
+  const outer = (d[0] || 0) / 2000 // mm → m，且除 2 取半径
+  let k = 0.6
+  let radius = outer
+  if (shape === 'sphere') {
+    k = 0.4
+    radius = outer
+  } else if (shape === 'torus') {
+    // 薄壁环：材料几乎全在中径上，I ≈ m·R²。
+    const tube = Math.min(d[1] || 0, (d[0] || 0) * 0.95)
+    radius = Math.max((((d[0] || 0) - tube) / 2) / 1000, 1e-6)
+    k = 1
+  } else if (shape === 'washer' || shape === 'nut' || shape === 'sleeve' || shape === 'bearing') {
+    // 空心件：内孔把材料往外推，k 介于 0.5 和 1 之间。
+    // 按 (1 + (ri/ro)²)/2 精确算——空心圆柱绕轴就是这个式子。
+    const inner = shape === 'bearing' ? d[1] : shape === 'washer' ? d[1] : part.hole || (shape === 'sleeve' ? d[0] * 0.55 : 0)
+    const ri = Math.max(0, (inner || 0) / 2) / 1000
+    k = 0.5 * (1 + (ri / Math.max(outer, 1e-9)) ** 2)
+  } else if (GEAR_SHAPES.includes(shape) || shape === 'sprocket' || shape === 'pulley' || shape === 'ratchet' || shape === 'geneva' || shape === 'cam') {
+    // 轮类：材料堆在外圈（轮齿/轮缘），比实心圆柱更「外」，k 用 0.6 并收半径。
+    k = 0.6
+    radius = outer * 0.92
+  } else if (shape === 'rod' || shape === 'screw' || shape === 'worm') {
+    k = 0.5
+    radius = outer
+  } else {
+    k = 0.5
+  }
   return k * mass * radius * radius
 }
 
