@@ -1,10 +1,31 @@
 {
   "name": "dsh-freecad-draft",
   "version": "0.7.0",
-  "private": true,
   "description": "FreeCAD-style draft board: describe a part in one line and it grows a real outline, previewed live in the right sidebar.",
   "type": "module",
   "license": "MIT",
+  "author": "monta-6969",
+  "homepage": "https://github.com/monta-6969/dsh-freecad-draft",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/monta-6969/dsh-freecad-draft.git"
+  },
+  "bugs": {
+    "url": "https://github.com/monta-6969/dsh-freecad-draft/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cad",
+    "gear",
+    "step",
+    "stl",
+    "preview"
+  ],
+  "engines": {
+    "dsh": ">=0.2.2-rc.1 <0.3.0-0"
+  },
   "exports": {
     ".": "./src/index.js",
     "./tools.js": "./src/tools.js",
