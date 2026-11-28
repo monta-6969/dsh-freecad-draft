@@ -35,14 +35,8 @@ import {
 } from './host.js'
 import {
   applyEdits,
-  faceKey,
-  GEAR_SHAPES,
-  inferDrive,
   inspectBoard,
   LEVEL_LABEL,
-  MATERIALS,
-  massOf,
-  MECH_KINDS,
   normalize,
   roleFilterOf,
   ROLE_KEYS,
@@ -50,7 +44,6 @@ import {
   SHAPE_HINT,
   SHAPE_NAMES,
   simulate,
-  simulateText,
   summarize,
 } from './core.js'
 import { exportBoard } from './export.js'
@@ -646,8 +639,11 @@ export function apply(ctx, rawConfig) {
               material: {
                 type: 'string',
                 description:
-                  '材料，如 "钢" "铝" "铜" "尼龙" "45钢" "6061" "SUS304"。质量和转动惯量按它算（摘要「估重」、仿真的等效惯量）。'
-                  + '不写按钢算——所以报出来的重量对铝件会偏大三倍。',
+                  '材料。写中文名（钢/铝/铜/黄铜/不锈钢/尼龙/赛钢/竹/木/亚克力/橡胶）'
+                  + '或常见牌号（6061/7075/304/316/Q235/45/H62/POM/HT200）都认，'
+                  + '质量和转动惯量按它的密度算。'
+                  + '**不写就按钢算**——竹、木、铝件会重 3–10 倍，所以只要知道材质就写上；'
+                  + '件名里带了材质词（如「竹管 Ö40」）会被自动认出来，并在摘要里标明「按件名推断」。',
               },
               detail: {
                 type: 'string',

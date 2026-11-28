@@ -173,12 +173,6 @@ export function assess(board) {
     notes.push(`${spinning.length} 个回转件之间还没有传动副`)
   }
   if (counts.fitlike > 0) notes.push(`${counts.fitlike} 处重叠按配合处理`)
-  // 没写 material 就没有密度，massOf 会退回默认值——那种「0.0 kg」不是信息，是噪音。
-  const weighed = parts.filter((part) => part.material)
-  if (weighed.length) {
-    const mass = weighed.reduce((sum, part) => sum + (Number.isFinite(massOf(part)) ? massOf(part) : 0), 0)
-    if (mass > 0) notes.push(`估重 ${mass.toFixed(1)} kg（${weighed.length} 件有材料）`)
-  }
 
   // ---- 兜底：还是没话说的时候，说**这块板的实情**，别说「没什么可评的」----
   //
@@ -228,6 +222,18 @@ export function assess(board) {
       const extra = hardware.length ? `，${hardware.join(' ')}` : ''
       notes.push(`${parts.length} 件${tally}${extra}，走到「${stage.label}」这一步`)
     }
+  }
+
+  // ---- 关于材料 -----------------------------------------------------------
+  //
+  // 材料信息**只放在摘要的「材料：」那一行**，这里不再复述。
+  // 第一版两处都写，于是同一段输出里连着出现两次「9 件按件名推断」，
+  // 而且两处的措辞还不一样——读者会以为是两件事。
+  //
+  // 这里只在**一件都没写材料**的时候补一句，因为那是一个该被推动的动作
+  // （补 material），而不只是一条读数；摘要那一行只描述状态，不催人。
+  if (!parts.some((part) => part.material) && parts.length >= 3) {
+    notes.push(`${parts.length} 件都没写材料，估重按钢算是假数`)
   }
 
   // ---- 该做的那一件事 -----------------------------------------------------

@@ -1499,6 +1499,24 @@ function normalize(input, options) {
         warnings.push(`${field}.role 认不出 ${JSON.stringify(rawRole)}，按「${ROLES[role].label}」处理`)
       }
     }
+    // ---- 材料 ------------------------------------------------------------
+    // 优先用写明的；没写就按件名推一步（只推**明确**的，见 guessMaterial）。
+    //
+    // 为什么认不出要报警而不是默默按钢：一块竹木机架上写 "6061"，
+    // 密度差 2.91 倍，估重就从 38kg 变成 110kg。那个数字会被拿去选电机、
+    // 算惯量、判堵转——**一个错到底的数字比一个空值危险得多**。
+    const rawMaterial = typeof raw.material === 'string' && raw.material.trim() ? raw.material.trim().slice(0, 20) : ''
+    let materialGuess = ''
+    if (!rawMaterial) {
+      materialGuess = guessMaterial(label)
+    } else if (!isKnownMaterial(rawMaterial)) {
+      warnings.push(
+        `${field}.material「${rawMaterial}」认不出，已按钢（${MATERIALS.steel.density}）算——写中文名或常见牌号都能认：`
+        + `6061/7075（铝）、304/316（不锈钢）、Q235/45（钢）、H62（黄铜）、POM（赛钢）、尼龙、竹`,
+      )
+    }
+    const material = rawMaterial || materialGuess || undefined
+
     parts.push({
       id,
       label,
@@ -1538,7 +1556,9 @@ function normalize(input, options) {
       // 材料：质量和转动惯量全靠它。早先 massOf/volumeOf 会读 part.material，
       // 但 normalize 从来没把它存下来——于是不管写没写材料，一律按默认密度算。
       // 一百多件报出来的「估重」差了十几倍，而且没有任何地方会提示这件事。
-      material: typeof raw.material === 'string' && raw.material.trim() ? raw.material.trim().slice(0, 20) : undefined,
+      material,
+      // 材料不是自己写的、是按件名推出来的：标出来，摘要里才敢说「这是推断的」。
+      materialFrom: materialGuess ? 'label' : undefined,
       // 这一件的尺寸原本是算式：存着它，下一版改 params 才能整块跟着变。
       expr: raw.expr && typeof raw.expr === 'object' && Object.keys(raw.expr).length ? raw.expr : undefined,
     })
@@ -6282,30 +6302,186 @@ function inferDrive(board) {
 //
 // 欧拉积分：J_eq·dω/dt = T_motor(ω) − T_load(ω) − b·ω。稳态就是导数为零的那个点。
 
-/** 常用材质的密度（g/cm³）与许用应力，用来按体积估质量和重量。 */
+/**
+ * 常用材质的密度（g/cm³），用来按体积估质量和重量。
+ *
+ * **这张表以前只有 11 条，而且只认「名字」，不认牌号。** 结果是：
+ * 写 "6061"、"304"、"Q235"、"H62"、"POM"——工程上最常用的那几种写法——
+ * 一个都认不出来，全部静悄悄退回钢。一个 100×100×10 的 6061 铝板
+ * 真实 0.27 kg，报出来 0.785 kg，**偏大 2.91 倍**，而且没有任何提示。
+ * 一块 164 件的板子上，这种偏差会把「这台机器 110 kg」这种数字
+ * 变成纯粹的幻觉——它只反映了「什么都按钢算」。
+ *
+ * 现在每一条都带一组 `aliases`（牌号、俗称、英文名），另外加了一条
+ * **纯数字牌号的兜底识别**：304/316 是 3 位 3 开头 → 不锈钢；
+ * 6061/7075/2A12 是 4 位 1/3/5/6/7 开头 → 铝。
+ */
 const MATERIALS = {
-  steel: { label: '钢', density: 7.85, color: '#8a8f98' },
-  stainless: { label: '不锈钢', density: 7.9, color: '#a8b0bb' },
-  aluminum: { label: '铝', density: 2.7, color: '#c8cfd8' },
-  copper: { label: '铜', density: 8.9, color: '#c08a5a' },
-  brass: { label: '黄铜', density: 8.5, color: '#d0a860' },
-  castiron: { label: '铸铁', density: 7.2, color: '#6b7280' },
-  bamboo: { label: '竹', density: 0.8, color: '#b8a15a' },
-  wood: { label: '木', density: 0.6, color: '#a98b5f' },
-  plastic: { label: '工程塑料', density: 1.15, color: '#d8c8e0' },
-  nylon: { label: '尼龙', density: 1.14, color: '#e0dcc8' },
-  rubber: { label: '橡胶', density: 1.1, color: '#4a4a52' },
+  steel: {
+    label: '钢',
+    density: 7.85,
+    color: '#8a8f98',
+    aliases: ['steel', '碳钢', '普通钢', '结构钢', '45', '45#', '45钢', 'q235', 'q345', '20#', '40cr', 'spcc', 's45c', '65mn', '3cr13', '20crmnti', '8.8', '12.9'],
+  },
+  stainless: {
+    label: '不锈钢',
+    density: 7.9,
+    color: '#a8b0bb',
+    aliases: ['stainless', 'sus', '304', '316', '303', '420', '440', 'sus304', 'sus316', '06cr19ni10', '1cr18ni9ti', '不锈钢304'],
+  },
+  aluminum: {
+    label: '铝',
+    density: 2.7,
+    color: '#c8cfd8',
+    aliases: ['aluminum', 'aluminium', 'al', '铝合金', '铝型材', '6061', '6063', '7075', '2024', '5052', '5083', '2a12', 'ly12', 'adc12', '铝6061'],
+  },
+  copper: { label: '铜', density: 8.9, color: '#c08a5a', aliases: ['copper', '紫铜', '纯铜', 't2', 't3'] },
+  brass: { label: '黄铜', density: 8.5, color: '#d0a860', aliases: ['brass', 'h62', 'h59', 'hpb59', 'hpb59-1', 'cuzn'] },
+  bronze: { label: '青铜', density: 8.8, color: '#b08050', aliases: ['bronze', '锡青铜', '铝青铜', 'qsn'] },
+  castiron: { label: '铸铁', density: 7.2, color: '#6b7280', aliases: ['castiron', 'cast iron', 'ht200', 'ht250', 'qt450', '球铁'] },
+  titanium: { label: '钛', density: 4.5, color: '#9aa8b8', aliases: ['titanium', 'ti', 'tc4', '纯钛'] },
+  magnesium: { label: '镁合金', density: 1.8, color: '#b8c0c8', aliases: ['magnesium', '镁', 'az31'] },
+  zinc: { label: '锌合金', density: 6.6, color: '#98a0a8', aliases: ['zinc', '锌', 'zamak'] },
+  bamboo: { label: '竹', density: 0.8, color: '#b8a15a', aliases: ['bamboo', '毛竹', '竹木', '竹材'] },
+  wood: { label: '木', density: 0.6, color: '#a98b5f', aliases: ['wood', '木材', '松木', '桦木', '橡木', 'mdf'] },
+  plastic: { label: '工程塑料', density: 1.15, color: '#d8c8e0', aliases: ['plastic', '塑料', '树脂'] },
+  nylon: { label: '尼龙', density: 1.14, color: '#e0dcc8', aliases: ['nylon', 'pa', 'pa6', 'pa66', 'mc尼龙', '聚酰胺'] },
+  pom: { label: '赛钢', density: 1.41, color: '#e8e0d8', aliases: ['pom', '聚甲醛', 'delrin', 'pom-c'] },
+  abs: { label: 'ABS', density: 1.04, color: '#e4dcd4', aliases: ['abs', '丙烯腈'] },
+  peek: { label: 'PEEK', density: 1.3, color: '#d8d0c0', aliases: ['peek', '聚醚醚酮'] },
+  acrylic: { label: '亚克力', density: 1.18, color: '#cfe4ee', aliases: ['acrylic', 'pmma', '有机玻璃', '压克力'] },
+  bakelite: { label: '电木', density: 1.4, color: '#8a6a50', aliases: ['bakelite', '酚醛', '胶木'] },
+  carbonfiber: { label: '碳纤维', density: 1.6, color: '#4a4a52', aliases: ['carbonfiber', 'carbon', '碳纤', 'cfrp'] },
+  glass: { label: '玻璃', density: 2.5, color: '#c8dce8', aliases: ['glass', '钢化玻璃'] },
+  rubber: { label: '橡胶', density: 1.1, color: '#4a4a52', aliases: ['rubber', 'nbr', '丁腈', '硅胶', '聚氨酯', 'pu', 'epdm'] },
 }
 
-/** 材质密度；认不出就用钢。 */
-function densityOf(material) {
-  const key = typeof material === 'string' ? material.trim().toLowerCase() : ''
-  if (MATERIALS[key]) return MATERIALS[key].density
-  // 中文名也认。
+/**
+ * 纯数字牌号的兜底识别。工程上最常见的就是「只写一个数字」：
+ *   304 / 316        → 不锈钢（3 位、3 开头）
+ *   6061 / 7075 / 2A12 的纯数字形态 1050/3003/5052/6063 → 铝（4 位、1/3/5/6/7 开头）
+ *   45 / 20 / 65     → 钢（1–2 位）
+ * 认不出就返回空串，交给调用方决定怎么兜底。
+ */
+function gradeMaterialOf(key) {
+  if (!/^\d{1,4}[a-z#]?$/.test(key)) return ''
+  const digits = key.replace(/[a-z#]/g, '')
+  if (digits.length === 3 && digits[0] === '3') return 'stainless'
+  if (digits.length === 4 && '13567'.includes(digits[0])) return 'aluminum'
+  if (digits.length <= 2) return 'steel'
+  return 'steel'
+}
+
+/**
+ * 材质字符串 → { id, label, density, color }；认不出返回 null。
+ *
+ * 三级匹配，从精确到宽松：
+ *   1. 内部 id（steel / aluminum / pom …）
+ *   2. 中文名（钢 / 铝 / 赛钢 …）
+ *   3. 别名表（6061 / SUS304 / Q235 / H62 / 丁腈 …）
+ *   4. 纯数字牌号兜底
+ */
+function materialOf(material) {
+  if (typeof material !== 'string') return null
+  const raw = material.trim()
+  if (!raw) return null
+  const key = raw.toLowerCase().replace(/\s+/g, '')
+  if (MATERIALS[key]) return { id: key, ...MATERIALS[key] }
   for (const [id, spec] of Object.entries(MATERIALS)) {
-    if (spec.label === material) return spec.density
+    if (spec.label === raw) return { id, ...spec }
+    if (Array.isArray(spec.aliases) && spec.aliases.includes(key)) return { id, ...spec }
   }
-  return MATERIALS.steel.density
+  const grade = gradeMaterialOf(key)
+  if (grade && MATERIALS[grade]) return { id: grade, ...MATERIALS[grade] }
+  return null
+}
+
+/** 这个材质名认不认得。认不出**不等于**没有——massOf 会按钢算，但调用方该提示。 */
+function isKnownMaterial(material) {
+  return materialOf(material) !== null
+}
+
+/**
+ * 从件名推材质。**只推明确的，推不出就不推**。
+ *
+ * 为什么要这条：一块 164 件的板子上，0 件写了 material。于是
+ * 「竹管 Ø40」「竹瓣 45°-1」这些件名里明明写着竹的件，全按钢 7.85 算——
+ * 竹管真实 0.50 kg，报出来 4.93 kg，**偏大 9.8 倍**。
+ *
+ * 但反过来乱推更糟。第一版这个函数读 desc，结果三条全错：
+ *   上进料盘 A  desc「咬入竹壁 0.5 mm」→ 被判成竹（它是咬竹子的钢盘）
+ *   顶盖（可启）desc 里同时写着「2 mm 铝板」和「2× 不锈钢」→ 长的那个赢，判成不锈钢
+ *   竹瓣 45°-1   desc「45° 瓣第一折」里的 **45 命中了钢的牌号别名**→ 判成钢
+ * 一个错到底的密度比一个空值危险得多：它会被拿去选电机、算惯量、判堵转。
+ *
+ * 所以现在只读 **label**（短、且是在给这件东西命名），不读 desc
+ * （那是一段散文，描述的是整台机器，会提到别的材质）。
+ *
+ * 两条防止误匹配的规则：
+ *   1. **最长优先 + 吃掉已命中的字**：「不锈钢」先命中并遮掉，于是里面的「钢」
+ *      不会再被当成碳钢；「上方纵梁」不含任何材质词，返回空。
+ *   2. **牌号要独立成词**：45 / 304 / 6061 这类纯数字别名，前后不能紧挨着
+ *      数字或 **°**。否则「竹瓣 45°-1」里的 45 会被当成 45 号钢。
+ *
+ * 推不出返回空串——调用方按「没写材料」处理（按钢算，并在摘要里说清楚）。
+ */
+function guessMaterial(label) {
+  const text = typeof label === 'string' ? label.trim() : ''
+  if (!text) return ''
+  // 候选词：材质名 + 别名，长的排前面。
+  const words = []
+  for (const [id, spec] of Object.entries(MATERIALS)) {
+    if (spec.label) words.push([spec.label, id])
+    for (const alias of spec.aliases || []) {
+      // 单个字母的别名（al/ti/pa/pu）误伤太大，不要。
+      if (alias.length < 2) continue
+      words.push([alias, id])
+    }
+  }
+  words.sort((a, b) => b[0].length - a[0].length)
+
+  // 已命中的字用占位符遮掉，防止短词在长词里面再命中一次。
+  let working = text
+  const found = new Set()
+  for (const [word, id] of words) {
+    const hit = matchWord(working, word)
+    if (!hit) continue
+    found.add(id)
+    working = working.split(hit).join('\u0000'.repeat(hit.length))
+  }
+  // 认出不止一种材质 = 件名本身就有歧义（「不锈钢包铝板」），不猜。
+  if (found.size !== 1) return ''
+  return [...found][0]
+}
+
+/**
+ * 在 text 里找 word 的**独立出现**，返回命中的原样子串（没命中返回空串）。
+ *
+ * - 中文词：直接包含即可（中文没有词边界）。
+ * - 英文/数字：前后不能紧挨着字母、数字或 **°**。
+ *   ° 那条是必须的：「45° 锥齿盘」里的 45 不是 45 号钢，
+ *   「M6」里的 6 也不是牌号。
+ */
+function matchWord(text, word) {
+  if (/[\u4e00-\u9fa5]/.test(word)) return text.includes(word) ? word : ''
+  const lower = text.toLowerCase()
+  const target = word.toLowerCase()
+  let from = 0
+  for (;;) {
+    const at = lower.indexOf(target, from)
+    if (at < 0) return ''
+    const before = at === 0 ? '' : lower[at - 1]
+    const after = lower[at + target.length] || ''
+    const blocked = (ch) => ch !== '' && /[a-z0-9°]/.test(ch)
+    if (!blocked(before) && !blocked(after)) return text.slice(at, at + target.length)
+    from = at + 1
+  }
+}
+
+/** 材质密度；认不出就用钢（调用方应当先用 isKnownMaterial 提示）。 */
+function densityOf(material) {
+  const found = materialOf(material)
+  return found ? found.density : MATERIALS.steel.density
 }
 
 /**

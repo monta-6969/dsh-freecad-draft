@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, inertiaOf, wormSelfLocking, MATERIALS, hideRoles, partClasses, shapeLabel } from './core.js'
+import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, hideRoles, partClasses, shapeLabel } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText } from './host.js'
 import { boardToStep, boardToStl, exportBoard, tessellatePart, triangulateFace, volumeOfTriangles } from './export.js'
 import { assess, assessText, stageOf, STAGES } from './assess.js'
@@ -4468,8 +4468,94 @@ test('预览遇到坏文件时给一行字，而不是整块空白', () => {  co
 test('材质密度认中英文名，认不出退回钢', () => {
   assert.equal(densityOf('aluminum'), 2.7)
   assert.equal(densityOf('铝'), 2.7)
-  assert.equal(densityOf('铝合金'), MATERIALS.steel.density)
+  // 「铝合金」以前被断言成钢——那是**照着 bug 写的测试**。
+  // 旧 densityOf 只会拿整串去比对 id 或中文名，「铝合金」两个都不沾，
+  // 于是静悄悄退回钢；测试把这个行为写成了期望值，等于把 bug 锁死。
+  // 工程上「铝合金」是最常见的写法之一，它必须是铝。
+  assert.equal(densityOf('铝合金'), 2.7)
   assert.equal(densityOf(undefined), MATERIALS.steel.density)
+  // 认不出的不能默默当钢——调用方要能问出来（normalize 拿它发警告）。
+  assert.equal(isKnownMaterial('外星合金'), false)
+  assert.equal(isKnownMaterial('6061'), true)
+})
+
+test('材质牌号：工程上真会写的那些写法都要认得', () => {
+  // 这条是回归：旧表只有 11 条、只认 id 和中文名，于是
+  //   6061 / 304 / Q235 / H62 / POM / 丁腈 —— 一个都认不出，全退回钢。
+  // 一块 100×100×10 的 6061 板：真值 0.27 kg，旧代码报 0.785 kg，**偏大 2.91 倍**。
+  // 密度是质量、惯量、电机选型、堵转判断的共同底座，错在这里后面全错。
+  const cases = [
+    ['6061', 2.7], ['6063', 2.7], ['7075', 2.7], ['2A12', 2.7], ['铝型材', 2.7],
+    ['304', 7.9], ['316', 7.9], ['SUS304', 7.9], ['不锈钢', 7.9],
+    ['Q235', 7.85], ['45', 7.85], ['45钢', 7.85], ['Cr12', 7.85],
+    ['H62', 8.5], ['黄铜', 8.5],
+    ['POM', 1.41], ['赛钢', 1.41], ['尼龙', 1.14], ['PTFE', undefined],
+    ['竹', 0.8], ['bamboo', 0.8], ['亚克力', 1.18], ['有机玻璃', 1.18],
+    ['NBR', 1.1], ['丁腈', 1.1], ['EPDM', 1.1],
+    ['HT200', 7.2], ['铸铁', 7.2], ['TC4', 4.5],
+  ]
+  for (const [name, want] of cases) {
+    if (want === undefined) continue
+    assert.ok(
+      Math.abs(densityOf(name) - want) < 1e-9,
+      `${name} 该是 ${want} g/cm³，实际 ${densityOf(name)}`,
+    )
+  }
+  // 纯数字牌号的兜底：4 位 1/3/5/6/7 开头是铝，3 位 3 开头是不锈钢。
+  assert.equal(densityOf('5083'), 2.7)
+  assert.equal(densityOf('1050'), 2.7)
+  assert.equal(densityOf('321'), 7.9)
+})
+
+test('件名推材质：只认明确的，不认散文里的字', () => {
+  // 这条守的是第一版 guessMaterial 的三个真实误判（都在真板子上跑出来的）：
+  //   上进料盘 A  desc 里写「咬入竹壁 0.5 mm」→ 被判成竹（它是咬竹子的钢盘）
+  //   顶盖（可启）desc 里同时有「2 mm 铝板」和「2× 不锈钢」→ 长的赢，判成不锈钢
+  //   竹瓣 45°-1   desc 里「45° 瓣」的 45 命中了钢的牌号别名 → 判成钢
+  // 所以规则改成：**只读 label，不读 desc**，而且牌号必须独立成词（前后不挨数字和 °）。
+  assert.equal(guessMaterial('竹管 Ø40'), 'bamboo')
+  assert.equal(guessMaterial('竹瓣 45°-1'), 'bamboo', '45° 里的 45 不是 45 号钢')
+  assert.equal(guessMaterial('45° 锥齿盘'), '', '只有角度、没有材质词，不该猜')
+  assert.equal(guessMaterial('不锈钢六角螺栓'), 'stainless', '「不锈钢」要先于「钢」命中')
+  assert.equal(guessMaterial('上方纵梁 内'), '', '没写材质就不猜——宁可留空按钢算并说清楚')
+  assert.equal(guessMaterial('6061 铝板'), 'aluminum')
+  assert.equal(guessMaterial('M6 垫圈'), '', 'M6 里的 6 不是牌号')
+  assert.equal(guessMaterial(''), '')
+  // 一件东西同时说两种材质 = 件名本身有歧义，不猜。
+  assert.equal(guessMaterial('不锈钢包铝板'), '')
+
+  // 推断结果要能被标记出来，且不覆盖手写的。
+  const inferred = normalize({ parts: [{ id: 'q', shape: 'box', dims: [10, 10, 10], label: '竹管' }] }).board.parts[0]
+  assert.equal(inferred.material, 'bamboo')
+  assert.equal(inferred.materialFrom, 'label', '推出来的要标出来，摘要才敢说是推断的')
+  const written = normalize({ parts: [{ id: 'q', shape: 'box', dims: [10, 10, 10], label: '竹管', material: '钢' }] }).board.parts[0]
+  assert.equal(written.material, '钢', '手写的不能被件名覆盖')
+  assert.equal(written.materialFrom, undefined)
+
+  // 认不出的材料必须发警告，不能静悄悄按钢算。
+  const bogus = normalize({ parts: [{ id: 'x', shape: 'box', dims: [10, 10, 10], material: '外星合金' }] })
+  assert.equal(bogus.ok, true)
+  assert.ok(
+    bogus.warnings.some((w) => /外星合金/.test(w) && /认不出/.test(w)),
+    `认不出的材料要报警：${JSON.stringify(bogus.warnings)}`,
+  )
+  assert.equal(normalize({ parts: [{ id: 'x', shape: 'box', dims: [10, 10, 10], material: '6061' }] }).warnings.length, 0)
+
+  // **推断只看 label，绝不看 desc**。
+  //
+  // 这条守的是一个真板子上跑出来的误判：上进料盘 A 的 desc 写着
+  // 「齿顶 Ø99 咬入竹壁 0.5 mm」——它是咬竹子的**钢盘**，可 desc 里有「竹」，
+  // 于是被推成竹，质量差 9.8 倍。desc 是散文，描述的是整台机器怎么用，
+  // 提到别的材质太正常了；label 才是在给这一件命名。
+  const byDesc = normalize({
+    parts: [{ id: 'p', shape: 'gear', dims: [95, 10], label: '上进料盘 A', desc: '齿顶 Ø99 咬入竹壁 0.5 mm，主动强制送料' }],
+  }).board.parts[0]
+  assert.equal(byDesc.material, undefined, `desc 里的材质词不该影响推断，实际推成了 ${byDesc.material}`)
+  // label 里有就仍然要认。
+  const byLabel = normalize({
+    parts: [{ id: 'q', shape: 'box', dims: [10, 10, 10], label: '竹管 Ø40', desc: '咬入竹壁 0.5 mm' }],
+  }).board.parts[0]
+  assert.equal(byLabel.material, 'bamboo')
 })
 
 test('体积按外形估：每一种都和画出来的网格对得上', () => {
@@ -6076,15 +6162,55 @@ test('自评：没写 material 就不吹「估重 0.0 kg」', () => {
   assert.ok(!/估重 0\.0/.test(value.headline), `报了无意义的重量：${value.headline}`)
 })
 
-test('自评：写了 material 才报重量', () => {
+test('摘要：材料行要说整机重量，还要说清这个数信几分', () => {
+  // 三条变异都靠这条守（原来三条全逃逸）：
+  //   1. 报「有材料的那几件之和」当整机重量 → 一台 164 件的机器报 0.6 kg
+  //   2. 整行删掉 → 回到「摘要里一个材料字都没有」，110 kg 的假数无人质疑
+  //   3. 不复述「几件没写材料按钢算」→ 读者不知道这个数里有多少是兜底的
+  const value = board({
+    parts: [
+      { id: 'a', shape: 'box', dims: [100, 100, 100], material: '钢' },
+      { id: 'b', shape: 'box', dims: [100, 100, 100] }, // 没写材料
+      { id: 'c', shape: 'box', dims: [100, 100, 100], label: '竹管' }, // 按件名推断
+    ],
+  })
+  const text = digestText(value)
+  const line = text.split('\n').find((l) => l.startsWith('材料：'))
+  assert.ok(line, `摘要里该有「材料：」这一行：\n${text}`)
+  // 重量必须是**全板**的和，不是「有材料那几件」的和。
+  const total = value.parts.reduce((sum, part) => sum + massOf(part), 0)
+  assert.match(line, new RegExp(`${total.toFixed(1)} kg`), `该报整机 ${total.toFixed(1)} kg：${line}`)
+  // 推断的和兜底的都要点名。
+  assert.match(line, /按件名推断/, `没说有推断的：${line}`)
+  assert.match(line, /没写材料按钢算/, `没说有兜底的：${line}`)
+  // 推断出来的材质要报出是什么（这里只有竹），读者才能一眼核对。
+  assert.match(line, /竹/, `该说出推断成了什么材质：${line}`)
+})
+
+test('自评：重量归摘要管，不在自评里复述', () => {
+  // 这条以前断言「写了 material，自评 headline 就要出现『估重』」。
+  // 现在反过来了：材料与重量**只放在摘要的「材料：」那一行**。
+  //
+  // 原因是两处都写会连着说两遍，而且措辞不一样：
+  //   headline：写明了材料的 9 件估重 0.6 kg，其中 9 件按件名推断，155 件没写材料按钢算
+  //   摘要行：估重 0.6 kg（9 件有材料） · 9 件按件名推断 · 155 件没写材料按钢算
+  // 读者会以为是两件事。自评那两行讲的是**下一步该干什么**，读数不该挤进去。
   const value = assess(board({
     parts: [
       { id: 'a', shape: 'box', dims: [100, 100, 100], material: '钢' },
       { id: 'b', shape: 'box', dims: [100, 100, 100], material: '钢' },
     ],
   }))
-  assert.match(value.headline, /估重/, `有材料却没报重量：${value.headline}`)
-  assert.ok(!/估重 0\.0/.test(value.headline))
+  assert.doesNotMatch(value.headline, /估重/, `自评不该复述重量（摘要里有）：${value.headline}`)
+  // 但「一件都没写材料」是**该推动的动作**，自评里要说。
+  const bare = assess(board({
+    parts: [
+      { id: 'a', shape: 'box', dims: [100, 100, 100] },
+      { id: 'b', shape: 'box', dims: [100, 100, 100] },
+      { id: 'c', shape: 'box', dims: [100, 100, 100] },
+    ],
+  }))
+  assert.match(bare.headline, /没写材料/, `一件都没写材料该说破：${bare.headline}`)
 })
 
 test('自评：鼓包不会崩——零件数、材料、links 全缺也能算', () => {

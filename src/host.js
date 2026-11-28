@@ -264,6 +264,9 @@ import {
   LEVEL_LABEL,
   linkReport,
   driveText,
+  MATERIALS,
+  materialOf,
+  massOf,
   mechText,
   mechsOf,
   roleCounts,
@@ -853,6 +856,47 @@ export function digestText(board, paths) {
   // 真实装配上几十上百处重叠本来就是轴穿孔、面贴合。
   if (tally.fitlike > 0) {
     lines.push(`配合：${tally.fitlike} 处体积重叠按配合处理（同轴贯穿/孔轴/贴面），不算干涉`)
+  }
+  // 材质与估重。
+  //
+  // 以前摘要里**一个材料字都没有**，于是「164 件」旁边的重量读数
+  // 看着像结论，其实只说明「什么都没写，全按钢算」。一块写着竹管、
+  // 铝型材的板子按全钢算能报出真值两倍的重量，使用者没有任何办法知道。
+  //
+  // 第一版这行写的是「估重 0.6 kg（9 件有材料）」——**那是全机 164 件里 9 件的和**。
+  // 一台一百多件的机器报出 0.6 kg，比不报还误导：它看着像整机重量。
+  // 现在按**有效材质**把全板加起来，再说清其中多少是推断的、多少是兜底的，
+  // 读者才知道这个数能信几分。
+  {
+    const guessed = board.parts.filter((part) => part.materialFrom)
+    const missing = board.parts.filter((part) => !part.material)
+    const weighed = board.parts.filter((part) => part.material)
+    const totalMass = board.parts.reduce((sum, part) => sum + massOf(part), 0)
+    const bits = []
+    if (totalMass > 0) bits.push(`整机估重 ${totalMass.toFixed(1)} kg`)
+    if (guessed.length) {
+      const kinds = [...new Set(guessed.map((part) => {
+        const found = materialOf(part.material)
+        return found ? found.label : part.material
+      }))]
+      bits.push(`${guessed.length} 件按件名推断（${kinds.join('/')}）`)
+    }
+    if (missing.length) bits.push(`${missing.length} 件没写材料按钢算`)
+    if (bits.length) lines.push(`材料：${bits.join(' · ')}`)
+
+    // 认得出名字的材料按材质给一行构成：一眼看出「这台机器主要是铝还是钢」。
+    if (weighed.length) {
+      const tally = {}
+      for (const part of weighed) {
+        const found = materialOf(part.material)
+        const label = found ? found.label : part.material
+        tally[label] = (tally[label] || 0) + 1
+      }
+      const entries = Object.entries(tally).sort((a, b) => b[1] - a[1])
+      if (entries.length > 1) {
+        lines.push(`材质：${entries.map(([label, count]) => `${label} ${count}`).join(' · ')}`)
+      }
+    }
   }
   if (board.note) lines.push(`备注：${board.note}`)
   // 自评：走到七步里的哪一步、下一步只做哪一件事。
