@@ -2490,14 +2490,27 @@ test('回归：轴穿过孔是正常配合，不是穿模', () => {
     ],
   })
   assert.equal(inspectBoard(coneSleeve.board).counts.clash, 0, '锥套里的管不该报穿模')
-  // 正例：不写 hole 的实心锥穿管，必须报（免得「cone 永远不报」也算通过）。
+  // 不写 hole 的实心锥穿管：这是**「缺内孔」**，不是「穿模」。
+  //
+  // 这里以前断言 clash === 1，理由是「免得 cone 永远不报也算通过」。可那条断言
+  // 锁定的是**错的那句话**：⌀40 的竹管穿过 ⌀60→42 的导套，几何上确实是实心被贯穿，
+  // 但装配里唯一合理的解读是「导套装上去的时候该有内孔」——该补 features 里的 bore，
+  // 而不是把导套挪开 50mm（挪开了管子就没地方进）。
+  //
+  // 真实板子上这条误分类代价很大：8 个锥齿轮当锥齿盘用、全都没写 hole，
+  // 被报成「穿模 21~30mm」，把人往「挪零件」上引。改成 bore 后，
+  // 提示直接说「给 xx 加 features:[{kind:"bore", dia:40}]」。
+  //
+  // 真正该报 clash 的正例还在下面几条（轴偏出孔口、轴比孔粗），它们没有被放宽。
   const coneSolid = build({
     parts: [
       { id: 'pipe', shape: 'cylinder', dims: [40, 500], at: [0, 0, 0], rot: [0, 90, 0] },
       { id: 'guide', shape: 'cone', dims: [60, 42, 36], at: [0, 0, 0], rot: [0, 90, 0] },
     ],
   })
-  assert.equal(inspectBoard(coneSolid.board).counts.clash, 1, '实心锥里穿管必须报')
+  const coneReport = inspectBoard(coneSolid.board)
+  assert.equal(coneReport.counts.clash, 0, '实心锥穿管不该报「穿模」——那是缺内孔，不是撞车')
+  assert.equal(coneReport.counts.bore, 1, '实心锥穿管必须报「缺内孔」，否则这条就成了「cone 永远不报」')
 
   // 轴心线歪出孔口：轴没穿进孔里，而是戳在实心板上 → 该报。
   const offAxis = build({
@@ -2602,6 +2615,76 @@ test('摘要把「装错了」和「还没细化」分开报', () => {
   assert.match(text, /待细化：缺内孔 1/, `缺内孔该单列一行：\n${text}`)
   // 「缺内孔」不该混进「检查：」那一行
   assert.doesNotMatch(text, /检查：[^\n]*缺内孔/, '缺内孔不是「装错了」，不该进检查行')
+})
+
+test('回归：凡是「会套在轴上」的形状，缺内孔都要报 bore 而不是 clash', () => {
+  // 这一条守的是上面 ROTARY 那张表。
+  //
+  // 以前它和下面 coaxialPair 里那份 ROTARY_LIKE 是**两份手抄的清单**，
+  // 于是 `cone` 只进了后面那份、没进这份。后果在真实板子上很具体：
+  // 8 个锥齿轮（4 个角锥齿轮 + 4 个刀锥齿盘）套在轴上、都没写 hole，
+  // 全部被报成「穿模 21~30mm」——把人往「挪零件」上引，
+  // 而挪开的后果是轴向定位全乱。
+  //
+  // 所以这里**逐形状**扫一遍：只要它算回转体、能套在轴上，就必须报 bore。
+  // 只测 gear 一个形状的话，表里少几个照样全绿（这正是当初漏掉 cone 的原因）。
+  // 只列「实心回转体」：它们套在轴上时才缺内孔。
+  // 不列 torus / washer —— 那两样天生就是空心的，轴从环心里穿过去是正常配合，
+  // 一条都不该报（列进来会把「正确地不报」误判成漏洞）。
+  const shapes = [
+    { shape: 'gear', dims: [100, 14], teeth: 20 },
+    { shape: 'pulley', dims: [80, 14] },
+    { shape: 'sprocket', dims: [80, 14], teeth: 16 },
+    { shape: 'cone', dims: [40, 27.3, 6.4] },
+    { shape: 'capsule', dims: [40, 20] },
+  ]
+  const escaped = []
+  for (const spec of shapes) {
+    const { board } = build({
+      parts: [
+        { id: 'shaft', shape: 'rod', dims: [20, 200], at: [0, 0, 0] },
+        { id: 'd', shape: spec.shape, ...spec, at: [0, 0, 0] },
+      ],
+    })
+    const report = inspectBoard(board)
+    if (!(report.counts.bore >= 1) || report.counts.clash > 0) {
+      escaped.push(`${spec.shape}(bore=${report.counts.bore}, clash=${report.counts.clash})`)
+    }
+  }
+  assert.deepEqual(escaped, [], `这些形状套在轴上却被报成穿模或没报：${escaped.join('、')}`)
+
+  // 天生空心的件：轴穿环心是配合，一条都不该报。
+  for (const spec of [{ shape: 'torus', dims: [60, 10] }, { shape: 'washer', dims: [30, 21, 3] }]) {
+    const { board } = build({
+      parts: [
+        { id: 'shaft', shape: 'rod', dims: [20, 200], at: [0, 0, 0] },
+        { id: 'd', shape: spec.shape, ...spec, at: [0, 0, 0] },
+      ],
+    })
+    const report = inspectBoard(board)
+    assert.equal(report.counts.clash, 0, `${spec.shape} 是空心件，轴穿环心不该报穿模`)
+  }
+
+  // 内孔比轴细：这是「配错尺寸」，要报 bore（不是 clash、也不是「没有内孔」）。
+  const { board: tightBore } = build({
+    parts: [
+      { id: 'shaft', shape: 'rod', dims: [20, 200], at: [0, 0, 0] },
+      { id: 'brg', shape: 'bearing', dims: [60, 10, 16], at: [0, 0, 0] },
+    ],
+  })
+  const tightReport = inspectBoard(tightBore)
+  assert.equal(tightReport.counts.clash, 0, '内孔太细不是穿模，是配错尺寸')
+  assert.equal(tightReport.counts.bore, 1, '内孔太细该报 bore')
+  assert.match(tightReport.issues[0].message, /细|套不进去/, `措辞该说清是「孔细」：${tightReport.issues[0].message}`)
+
+  // 反面：真的戳歪、戳在实心处的轴，仍然必须报 clash —— 免得把这条放宽成「什么都不报」。
+  const { board } = build({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [120, 80, 20], at: [0, 0, 10], features: [{ kind: 'bore', dia: 26 }] },
+      { id: 'pin', shape: 'rod', dims: [20, 200], at: [40, 0, 10] },
+    ],
+  })
+  assert.equal(inspectBoard(board).counts.clash, 1, '轴偏出孔口就是戳在板里，必须报 clash')
 })
 
 test('回归：齿轮套在轴上却没给内孔，提示补孔而不是让挪位置', () => {

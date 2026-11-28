@@ -2992,6 +2992,12 @@ export function inspectBoard(board, options) {
   const pairKey = (a, b) => [a, b].sort().join('|')
   for (const part of parts) {
     if (part.insert && part.insert.host) allied.add(pairKey(part.id, part.insert.host))
+    // **mount 也是声明过的装配关系**：`mount:{on:"轴"}` 就是说「我套在这根轴上」。
+    // 以前这里漏了它，于是装上去的轮子仍要走几何判据——一件套在轴上的实心轮
+    // 几何上必然「被轴贯穿」，于是要么报穿模，要么报「缺内孔」，
+    // 而用户明明已经用 mount 说明了关系。声明优先于几何推断。
+    if (part.mountedOn && part.mountedOn.host) allied.add(pairKey(part.id, part.mountedOn.host))
+    if (part.mount && part.mount.hostId) allied.add(pairKey(part.id, part.mount.hostId))
   }
   for (const mech of mechs) allied.add(pairKey(mech.a, mech.b))
   for (const link of links) {
@@ -3006,7 +3012,19 @@ export function inspectBoard(board, options) {
    * 但那句台词在装配里几乎必然是「这轮子该有个孔」。所以这种情况不报穿模，
    * 改报一条更具体、更可改的提示——让模型补 features 而不是挪位置。
    */
-  const ROTARY = ['gear', 'helical', 'herringbone', 'bevel', 'sprocket', 'pulley', 'ratchet', 'geneva', 'bearing']
+  // ⚠ 这份表和 `coaxialPair` 下面那份 `ROTARY_LIKE` 曾经是分开写的两份，
+  // 于是 `cone` 只进了后面那份、没进这份——**锥齿轮套在角轴上，被报成穿模 30mm**，
+  // 而不是「这个锥齿轮缺内孔」。真实板子上 8 个锥齿轮全部中招（4 个角锥齿轮
+  // + 4 个刀锥齿盘），一共 61 处误报被归到「穿模」里去，把人往「挪零件」上引。
+  //
+  // 现在只有一份。**加形状时只改这里**，别再在旁边手抄一份。
+  //
+  // 这里**不能**放 cylinder / rod / sleeve：它们同时是「轴」，而 coaxialPair 要
+  // 从两边里挑出「盘」和「轴」——两类里都有的形状会让它挑错，反过来把
+  // gear 套轴判成 cylinder 套轴。轴由 isShaftLike 单独判。
+  const ROTARY = ['gear', 'helical', 'herringbone', 'bevel', 'sprocket', 'pulley', 'ratchet', 'geneva', 'bearing',
+    // 下面这些同样会「套在轴上」，只是不常带齿：
+    'cone', 'capsule', 'torus']
   // 「轴类」不只是 cylinder/rod：套管、丝杠、蜗杆同样是贯穿件。
   // 漏掉 sleeve 的后果很具体——φ30 的进料套管穿过 φ106 的刀轮，
   // 本该报「刀轮缺中心孔」，却被报成「穿模 35mm」，于是真问题被引到「挪零件」上去。
@@ -3020,7 +3038,16 @@ export function inspectBoard(board, options) {
     const disc = ROTARY.includes(a.shape) ? a : ROTARY.includes(b.shape) ? b : null
     const shaft = disc === a ? b : a
     if (!disc || !isShaftLike(shaft)) return null
-    if (disc.hole) return null
+    // 已经有内孔的盘要**单独判**：孔够大就是正常配合，孔太小才是「轴比孔粗」。
+    //
+    // 以前这里一句 `if (disc.hole) return null` 把它整个放过去了，于是
+    // ⌀20 的轴插进内孔 ⌀10 的轴承，报的是「穿模约 40mm」——
+    // 40mm 是包围盒穿深，跟真正的原因（孔小了 10mm）没有关系，
+    // 照着这句话改会去挪轴承，而轴承本来就应该套在那根轴上。
+    //
+    // 但「孔够大」那种**必须原样返回 null**：那是标准配合，一条都不该报。
+    // 一度把它也塞进返回值里，结果装得好好的齿轮反而开始报警。
+    if (disc.hole) return disc.hole < shaft.extent[0] - 0.05 ? { disc, shaft, boreTooSmall: true } : null
     const A = axisOfPart(disc)
     const B = axisOfPart(shaft)
     const dot = Math.abs(dot3(A, B))
@@ -3147,7 +3174,10 @@ export function inspectBoard(board, options) {
     //   ⌀20 的轴偏心 40mm 戳在实心板上 —— 轴心线还平行，但早就偏出孔口了
     // 所以这里要求：较小那件的直径 <= 较大那件孔口直径，并且偏心量小于孔径半径。
     // 「孔口直径」取 holesOf 里最大的那个通孔；没有孔就是 0，自然不成立。
-    const ROTARY_LIKE = [...ROTARY, 'cylinder', 'rod', 'sleeve', 'worm', 'screw', 'cone', 'capsule', 'torus']
+    // 这里以前是 `[...ROTARY, 'cylinder', 'rod', 'sleeve', 'worm', 'screw', 'cone', 'capsule', 'torus']`，
+    // 手抄的一份副本，和上面 ROTARY 各写各的——`cone` 只补在这边，于是锥齿轮被漏判。
+    // ROTARY 现在已含 cone/capsule/torus，这里再补上轴类即可，别再复制一份。
+    const ROTARY_LIKE = [...ROTARY, 'cylinder', 'rod', 'sleeve', 'worm', 'screw']
     const turning = ROTARY_LIKE.includes(a.shape) || ROTARY_LIKE.includes(b.shape)
     if (turning && parallel > 0.995 && perp < Math.min(extentA, extentB) * 0.35) {
       // 谁是「穿进去的那个」：横向尺寸小的那件。
@@ -3224,6 +3254,20 @@ export function inspectBoard(board, options) {
       if (fitsThroughHole(a.part, b.part) || fitsThroughHole(b.part, a.part)) continue
       const pair = coaxialPair(a.part, b.part)
       if (pair) {
+        // 盘本来就有内孔、只是比轴细 —— 这是「配错了尺寸」，不是「漏了特征」。
+        // 两句话让模型做的事完全不同：一个改 dims，一个加 features。别混。
+        if (pair.boreTooSmall) {
+          missingBore.push({
+            code: 'bore',
+            level: 'warn',
+            parts: [pair.disc.id, pair.shaft.id],
+            message: `${labelOf(pair.disc)} 的内孔 ⌀${round2(pair.disc.hole)} 比 ${labelOf(pair.shaft)}（⌀${round2(pair.shaft.extent[0])}）细，套不进去`,
+            hint: `把 ${pair.disc.id} 的内孔放到至少 ⌀${round2(pair.shaft.extent[0] + 0.2)}`
+              + `（${pair.disc.shape === 'bearing' ? `bearing 的 dims[1] 就是内孔，现在是 ${round2(pair.disc.hole)}` : '改 hole 或 features 里的 bore'}），`
+              + `或者把轴改细到 ⌀${round2(pair.disc.hole)}`,
+          })
+          continue
+        }
         // 机械上它就是「轮子套在轴上」，缺的是那圈内孔。这比「挪开」更接近真问题。
         missingBore.push({
           code: 'bore',
