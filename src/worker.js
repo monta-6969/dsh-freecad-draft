@@ -540,6 +540,36 @@ function extentOf(shape, dims, extra) {
       return [dims[0] + dims[2], dims[0] + dims[2], dims[1]]
     case 'bearing':
       return [dims[0], dims[0], dims[2]]
+    // ---- 紧固件与结构件 --------------------------------------------------
+    //
+    // 这一组以前**一个都没有分支**，全部掉进 `default: [40,40,40]`。
+    // 后果不是「显示得不好看」，是整条检查链拿错尺寸在算：
+    //   一颗 ⌀8×30 的螺钉，extent 被当成 40×40×40 —— 于是
+    //   「螺钉穿过 ⌀8 的垫圈内孔」判定为「⌀40 的件穿 ⌀8 的孔」= 穿模；
+    //   一颗垫圈被当成 40mm 见方的实体，压在任何东西上都算重叠几十毫米；
+    //   叉架、角码的包围盒同理，干涉检查、贴合检查、摘要全都在用错的数。
+    //
+    // extent 的语义是「轴对齐包围盒的三边」：[横向X, 横向Y, 轴向Z]。
+    // 下面每个都按对应的 *Mesh 实际画出来的尺寸给，不是照 dims 硬套。
+    case 'bolt': {
+      // 杆 d[0]、长 d[1]、头高 d[2]（缺省 0.7d）；头比杆粗。
+      const head = dims[2] > 0 ? dims[2] : dims[0] * 0.7
+      const headDia = boltHeadDia(dims[0])
+      return [headDia, headDia, Math.max(dims[1], head)]
+    }
+    case 'nut': {
+      // 六角：对边宽 d[0]，对角 = 对边 / cos30°。
+      const across = dims[0] / Math.cos(Math.PI / 6)
+      return [across, across, dims[1]]
+    }
+    case 'washer':
+      return [dims[0], dims[0], dims[2] > 0 ? dims[2] : dims[0] * 0.1]
+    case 'yoke':
+      // U 形：宽 d[0]、高 d[1]、厚 d[2]（沿 Z 挤出）。
+      return [dims[0], dims[1], dims[2]]
+    case 'bracket':
+      // L 形：长 d[0]、宽 d[1]、板厚 d[2] 挤出，所以厚度方向是 d[2]。
+      return [dims[0], dims[1], dims[2]]
     default:
       return [40, 40, 40]
   }
@@ -2369,6 +2399,27 @@ function axisOfPart(part) {
  * 这三种以前在 holesOf 里全是 0 个孔，于是「⌀20 的轴穿过 ⌀16 的卡簧」
  * 被算成穿模——实测真板子上 10 条 torus 的 clash 全是这么来的。
  */
+/**
+ * 一个螺孔的**公称直径**（也就是该配多大的螺钉）。
+ *
+ * 注意它不等于 `feature.dia`：那个是**底孔**直径 = 公称 − 螺距。
+ * M6 的底孔是 ⌀5，可拧上去的是 M6 的螺钉（⌀6）。拿底孔去配螺钉，
+ * 每个孔都会对不上——差的那 1mm 正是螺距。
+ *
+ * 这个区分有两个用处，以前只有前一个：
+ *   1. 报「这个螺孔该配 M6」时用公称（`fasten` 检查）；
+ *   2. 判断「拧进去的螺钉算不算穿过去了」也得用公称。
+ * 第 2 条以前漏了，于是 holeDia 量到的是底孔 ⌀5，一颗 ⌀6 的螺栓被判成
+ * 「比孔粗、穿不过去」，报成「穿模 20mm」——用户照着「画了螺孔要装螺钉」
+ * 的提示装了一颗，检查器反过来告诉他撞了。
+ */
+function tapNominalOf(feature) {
+  if (!feature) return 0
+  const spec = typeof feature.spec === 'string' ? /^m(\d+(?:\.\d+)?)$/i.exec(feature.spec.trim()) : null
+  if (spec) return Number(spec[1])
+  return (feature.dia || 0) + (feature.pitch || 0)
+}
+
 function holesOf(part) {
   const out = []
   if (!part || !Array.isArray(part.extent)) return out
@@ -2407,10 +2458,22 @@ function holesOf(part) {
     // 轴向零件的「中心孔」已经在上面记过了（sleeve 会补一条 bore 特征），别记两次。
     if (part.hole && Math.abs((feature.dia || 0) - part.hole) < 1e-6 && Math.hypot(feature.at[0], feature.at[1]) < 1e-6) continue
     const offset = applyMatrix(rotation, [feature.at[0], feature.at[1], 0])
+    // 螺孔要同时带上两个直径，别只给底孔。
+    //
+    // `dia` 是**底孔**（画图用，M6 的底孔是 ⌀5）；
+    // `nominal` 是**公称直径**（配螺钉用，M6 就是 ⌀6）。
+    // 以前这里只给 dia，于是配合判据拿底孔去比螺钉：⌀6 的螺栓对着 ⌀5 的底孔，
+    // 判定「螺钉比孔粗，穿不过去」，一颗完完整整拧进 M6 螺纹孔的螺钉被报成
+    // 「穿模 20mm」——而这正是「画了螺孔就该装螺钉」那条提示要用户去做的事。
+    // 用户照着提示做了，检查器反过来说撞了。
+    const nominal = feature.kind === 'tap' ? tapNominalOf(feature) : feature.dia
     out.push({
       c: [at[0] + offset[0], at[1] + offset[1], at[2] + offset[2]],
       axis,
       radius: feature.dia / 2,
+      // 配对螺钉时用的半径（公称），没写就用底孔。
+      mate: (nominal > 0 ? nominal : feature.dia) / 2,
+      tap: feature.kind === 'tap',
     })
   }
   return out
@@ -2429,10 +2492,16 @@ function fitsThroughHole(Q, P) {
   // 卡簧比套管大一点点、正正好卡在它外面，却因为套管不是 SHAFT_SHAPES
   // 被判成穿模 31mm）。
   // 判据不变，只是把「可以穿过去的件」从「细长轴」放宽到「也是回转体」。
-  const ROUND_PASSERS = ['cylinder', 'rod', 'screw', 'worm', 'sleeve', 'torus', 'washer', 'bearing']
+  //
+  // `bolt` / `nut` 必须在内：螺钉拧进螺孔、螺母拧在螺杆上，都是装配里最普通的
+  // 「一件穿进另一件」。以前它们不在表里，一颗拧好的 M6 螺钉被判成穿模 20mm。
+  const ROUND_PASSERS = ['cylinder', 'rod', 'screw', 'worm', 'sleeve', 'torus', 'washer', 'bearing', 'bolt', 'nut']
   if (!ROUND_PASSERS.includes(Q.shape)) return null
   const qAxis = axisOfPart(Q)
   const qRadius = Q.extent[0] / 2
+  // 螺钉的杆比头细，判「穿不穿得过去」要看**杆**：拿头顶的直径去比，
+  // 每颗沉头螺钉都会被判成「比孔粗」。
+  const pitchRadius = Q.shape === 'bolt' ? (Q.dims[0] / 2) * 1.03 : qRadius
   for (const hole of holesOf(P)) {
     const dot = Math.abs(dot3(qAxis, hole.axis))
     if (dot < 0.995) continue
@@ -2441,9 +2510,13 @@ function fitsThroughHole(Q, P) {
     const along = dot3(d, hole.axis)
     const perp = [d[0] - along * hole.axis[0], d[1] - along * hole.axis[1], d[2] - along * hole.axis[2]]
     const off = Math.hypot(perp[0], perp[1], perp[2])
+    // 螺钉对螺孔：比的是**公称**直径，不是底孔。M6 的底孔是 ⌀5，
+    // 拿它去比 ⌀6 的螺钉，每个孔都会「差一点」，全报成穿模。
+    // 其它件对孔仍按实际孔径比（那是真的通孔）。
+    const bore = Q.shape === 'bolt' || Q.shape === 'nut' ? hole.mate || hole.radius : hole.radius
     // 轴要真的穿过去：偏移 + 自身半径不能顶到孔壁。
-    if (off + qRadius > hole.radius + 0.5) continue
-    return { hole, radius: hole.radius }
+    if (off + pitchRadius > bore + 0.5) continue
+    return { hole, radius: bore }
   }
   return null
 }
@@ -2670,19 +2743,6 @@ function inspectBoard(board, options) {
     let best = 0
     for (const hole of holes) best = Math.max(best, hole.radius * 2)
     return best
-  }
-
-  /**
-   * 一个螺孔的**公称直径**（也就是该配多大的螺钉）。
-   *
-   * 注意它不等于 `feature.dia`：那个是**底孔**直径 = 公称 − 螺距。
-   * M6 的底孔是 ⌀5，可拧上去的是 M6 的螺钉（⌀6）。拿底孔去配螺钉，
-   * 每个孔都会对不上——差的那 1mm 正是螺距。
-   */
-  function tapNominal(feature) {
-    const spec = typeof feature.spec === 'string' ? /^m(\d+(?:\.\d+)?)$/i.exec(feature.spec.trim()) : null
-    if (spec) return Number(spec[1])
-    return feature.dia + (feature.pitch || 0)
   }
 
   /** 一件的「薄」方向最小尺寸：判断是不是贴面接触用。 */
@@ -3314,7 +3374,7 @@ function inspectBoard(board, options) {
     if (part.hidden) continue
     for (const feature of part.features || []) {
       if (feature.kind !== 'tap') continue
-      tapped.push({ part, feature, nominal: tapNominal(feature) })
+      tapped.push({ part, feature, nominal: tapNominalOf(feature) })
     }
   }
   if (tapped.length) {
@@ -8239,6 +8299,26 @@ function dimsText(part) {
       return `中径⌀${round(d[0])} 线径${round(d[2])} 自由长${round(d[1])}`
     case 'bearing':
       return `⌀${round(d[0])}/⌀${round(d[1])}×${round(d[2])}`
+    // ---- 紧固件与结构件：带上「这台机器该用多大」的那种说法 ----------------
+    // 以前这五种全落到 default 的 `d.map(round).join('×')`，
+    // 于是螺钉显示成「8×30×0」——第三个 0 是「头高没写」的内部占位，
+    // 印给用户看就是一句错话（读者会以为有个 0mm 的尺寸）。
+    case 'bolt': {
+      // 头高缺省按 0.7d，显示出来比显示 0 诚实。
+      const head = d[2] > 0 ? d[2] : d[0] * 0.7
+      return `M${round(d[0])}×${round(d[1])} 头⌀${round(boltHeadDia(d[0]))}×${round(head)}`
+    }
+    case 'nut':
+      // dims[0] 是**对边宽**，不是公称直径——别套 M 系列。
+      // M13 这种写法是错的：13 是 13mm 的对边，配的是 M8（对边正好 13）。
+      // 想写公称就自己算：M8 用 dims:[13, 6.5]。
+      return `对边${round(d[0])} 厚${round(d[1])} 内孔${round(d[0] * 0.65)}`
+    case 'washer':
+      return `⌀${round(d[0])}/⌀${round(d[1])}×${round(d[2])}`
+    case 'yoke':
+      return `宽${round(d[0])} 高${round(d[1])} 厚${round(d[2])}`
+    case 'bracket':
+      return `长${round(d[0])} 宽${round(d[1])} 板厚${round(d[2])}`
     default:
       return d.map(round).join('×')
   }

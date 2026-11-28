@@ -990,6 +990,98 @@ test('螺孔认不出 spec 时按 dia 画，两者都没有才是字段错误', 
   assert.equal(bad.error.field, 'parts[0].features[0].dia')
 })
 
+test('紧固件的包围盒要按真实尺寸算——不能全都当成 40mm 见方', () => {
+  // extentOf 以前**没有**为 bolt/nut/washer/yoke/bracket 写任何分支，
+  // 这五种全都掉进 `default: [40,40,40]`。
+  //
+  // 后果不是「显示得不好看」，是整条检查链拿错尺寸在算：
+  //   一颗 ⌀8×30 的螺钉，extent 被当成 40×40×40，
+  //   于是「螺钉穿过 ⌀8.4 的垫圈内孔」被判成「⌀40 的件穿 ⌀8 的孔」= 穿模；
+  //   一颗垫圈被当成 40mm 见方的实体，压在任何东西上都算重叠几十毫米。
+  //   叉架、角码的干涉检查、贴合检查、摘要，全都在用错的数。
+  const cases = [
+    // [零件, 期望 extent 的前两项（横向）大致值, 第三项（轴向）]
+    [{ shape: 'bolt', dims: [8, 30, 0] }, 12, 30], // 头 ⌀12（1.5×d），总长取 max(杆长, 头高)
+    [{ shape: 'nut', dims: [13, 6.5] }, 15.01, 6.5], // 对角 = 对边/cos30° ≈ 15.01
+    [{ shape: 'washer', dims: [16, 8.4, 1.6] }, 16, 1.6],
+    [{ shape: 'yoke', dims: [40, 50, 12] }, 40, 12],
+    [{ shape: 'bracket', dims: [30, 30, 4] }, 30, 4],
+  ]
+  for (const [part, lateral, axial] of cases) {
+    const result = normalize({ parts: [{ id: 'f', at: [0, 0, 0], ...part }] })
+    assert.equal(result.ok, true, `${part.shape}: ${JSON.stringify(result.error)}`)
+    const extent = result.board.parts[0].extent
+    assert.ok(
+      Math.abs(extent[0] - lateral) < 0.1,
+      `${part.shape} 的横向尺寸该是 ${lateral}，实际 ${extent[0]}（整件被当成 40mm 见方了？）`,
+    )
+    assert.ok(Math.abs(extent[2] - axial) < 0.1, `${part.shape} 的轴向尺寸该是 ${axial}，实际 ${extent[2]}`)
+  }
+})
+
+test('螺钉拧进螺孔是配合，不是穿模——比的是公称直径而不是底孔', () => {
+  // 这里有两个叠在一起的坑：
+  //   1. 螺孔的 dia 是**底孔**（M6 → ⌀5），拿它去比 ⌀6 的螺钉，每个孔都「差一点」；
+  //   2. ROUND_PASSERS 里没有 bolt，螺钉压根不算「可以穿过去的件」。
+  // 两条一起，一颗完完整整拧进 M6 螺孔的螺钉被报成「穿模 20mm」——
+  // 而这正是「画了螺孔就该装螺钉」那条提示让用户去做的事：
+  // 用户照着做了，检查器反过来说撞了。
+  const board = (boltAt) =>
+    normalize({
+      rev: 1,
+      params: {},
+      parts: [
+        {
+          id: 'plate',
+          shape: 'plate',
+          dims: [100, 100, 10],
+          at: [0, 0, 0],
+          role: 'fix',
+          features: [{ kind: 'tap', spec: 'M6', at: [0, 0] }],
+        },
+        { id: 'b1', shape: 'bolt', dims: [6, 30, 0], at: boltAt, role: 'fix' },
+      ],
+      links: [],
+    }).board
+
+  // 正例：杵在螺孔里，一条问题都不该有。
+  const good = inspectBoard(board([0, 0, 5]))
+  assert.deepEqual(
+    good.issues.map((issue) => `${issue.code}:${issue.message}`),
+    [],
+    `拧好的螺钉不该报任何问题：${JSON.stringify(good.issues)}`,
+  )
+
+  // 反例一：偏出孔口 20mm —— 必须还是报错，别为了让正例通过就一律放过。
+  const off = inspectBoard(board([20, 0, 5]))
+  assert.ok(off.issues.some((issue) => issue.code === 'clash'), `偏 20mm 的螺钉该报穿模：${JSON.stringify(off.issues)}`)
+  assert.ok(
+    off.issues.some((issue) => issue.code === 'fasten'),
+    `偏出去的螺钉不算装上了，螺孔该还是「没装螺钉」：${JSON.stringify(off.issues)}`,
+  )
+
+  // 反例二：偏 3mm，还在孔口范围内但已经压到孔壁 —— 也该报。
+  const near = inspectBoard(board([3, 0, 5]))
+  assert.ok(near.issues.some((issue) => issue.code === 'clash'), `偏 3mm 已压孔壁，该报：${JSON.stringify(near.issues)}`)
+
+  // 螺母拧在螺杆上是另一种最常见的配合。
+  const withNut = normalize({
+    rev: 1,
+    params: {},
+    parts: [
+      { id: 'b1', shape: 'bolt', dims: [8, 40, 0], at: [0, 0, 20], role: 'fix' },
+      { id: 'n1', shape: 'nut', dims: [13, 6.5], at: [0, 0, 2], role: 'fix' },
+      { id: 'w1', shape: 'washer', dims: [16, 8.4, 1.6], at: [0, 0, 6], role: 'fix' },
+    ],
+    links: [],
+  }).board
+  assert.deepEqual(
+    inspectBoard(withNut).issues.map((issue) => `${issue.code}:${issue.message}`),
+    [],
+    `螺栓+垫圈+螺母是标准装配，不该报问题：${JSON.stringify(inspectBoard(withNut).issues)}`,
+  )
+})
+
 test('带传动：写 kind:"belt" 就自动绕出闭合的带', () => {
   const result = build({
     parts: [
