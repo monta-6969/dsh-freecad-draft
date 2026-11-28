@@ -454,6 +454,34 @@ const PLACE_SCHEMA = {
   },
 }
 
+const MOVE_SCHEMA = {
+  type: 'object',
+  description:
+    '挪位：把这一件挪到「和 from 那件保持指定中心距」的位置上，坐标由几何算（沿两轴公垂线走）。'
+    + '蜗杆副中心距不对、要保住的配合距离变了，都用它——不要手算 at：'
+    + '手算的那串数字下一版就作废了，而 move 记的是「要保持 32mm」这条意图，每版重算。',
+  properties: {
+    to: {
+      type: ['number', 'string'],
+      description: '目标中心距（毫米），可以写算式引用 params。如 32，或 "r1+r2"。',
+    },
+    from: { type: 'string', description: '参照零件 id（那件不动，这一件让开），如 "p68"。' },
+  },
+  required: ['to', 'from'],
+}
+
+const SEAT_SCHEMA = {
+  type: 'object',
+  description:
+    '推到位：沿 on 的轴向推进这一件，直到顶到该顶的那一面（轴肩 / 端面 / 相邻件）。'
+    + '锥齿轮、卡簧、垫圈装到轴上用它——位置由「顶到哪儿」决定，不用手写 along 算轴长。',
+  properties: {
+    on: { type: 'string', description: '宿主零件 id（那根轴），如 "p4"。' },
+    until: { type: 'number', description: '留多少间隙（毫米），默认 0（顶紧）。' },
+  },
+  required: ['on'],
+}
+
 const PORT_SCHEMA = {
   type: 'object',
   properties: {
@@ -714,6 +742,8 @@ export function apply(ctx, rawConfig) {
               rot: { type: 'array', items: { type: 'number' }, description: '旋转 [rx,ry,rz] 度。写了 mount 时不用写它——朝向由宿主轴向算出来。' },
               place: PLACE_SCHEMA,
               mount: MOUNT_SCHEMA,
+            move: MOVE_SCHEMA,
+            seat: SEAT_SCHEMA,
               features: {
                 type: 'array',
                 description: '详细形状：孔 / 凸台 / 槽，画在零件顶面。patch 时追加，同 id 覆盖。',

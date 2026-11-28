@@ -4458,6 +4458,62 @@ window.__ModuleLoader__.load({
           }
         }
     
+        // ---- 位移与落座：不为「把一件挪到该在的位置」写坐标 -----------------------
+        //
+        // 真板子上有两处机械错误，都不是「写错尺寸」，而是「位置差一点」：
+        //
+        //   1. 4 对蜗杆副的中心距是 25mm，应该是 32mm（分度圆半径和）——差 7mm
+        //   2. 8 个锥齿轮套在角轴上，该沿轴推到位
+        //
+        // 以前这种修正只有一条路：自己算三角、把结果写成一串 at 数字。
+        // 可那两个 `at` 本来是由**别的约束**决定的位置——这次算对了，
+        // 下次谁改了蜗杆的分度圆、或者挪了电机，这串数字就全错了，
+        // 而板子上没有任何东西记得「它和蜗杆要保持 32mm」。
+        //
+        // 所以这里记的是**意图**，不是坐标：
+        //
+        //   move: { to:"32"|32, from:"p68" }    和 from 这件保持指定的中心距，
+        //                                       方向沿两轴的公垂线（右旋为正）
+        //   seat: { on:"p4", until:0 }         沿 on 的轴向推进到「顶到某个平面」为止
+        //
+        // 具体坐标在求解时按**当前的几何**算，每一版重算。
+        let moveSpec = null
+        if (raw.move !== undefined && raw.move !== null) {
+          if (typeof raw.move !== 'object' || Array.isArray(raw.move)) {
+            return invalid(`${field}.move`, 'move 需要 { to:32, from:"p68" }（to = 目标中心距，from = 参照件的 id）')
+          }
+          const fromId = sanitizeId(raw.move.from) || sanitizeId(raw.move.against)
+          if (!fromId) return invalid(`${field}.move.from`, 'move.from 需要参照零件的 id，如 "p68"')
+          let to = NaN
+          const rawTo = raw.move.to
+          if (typeof rawTo === 'string') {
+            const value = evalExpr(rawTo, params)
+            if (isFinite(value)) to = value
+            else warnings.push(`${field}.move.to 算不出来（"${rawTo}"）：引用了不存在的参数`)
+          } else if (finiteNumber(rawTo)) {
+            to = rawTo
+          }
+          if (!isFinite(to) || to <= 0) {
+            return invalid(`${field}.move.to`, 'move.to 需要一个正的毫米数（要保住的中心距）')
+          }
+          moveSpec = { to: round2(to), from: fromId }
+        }
+    
+        let seatSpec = null
+        if (raw.seat !== undefined && raw.seat !== null) {
+          if (typeof raw.seat !== 'object' || Array.isArray(raw.seat)) {
+            return invalid(`${field}.seat`, 'seat 需要 { on:"p4" }（on = 它套着的那根轴/那个件）')
+          }
+          const onId = sanitizeId(raw.seat.on) || sanitizeId(raw.seat.host)
+          if (!onId) return invalid(`${field}.seat.on`, 'seat.on 需要宿主零件 id，如 "p4"')
+          let until = 0
+          if (finiteNumber(raw.seat.until)) until = raw.seat.until
+          else if (raw.seat.until !== undefined && raw.seat.until !== null) {
+            warnings.push(`${field}.seat.until 需要毫米数，已按 0（顶到对端）`)
+          }
+          seatSpec = { on: onId, until: round2(until) }
+        }
+    
         // ---- 落位引用：让这一件的某个面贴到宿主某一面的中心 -------------------
         let placeSpec = null
         if (raw.place !== undefined && raw.place !== null) {
@@ -4592,6 +4648,8 @@ window.__ModuleLoader__.load({
           declaredPorts,
           insert,
           mount: mountSpec,
+          move: moveSpec,
+          seat: seatSpec,
           place: placeSpec,
           oblique: raw.oblique === true,
           // 转速（rpm）：正数 = 绕自身轴按右手定则正转。写了它就是这一路传动的「源」，
@@ -4903,6 +4961,8 @@ window.__ModuleLoader__.load({
         (part) =>
           part.insert ||
           part.mount ||
+          part.move ||
+          part.seat ||
           part.place ||
           autoIndex.has(part.id) ||
           meshIds.has(part.id) ||
@@ -4910,7 +4970,13 @@ window.__ModuleLoader__.load({
           wormIds.has(part.id),
       )
       for (const part of pending) {
-        delete part.at
+        // ⚠ move / seat 的件要**留着**用户写的 at 当起点。
+        //
+        // 别的约束件（place/insert/mount）的 at 是上一版算出来的，必须清掉重算；
+        // 但 move/seat 改的是「这一件相对那一件差多少」，要有个出发点才能算差值。
+        // 全清掉的话每一版都从「没有坐标」开始，第一条 move 永远解不出来
+        // ——实测报的是「两件都要靠对方定位，谁都没有起点」，而用户明明写了 at。
+        if (!part.move && !part.seat) delete part.at
         delete part.buriedIn
         delete part.placedOn
         delete part.mountedOn
@@ -4937,8 +5003,145 @@ window.__ModuleLoader__.load({
         return false
       }
     
+      /**
+       * move：和 from 这件保持指定的中心距。
+       *
+       * 位移方向是两轴的**公垂线**——那是唯一能改变「两轴最近距离」的方向。
+       * 沿轴向推、或者绕远路挪，中心距都不变，等于没改。
+       *
+       * 方向取「从 from 指向这一件」的那一侧，所以写正数永远是「往外让开」。
+       */
+      const solveMove = (part) => {
+        const host = byId.get(part.move.from)
+        if (!host) {
+          return {
+            field: `parts[${parts.indexOf(part)}].move.from`,
+            message: `${labelOf(part)} 要和 ${part.move.from} 保持中心距 ${part.move.to}mm，但 ${part.move.from} 不在这块板上`,
+          }
+        }
+        // from 还没就位就等下一轮；两面都没坐标就是循环依赖，报出来。
+        if (!host.at) return false
+        if (!Array.isArray(part.at)) {
+          return {
+            field: `parts[${parts.indexOf(part)}].move`,
+            message: `${labelOf(part)} 和 ${labelOf(host)} 都要靠对方定位，谁都没有起点——给其中一件手写 at`,
+          }
+        }
+        const axisA = axisOfPart(host)
+        const axisB = axisOfPart(part)
+        const n = crossNorm(axisA, axisB)
+        if (!n) {
+          return {
+            field: `parts[${parts.indexOf(part)}].move`,
+            message: `${labelOf(part)} 和 ${labelOf(host)} 的两根轴是平行的，没有公垂线——平行轴之间该用啮合（kind:"mesh"），不是 move`,
+          }
+        }
+        const current = commonPerpendicular(host, part, axisA, axisB)
+        if (current === null) return false
+        // 往「从宿主指向这一件」的一侧为正。这样正数永远是往外让开，写起来不会反。
+        const delta = [part.at[0] - host.at[0], part.at[1] - host.at[1], part.at[2] - host.at[2]]
+        const sign = dot3(delta, n) >= 0 ? 1 : -1
+        // ⚠ 要挪的是**差值**，不是目标值本身。
+        // 写成 target 会让「已经对了」的件也被推走一个中心距。
+        const step = (part.move.to - current) * sign
+        if (Math.abs(step) < 1e-6) return true
+        part.at = [part.at[0] + n[0] * step, part.at[1] + n[1] * step, part.at[2] + n[2] * step]
+        return true
+      }
+    
+      /**
+       * seat：沿宿主的轴向推进，直到顶到「该顶的那一面」。
+       *
+       * 为什么需要它：锥齿轮、卡簧、垫圈装到轴上，位置由一个具体的物理事实决定
+       * ——**顶到轴肩/端面/相邻件为止**。手写 along 要人先知道轴有多长、
+       * 轴肩在哪，而那个数是会变的（轴改长 20mm，位置就该跟着变）。
+       *
+       * 算的是「沿宿主轴走到撞上为止」：宿主的实体、以及所有套在同一根轴上
+       * 且已经在位的件，都是障碍。取离自己最近的那个面。
+       */
+      const solveSeat = (part) => {
+        const host = byId.get(part.seat.on)
+        if (!host) {
+          return {
+            field: `parts[${parts.indexOf(part)}].seat.on`,
+            message: `${labelOf(part)} 要沿 ${part.seat.on} 推到位，但 ${part.seat.on} 不在这块板上`,
+          }
+        }
+        if (!host.at) return false
+        const axis = axisOfPart(host)
+        // 所有位置都用「沿宿主轴走了多远」表达，原点在宿主中心。
+        const project = (point) =>
+          (point[0] - host.at[0]) * axis[0] + (point[1] - host.at[1]) * axis[1] + (point[2] - host.at[2]) * axis[2]
+        const selfHalf = projectRadius(obbOf(part), axis)
+        const ownOffset = project(part.at)
+        // 推进方向：朝自己现在**所在的那一侧**走。坐在 +Z 侧就朝 +Z 推。
+        //
+        // ⚠ 只借 at 的**方向**，不借它的大小。
+        // 「推到位」的意思就是「别管我写在哪儿，推到该停的地方」——
+        // 拿 ownOffset 当「已经在的位置、只往前找障碍」会立刻出错：
+        // 用户随手写 at:[0,0,200] 表示「装在轴的正向那头上」，
+        // 而轴上 +80 处明明坐着一个挡圈（近端面 +75），75 <= 200 被判成
+        // 「在身后」跳过，齿轮照样被推到轴端。实测就是这个。
+        const dir = ownOffset >= 0 ? 1 : -1
+    
+        /**
+         * 找「挡路的最近一面」。
+         *
+         * 全程用**带符号的沿轴坐标**算，比较时统一换算成「往前走了多远」。
+         * 别在比较里再乘 dir —— dir = -1 时那个比较会整个反过来。
+         *
+         * 候选只看「往前方向上的最近面」：
+         *   - 宿主自己的端面是兜底答案
+         *   - 任何套在同一根轴上、已经就位的件都是障碍，取最近的那个近端面
+         * 「最近」是按**距离**排的，不是按坐标大小——负方向的轴上坐标越大反而越近。
+         */
+        let bestForward = host.extent[2] / 2
+        let againstHost = true
+        for (const other of parts) {
+          if (other === part || other === host || other.hidden) continue
+          if (!Array.isArray(other.at)) continue
+          const otherAxis = axisOfPart(other)
+          if (Math.abs(dot3(otherAxis, axis)) < 0.995) continue
+          const offset = project(other.at)
+          const halfOther = projectRadius(obbOf(other), axis)
+          // 邻居的**近端面**（朝我这一侧的那个面），换算成「往前走了多远」。
+          const nearForward = (offset - halfOther * dir) * dir
+          // 必须真的在往前那一侧（正数），否则它在宿主中心另一边，跟我抢不到同一段轴。
+          if (!(nearForward > 0)) continue
+          if (nearForward < bestForward) {
+            bestForward = nearForward
+            againstHost = false
+          }
+        }
+        // 落点 = 自己的近端面贴住那个面 → 中心在「往前 bestForward + selfHalf」处。
+        const target = (bestForward + selfHalf) * dir
+        part.at = [
+          host.at[0] + axis[0] * target,
+          host.at[1] + axis[1] * target,
+          host.at[2] + axis[2] * target,
+        ]
+        // 留一份诊断：模型和用户都想知道「它到底是顶着谁停下来的」。
+        part.seatOn = againstHost ? host.id : undefined
+        return true
+      }
+    
+    
+    
+    
       /** 解一条约束。解出来返回 true；宿主还没就位返回 false；确实解不动返回 {field,message}。 */
       const solveOne = (part) => {
+        // move / seat 排在最前：它们只改这一件自己的 at，不解别的特征。
+        // 放后面会让「先 mount 再 move」的件白白多跑一轮。
+        if (part.move) {
+          const result = solveMove(part)
+          if (result !== true) return result
+          return true
+        }
+        if (part.seat) {
+          const result = solveSeat(part)
+          if (result !== true) return result
+          return true
+        }
         if (part.insert) {
           const host = byId.get(part.insert.host)
           if (!host) {
@@ -5200,7 +5403,7 @@ window.__ModuleLoader__.load({
           // 落位/镶套件存下来的是**算出来的**坐标。原样喂回下一版，就等于让上一版的空间位置
           // 顶掉这一版的逻辑约束：宿主挪了它不挪、转了它不转、改薄了它还那么长。
           // 所以约束件的 at 一律清掉，交给这一轮重算（place 会自己写回来）。
-          if (part.place || part.insert || part.mount) {
+          if (part.place || part.insert || part.mount || part.move || part.seat) {
             delete part.at
             delete part.mountedOn
             if (part.rotGiven !== true) delete part.rot

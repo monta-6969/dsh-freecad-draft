@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, metricSizeOf, metricDimsOf, hideRoles, partClasses, shapeLabel, holesOf, decodeMeshFile } from './core.js'
+import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, metricSizeOf, metricDimsOf, hideRoles, partClasses, shapeLabel, holesOf, decodeMeshFile, axisOfPart } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText, boardPaths } from './host.js'
 import { boardToStep, boardToStepDetailed, boardToStl, exportBoard, tessellatePart, triangulateFace, volumeOfTriangles } from './export.js'
 import { brepProbe, brepSolid } from './brep.js'
@@ -8219,6 +8219,114 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
   })
 }
 
+
+
+// ---------------------------------------------------------------------------
+// move / seat：记「要保持多少」和「推到哪儿」，不记坐标
+// ---------------------------------------------------------------------------
+{
+  const crossOf = (u, v) => [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+  const dotOf = (u, v) => u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+  const centreDistance = (a, b) => {
+    const n = crossOf(axisOfPart(a), axisOfPart(b))
+    return Math.abs(dotOf([b.at[0] - a.at[0], b.at[1] - a.at[1], b.at[2] - a.at[2]], n))
+  }
+
+  const wormPair = (to) => ({
+    parts: [
+      { id: 'w', label: '蜗杆', shape: 'worm', dims: [14, 180], at: [30, 62, 44], rot: [0, 90, 0] },
+      { id: 'g', label: '蜗轮', shape: 'gear', dims: [50, 12], teeth: 50, at: [0, 62, 69], rot: [90, 0, 0], move: { to, from: 'w' } },
+    ],
+    links: [],
+  })
+
+  test('move：把中心距真的调到 to，而且是沿公垂线', () => {
+    // 真板子上 4 对蜗杆副都是 25mm、该是 32mm。以前只能手算三角写 at，
+    // 那串数字下一版就作废，而板子上没有任何东西记得「要保持 32mm」。
+    const board = build(wormPair(32)).board
+    const w = board.parts[0]
+    const g = board.parts[1]
+    assert.ok(Math.abs(centreDistance(w, g) - 32) < 0.01, '中心距该是 32，实际 ' + centreDistance(w, g).toFixed(3))
+    assert.deepEqual(w.at, [30, 62, 44], '参照件不许动')
+    assert.deepEqual(g.move, { to: 32, from: 'w' }, 'move 要原样存下来（记的是意图，不是坐标）')
+    assert.equal(inspectBoard(board).issues.filter((issue) => issue.code === 'mesh').length, 0, '调完就不该再报咬不上')
+  })
+
+  test('move：改 to 就整块跟着变（这是它相对手写 at 的全部意义）', () => {
+    const board32 = build(wormPair(32)).board
+    const board42 = build(wormPair(42)).board
+    assert.notDeepEqual(board32.parts[1].at, board42.parts[1].at, '改 to 位置必须跟着变，否则存的还是坐标')
+    assert.ok(Math.abs(centreDistance(board42.parts[0], board42.parts[1]) - 42) < 0.01)
+  })
+
+  test('move：两轴平行就没有公垂线，要说清楚而不是乱挪', () => {
+    const result = normalize({
+      parts: [
+        { id: 'a', label: '轴甲', shape: 'rod', dims: [20, 200], at: [0, 0, 0] },
+        { id: 'b', label: '轴乙', shape: 'rod', dims: [20, 200], at: [50, 0, 0], move: { to: 32, from: 'a' } },
+      ],
+      links: [],
+    })
+    assert.equal(result.ok, false, '平行轴用 move 是写错了')
+    assert.match(result.error.message, /平行/, JSON.stringify(result.error))
+  })
+
+  test('move.from 不存在是错，不能默默不动', () => {
+    const result = normalize({
+      parts: [{ id: 'b', label: '件', shape: 'rod', dims: [20, 200], at: [0, 0, 0], move: { to: 32, from: 'zz' } }],
+      links: [],
+    })
+    assert.equal(result.ok, false)
+    assert.match(result.error.message, /zz/)
+  })
+
+  const seated = (stopAt, shaftLen, gearAt) => normalize({
+    parts: [
+      { id: 'shaft', label: '角轴', shape: 'rod', dims: [20, shaftLen], at: [0, 0, 0] },
+      { id: 'stop', label: '挡圈', shape: 'cylinder', dims: [44, 10], at: [0, 0, stopAt] },
+      { id: 'g', label: '齿轮', shape: 'bevel', dims: [60, 20], teeth: 24, at: [0, 0, gearAt], seat: { on: 'shaft' } },
+    ],
+    links: [],
+  })
+
+  test('seat：没有挡路的东西就顶到轴端', () => {
+    const result = normalize({
+      parts: [
+        { id: 'shaft', label: '角轴', shape: 'rod', dims: [20, 260], at: [0, 0, 0] },
+        { id: 'g', label: '锥齿轮', shape: 'bevel', dims: [60, 20], teeth: 24, at: [0, 0, 200], seat: { on: 'shaft' } },
+      ],
+      links: [],
+    })
+    assert.equal(result.ok, true)
+    // 轴半长 130 + 自己半宽 10
+    assert.deepEqual(result.board.parts[1].at, [0, 0, 140])
+  })
+
+  test('seat：轴上有挡圈就顶在挡圈上，不许穿过去', () => {
+    // 回归：以前拿「用户写的 at」当「已经在的位置、只往前找障碍」，
+    // 于是 at:[0,0,200] 让挡圈（近端面 +75）被判成「在身后」跳过，
+    // 齿轮照样被推到轴端 140——从挡圈里穿过去。
+    const result = seated(80, 260, 200)
+    assert.equal(result.ok, true)
+    // 挡圈近端面 = 80 - 5 = 75，齿轮半宽 10 → 85
+    assert.deepEqual(result.board.parts[2].at, [0, 0, 85], '该顶在挡圈上')
+  })
+
+  test('seat：挡圈挪了，落点跟着走', () => {
+    for (const pairSet of [[80, 85], [60, 65], [100, 105]]) {
+      const stopAt = pairSet[0]
+      const want = pairSet[1]
+      const result = seated(stopAt, 260, 200)
+      assert.ok(Math.abs(result.board.parts[2].at[2] - want) < 0.01, '挡圈 ' + stopAt + ' 时该落在 ' + want + '，实际 ' + result.board.parts[2].at[2])
+    }
+  })
+
+  test('seat：负方向也要对（别在比较里乘 dir 把方向搞反）', () => {
+    const result = seated(-80, 260, -200)
+    assert.equal(result.ok, true)
+    assert.deepEqual(result.board.parts[2].at, [0, 0, -85])
+  })
+}
 
 // ---------------------------------------------------------------------------
 // 形状与名字对不上、以及「差多少」要能直接照着改
