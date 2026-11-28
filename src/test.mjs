@@ -7124,10 +7124,51 @@ test('自评：基准件不该被指责「还没声明装在哪」', () => {
       { id: 'deck', label: '台面', shape: 'plate', dims: [120, 60, 4], at: [0, 0, 60] },
     ],
   })
-  const deckAssessment = assess(floatingDeck)
-  assert.ok(
-    deckAssessment.next.length > 0,
-    '悬空台面 + 两根立柱：得说得出一件事来',
+  // 台面悬在 z=60，投影盖住了两根立柱——只看「盖住几件」它会被误当成地基，
+  // 于是 deck 会被排除在「没装」之外，提示转而去点名那两根立柱。
+  // 「必须在最低处」那条闸门就是为它设的：地基得在地面上，不能浮在半空。
+  // 断言只说「不许把 deck 当地基」，不指定点名哪根立柱——它们地位相同。
+  assert.doesNotMatch(
+    assess(floatingDeck).next,
+    /deck/,
+    `台面悬在半空，不能算地基（它是真正没装的那件之一）：${assess(floatingDeck).next}`,
+  )
+  assert.match(
+    assess(floatingDeck).next,
+    /post1|post2/,
+    `台面不是地基，那地基就只能是立柱：${assess(floatingDeck).next}`,
+  )
+
+  // 第二条闸门：地基得**盖住别人**。一个谁也不托的小底座不算地基，
+  // 否则它会白白把「第一件没装」的提示让给它自己。
+  const lonelyBase = board({
+    parts: [
+      { id: 'base', label: '底板', shape: 'box', dims: [20, 20, 4], at: [0, 0, 0] },
+      { id: 'far1', label: '远处的件 1', shape: 'box', dims: [20, 20, 20], at: [200, 0, 0] },
+      { id: 'far2', label: '远处的件 2', shape: 'box', dims: [20, 20, 20], at: [400, 0, 0] },
+    ],
+  })
+  assert.match(
+    assess(lonelyBase).next,
+    /base/,
+    `谁也不托的小底座不是地基，该照常点名它：${assess(lonelyBase).next}`,
+  )
+
+  // 第三条：都贴在最低处时，**取盖得最多的那个**。大底板盖住 3 件，
+  // 小托板只盖住 1 件，地基该是大底板。
+  const tieBreak = board({
+    parts: [
+      { id: 'bigBase', label: '大底板', shape: 'plate', dims: [200, 200, 6], at: [0, 0, 0] },
+      { id: 'smallPad', label: '小托板', shape: 'plate', dims: [30, 30, 6], at: [0, 0, 0] },
+      { id: 'a', label: '件 A', shape: 'box', dims: [10, 10, 10], at: [-60, 0, 20] },
+      { id: 'b', label: '件 B', shape: 'box', dims: [10, 10, 10], at: [0, 0, 20] },
+      { id: 'c', label: '件 C', shape: 'box', dims: [10, 10, 10], at: [60, 0, 20] },
+    ],
+  })
+  assert.match(
+    assess(tieBreak).next,
+    /smallPad/,
+    `大底板才是地基，该点名小托板：${assess(tieBreak).next}`,
   )
 })
 
