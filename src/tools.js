@@ -1251,6 +1251,33 @@ export function apply(ctx, rawConfig) {
           }
           dump(errors, '要改的')
           dump(soft, '待细化的')
+          // ---- 重复的穿模：归族 -------------------------------
+          //
+          // 一块 164 件的四重对称机器有 177 处穿模，但只来自几十类重复搭配。
+          // 一条一条报，用户看到的是 177 件事；按族报，看到的是可数的几十件，
+          // 其中一部分还能一句话声明掉。这不是「少报」，是把同一件事说一次。
+          //
+          // 只在穿模多到读不动时才追加（>= 12 处），否则正常列表就够了。
+          const families = Array.isArray(report.families) ? report.families : []
+          const clashFamilies = families.filter((family) => family.codes.includes('clash'))
+          if (only === 'all' && report.counts.clash >= 12 && clashFamilies.length) {
+            const covered = clashFamilies.reduce((sum, family) => sum + family.count, 0)
+            lines.push('')
+            lines.push(`穿模归族：${report.counts.clash} 处来自 ${clashFamilies.length} 类重复搭配（覆盖 ${covered} 处）——按族看，别按条看`)
+            const shown = clashFamilies.slice(0, Math.min(limit, 12))
+            for (const family of shown) {
+              const head = `${family.a.name}（${family.a.shape}）× ${family.b.name}（${family.b.shape}）`
+              lines.push(` ${family.count} 处 · ${head} · 深 ${family.minDepth}~${family.maxDepth}mm · 工位 ${family.stations.join('/') || '—'}`)
+              if (family.suggest) {
+                lines.push(`   一句话声明：links 里加 ${JSON.stringify(family.suggest)}`)
+              } else if (family.why && family.why.length) {
+                lines.push(`   不建议声明：${family.why[0]}`)
+              }
+            }
+            if (clashFamilies.length > shown.length) lines.push(` …另有 ${clashFamilies.length - shown.length} 类，调 limit 参数看更多`)
+            const decl = clashFamilies.filter((family) => family.suggest).length
+            if (decl) lines.push(`其中 ${decl} 类可以一句话声明掉（batch），其余 ${clashFamilies.length - decl} 类要挪零件或补特征。`)
+          }
         }
         const counts = { ...report.counts }
         return {

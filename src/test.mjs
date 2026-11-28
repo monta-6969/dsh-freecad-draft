@@ -8068,3 +8068,315 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
 })
 }
 
+
+
+// ---------------------------------------------------------------------------
+// 装配关系的声明：link 的 kind 不能被吞，声明不能把检查器关掉
+// ---------------------------------------------------------------------------
+{
+  const twoBlocks = () => [
+    { id: 'p1', label: '支臂', shape: 'box', dims: [40, 40, 60], at: [0, 0, 0] },
+    { id: 'p2', label: '门架梁', shape: 'box', dims: [40, 236, 40], at: [0, 0, 45] },
+  ]
+
+  test('link 的 kind 必须存下来，不能被悄悄改成 mesh', () => {
+    // 回归：以前是 MECH_KINDS.includes(kind) || (!a.includes('/') && !b.includes('/'))，
+    // 后半句把「两件都没写端口」也当传动副。于是写一条 kind:"bolt"，
+    // 存下来变成 {kind:"mesh", mech:true}——螺栓连接被记成齿轮啮合。
+    for (const kind of ['bolt', 'press', 'pin', 'slide']) {
+      const board = build({ parts: twoBlocks(), links: [{ a: 'p1', b: 'p2', kind }] }).board
+      assert.equal(board.links.length, 1, kind + ' 应该留下一条 link')
+      assert.equal(board.links[0].kind, kind, kind + ' 被改成了 ' + board.links[0].kind)
+      assert.notEqual(board.links[0].mech, true, kind + ' 不该被标成传动副')
+      assert.equal(mechsOf(board).length, 0, kind + ' 不该进传动副表')
+    }
+  })
+
+  test('裸 id 不写 kind：兜底成 bolt，不进传动副', () => {
+    const board = build({ parts: twoBlocks(), links: [{ a: 'p1', b: 'p2' }] }).board
+    assert.equal(board.links.length, 1)
+    assert.equal(board.links[0].kind, 'bolt')
+    assert.equal(mechsOf(board).length, 0)
+  })
+
+  test('写错的 kind 要告警并按 bolt 记，不能当成传动副', () => {
+    const result = normalize({ parts: twoBlocks(), links: [{ a: 'p1', b: 'p2', kind: 'weld' }] })
+    assert.equal(result.ok, true)
+    assert.equal(result.board.links[0].kind, 'bolt')
+    assert.ok(result.warnings.some((line) => line.includes('weld')), '认不出的 kind 要说一声')
+  })
+
+  test('传动副还是要写 kind：mesh 就是传动副', () => {
+    const board = build({
+      parts: [
+        { id: 'g1', shape: 'gear', dims: [40, 12], teeth: 20, at: [0, 0, 0] },
+        { id: 'g2', shape: 'gear', dims: [40, 12], teeth: 20, at: [40, 0, 0] },
+      ],
+      links: [{ a: 'g1', b: 'g2', kind: 'mesh' }],
+    }).board
+    assert.equal(board.links[0].mech, true)
+    assert.equal(mechsOf(board).length, 1)
+  })
+}
+
+// ---------------------------------------------------------------------------
+// 批量声明：一句话管一族，但不能连带关掉检查
+// ---------------------------------------------------------------------------
+{
+  const boardOfFour = () => ({
+    parts: [
+      { id: 's1', label: '上支臂', shape: 'box', dims: [40, 40, 60], at: [0, 0, 0] },
+      { id: 's2', label: '下支臂', shape: 'box', dims: [40, 40, 60], at: [0, 200, 0] },
+      { id: 'b1', label: '上轴承座', shape: 'bearing', dims: [90, 20, 30], at: [0, 0, 40] },
+      { id: 'b2', label: '下轴承座', shape: 'bearing', dims: [90, 20, 30], at: [0, 200, 40] },
+    ],
+    links: [],
+  })
+
+  test('batch:true 按件名通配展开成多条 link，并记下命中数', () => {
+    const result = normalize({
+      ...boardOfFour(),
+      links: [{ batch: true, a: '*支臂', b: '*轴承座', kind: 'press' }],
+    })
+    assert.equal(result.ok, true)
+    const links = result.board.links
+    assert.equal(links.length, 4, '两件支臂 × 两件轴承座 = 4 对，实际 ' + links.length)
+    assert.ok(links.every((link) => link.kind === 'press'))
+    assert.equal(result.board.batches.length, 1)
+    assert.equal(result.board.batches[0].matchCount, 4)
+  })
+
+  test('batch 一对都没配上要告警，不能静默什么都不做', () => {
+    const result = normalize({
+      ...boardOfFour(),
+      links: [{ batch: true, a: '*不存在的件', b: '*支臂', kind: 'press' }],
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.board.links.length, 0)
+    assert.ok(result.warnings.some((line) => line.includes('一对都没配上')), '没配上必须说')
+  })
+
+  test('batch 的 sameStation 只配同一工位内部的件', () => {
+    const result = normalize({
+      ...boardOfFour(),
+      links: [{ batch: true, a: '*支臂', b: '*轴承座', kind: 'press', sameStation: true }],
+    })
+    const pairs = result.board.links.map((link) => link.a + '-' + link.b).sort()
+    assert.deepEqual(pairs, ['s1-b1', 's2-b2'], '只该配同工位，实际 ' + pairs.join(','))
+  })
+
+  test('batch 不会自己配自己', () => {
+    const result = normalize({
+      ...boardOfFour(),
+      links: [{ batch: true, a: '*支臂', b: '*支臂', kind: 'bolt' }],
+    })
+    assert.ok(result.board.links.every((link) => link.a !== link.b), '不该有自己配自己')
+  })
+
+  test('写了装配关系也不许把「整件埋在实心件里」盖掉', () => {
+    // 回归：以前声明过的一对直接 continue，等于把检查器关掉。
+    // 20mm 的垫块整件埋在 400mm 的实心机架里，写一条 bolt 就全绿了。
+    const board = build({
+      parts: [
+        { id: 'huge', label: '大机架', shape: 'box', dims: [400, 400, 400], at: [0, 0, 0] },
+        { id: 'tiny', label: '小垫块', shape: 'box', dims: [20, 20, 20], at: [0, 0, 0] },
+      ],
+      links: [{ a: 'huge', b: 'tiny', kind: 'bolt' }],
+    }).board
+    const report = inspectBoard(board)
+    const buried = report.issues.filter((issue) => issue.code === 'buried')
+    assert.equal(buried.length, 1, '埋进实心件必须报，不能因为写了 link 就不报')
+    assert.equal(buried[0].level, 'error')
+    assert.match(buried[0].message, /也一样装不进去/)
+  })
+
+  test('写了装配关系也不许把「轮子缺内孔」盖掉', () => {
+    const board = build({
+      parts: [
+        { id: 'shaft', shape: 'rod', dims: [20, 300], at: [0, 0, 0] },
+        { id: 'gear', label: '齿轮', shape: 'gear', dims: [60, 16], teeth: 24, at: [0, 0, 0] },
+      ],
+      links: [{ a: 'shaft', b: 'gear', kind: 'press' }],
+    }).board
+    const report = inspectBoard(board)
+    const bore = report.issues.filter((issue) => issue.code === 'bore')
+    assert.equal(bore.length, 1, '齿轮套在轴上却没内孔，写了 link 也要报')
+    assert.match(bore[0].message, /没有内孔/)
+  })
+
+  test('mount 是真约束：轴穿在轴承孔里，不该反过来要求轴开孔', () => {
+    // 和上面一条的区别：mount 是求解器真的按它摆过位置的约束，
+    // 几何重叠是那条约束的直接结果，不该再拿几何反过来质疑它。
+    const result = normalize({
+      parts: [
+        { id: 'brg', shape: 'bearing', dims: [40, 12, 12] },
+        { id: 'shaft', shape: 'rod', dims: [20, 320], mount: { on: 'brg' } },
+      ],
+      links: [],
+    })
+    const bad = inspectBoard(result.board).issues.filter((issue) => issue.code === 'bore' || issue.code === 'fit')
+    assert.equal(bad.length, 0, '轴穿轴承孔是标准配合：' + bad.map((issue) => issue.message).join(' / '))
+  })
+}
+
+// ---------------------------------------------------------------------------
+// 穿模归族：重复的搭配要说一次，而不是说 177 次
+// ---------------------------------------------------------------------------
+{
+  test('重复的穿模归成族，并给出可抄的 batch 声明', () => {
+    const parts = []
+    for (const [index, station] of ['上', '下'].entries()) {
+      parts.push({ id: 's' + index, label: station + '支臂', shape: 'box', dims: [40, 40, 60], at: [0, index * 200, 0] })
+      parts.push({ id: 'b' + index, label: station + '轴承座', shape: 'bearing', dims: [90, 20, 30], at: [0, index * 200, 40] })
+    }
+    const board = build({ parts, links: [] }).board
+    const report = inspectBoard(board)
+    assert.ok(report.counts.clash >= 2, '两处穿模')
+    const families = report.families.filter((family) => family.codes.includes('clash'))
+    assert.ok(families.length >= 1, '该归出族')
+    const top = families[0]
+    assert.equal(top.count, 2, '两个工位各一处 = 同一族 2 处')
+    assert.ok(top.suggest, '深度够、同工位、形状组合合理，应该给建议')
+    assert.equal(top.suggest.batch, true)
+    assert.equal(top.suggest.sameStation, true)
+  })
+
+  test('族里只有一处重叠不给声明建议——一条一条写更好读', () => {
+    const board = build({
+      parts: [
+        { id: 's1', label: '支臂', shape: 'box', dims: [40, 40, 60], at: [0, 0, 0] },
+        { id: 'b1', label: '轴承座', shape: 'bearing', dims: [90, 20, 30], at: [0, 0, 40] },
+      ],
+      links: [],
+    }).board
+    const top = inspectBoard(board).families.filter((family) => family.codes.includes('clash'))[0]
+    assert.ok(top)
+    assert.equal(top.suggest, null, '只出现一次不该给声明建议')
+    assert.ok(top.why.length, '不给建议要说清楚为什么')
+  })
+
+  test('蹭到 1mm 的重叠不给声明建议——那该挪零件，不是声明', () => {
+    const board = build({
+      parts: [
+        { id: 's1', label: '支臂', shape: 'box', dims: [40, 40, 60], at: [0, 0, 0] },
+        { id: 's2', label: '支臂', shape: 'box', dims: [40, 40, 60], at: [0, 200, 0] },
+        { id: 'b1', label: '轴承座', shape: 'bearing', dims: [90, 20, 30], at: [0, 0, 44] },
+        { id: 'b2', label: '轴承座', shape: 'bearing', dims: [90, 20, 30], at: [0, 200, 44] },
+      ],
+      links: [],
+    }).board
+    const report = inspectBoard(board)
+    const family = report.families.filter((item) => item.codes.includes('clash'))[0]
+    assert.ok(family, '该有族')
+    assert.equal(family.suggest, null, '深度不够时不该建议声明，实际给了 ' + JSON.stringify(family.suggest))
+    assert.ok(family.why.some((line) => line.includes('位置没摆准')), family.why.join(' / '))
+  })
+}
+
+// ---------------------------------------------------------------------------
+// 补充：变异测试暴露出来的漏洞
+// ---------------------------------------------------------------------------
+{
+  test('通配符的锚点：*x 只配结尾，x* 只配开头，中间不糊弄', () => {
+    // 回归：去掉前缀/后缀锚点之后，'*支臂' 会连 '支臂座' 一起命中，
+    // '支臂*' 会连 '大支臂' 一起命中——批量声明于是把不相干的件撮到一起。
+    const result = normalize({
+      parts: [
+        { id: 'a1', label: '上支臂', shape: 'box', dims: [20, 20, 20], at: [0, 0, 0] },
+        { id: 'a2', label: '支臂座', shape: 'box', dims: [20, 20, 20], at: [100, 0, 0] },
+        { id: 'a3', label: '大支臂', shape: 'box', dims: [20, 20, 20], at: [200, 0, 0] },
+        { id: 'a4', label: '支臂', shape: 'box', dims: [20, 20, 20], at: [300, 0, 0] },
+      ],
+      links: [{ batch: true, a: '*支臂', b: '*支臂', kind: 'bolt' }],
+    })
+    const hit = new Set()
+    for (const link of result.board.links) {
+      hit.add(link.a)
+      hit.add(link.b)
+    }
+    assert.ok(hit.has('a1'), '*支臂 该命中「上支臂」')
+    assert.ok(hit.has('a4'), '*支臂 该命中「支臂」')
+    assert.ok(hit.has('a3'), '*支臂 该命中「大支臂」（也以「支臂」结尾）')
+    assert.ok(!hit.has('a2'), '*支臂 不该命中「支臂座」（结尾是「座」）')
+  })
+
+  test('通配符 x* 只配开头', () => {
+    const result = normalize({
+      parts: [
+        { id: 'b1', label: '支臂甲', shape: 'box', dims: [20, 20, 20], at: [0, 0, 0] },
+        { id: 'b2', label: '左支臂', shape: 'box', dims: [20, 20, 20], at: [100, 0, 0] },
+      ],
+      links: [{ batch: true, a: '支臂*', b: '左*', kind: 'bolt' }],
+    })
+    const hit = new Set()
+    for (const link of result.board.links) {
+      hit.add(link.a)
+      hit.add(link.b)
+    }
+    assert.ok(hit.has('b1'), '支臂* 该命中「支臂甲」')
+    assert.ok(hit.has('b2'), '左* 该命中「左支臂」')
+    assert.deepEqual(result.board.links.map((link) => link.a + '-' + link.b), ['b1-b2'])
+  })
+
+  test('通配符 x* 不该命中名字以它结尾的件', () => {
+    const result = normalize({
+      parts: [
+        { id: 'c1', label: '支臂甲', shape: 'box', dims: [20, 20, 20], at: [0, 0, 0] },
+        { id: 'c2', label: '左支臂', shape: 'box', dims: [20, 20, 20], at: [100, 0, 0] },
+        { id: 'c3', label: '机架', shape: 'box', dims: [20, 20, 20], at: [200, 0, 0] },
+      ],
+      links: [{ batch: true, a: '支臂*', b: '机架', kind: 'bolt' }],
+    })
+    assert.deepEqual(result.board.links.map((link) => link.a + '-' + link.b), ['c1-c3'], '支臂* 只该命中「支臂甲」')
+  })
+
+  test('batch 自己配自己要显式挡住，不能靠「恰好没命中」', () => {
+    // 一件零件的名字同时命中 a 和 b 两个模式时，不能跟自己做一对。
+    const result = normalize({
+      parts: [
+        { id: 'x1', label: '上支臂', shape: 'box', dims: [20, 20, 20], at: [0, 0, 0] },
+        { id: 'x2', label: '下支臂', shape: 'box', dims: [20, 20, 20], at: [100, 0, 0] },
+      ],
+      links: [{ batch: true, a: '*支臂', b: '上*', kind: 'bolt' }],
+    })
+    assert.ok(result.board.links.length > 0, '该至少配上一对')
+    assert.ok(
+      result.board.links.every((link) => link.a !== link.b),
+      '不能自己配自己：' + JSON.stringify(result.board.links),
+    )
+  })
+
+  test('形状组合不在「装在一起本来就该重叠」的表里，不给声明建议', () => {
+    // gear × gear 体积重叠是「该啮合却撞了」，不是「装在一起」，不能一句话放过。
+    const board = build({
+      parts: [
+        { id: 'g1', label: '齿轮甲', shape: 'gear', dims: [60, 16], teeth: 24, at: [0, 0, 0] },
+        { id: 'g2', label: '齿轮乙', shape: 'gear', dims: [60, 16], teeth: 24, at: [25, 0, 0] },
+      ],
+      links: [],
+    }).board
+    const report = inspectBoard(board)
+    const family = report.families.filter((item) => item.codes.includes('clash'))[0]
+    assert.ok(family, '该有族')
+    assert.equal(family.suggest, null, '齿轮×齿轮体积重叠不该建议声明')
+    assert.ok(family.why.some((line) => line.includes('不在')), family.why.join(' / '))
+  })
+
+  test('跨工位的重叠族不给声明建议', () => {
+    // 上工位的件戳到前工位的件，那是装错位置，不是配合。
+    const board = build({
+      parts: [
+        { id: 'a1', label: '上支臂', shape: 'box', dims: [40, 40, 60], at: [0, 0, 0] },
+        { id: 'a2', label: '前支臂', shape: 'box', dims: [40, 40, 60], at: [0, 300, 0] },
+        { id: 'b1', label: '上轴承座', shape: 'bearing', dims: [90, 20, 30], at: [0, 0, 40] },
+        { id: 'b2', label: '前轴承座', shape: 'bearing', dims: [90, 20, 30], at: [0, 300, 40] },
+        // 一个「上」的件横跨到「前」的位置上
+        { id: 'co', label: '上横梁', shape: 'box', dims: [40, 500, 40], at: [0, 150, 40] },
+      ],
+      links: [],
+    }).board
+    const report = inspectBoard(board)
+    const crossed = report.families.filter((family) => family.suggest === null && family.why.some((x) => x.includes('跨工位')))
+    assert.ok(crossed.length >= 1, '跨工位的族该被标出来：' + JSON.stringify(report.families.map((f) => [f.a.name, f.b.name, f.why])))
+  })
+}

@@ -4623,13 +4623,75 @@ window.__ModuleLoader__.load({
     
       // ---- 接头 ---------------------------------------------------------------
       const links = []
+      // 每条 batch 命中了多少对：落盘时写回 board 里，下一版（以及 draft_peek）
+      // 能直接看到「这条规则现在管着几对」，而不是只有 N 行展开后的 link。
+      const batchHits = new Map()
       if (input.links !== undefined) {
         if (!Array.isArray(input.links)) {
           warnings.push('links 应为数组，已忽略')
         } else {
+          // ---- 批量声明：一次说清一整族 -------------------------------------------
+          //
+          // 实测这块 164 件的板子：177 处穿模，但只来自几十类重复的搭配。
+          // 四刀分瓣机是四重对称的（上/前/下/后 各一份），所以「内支臂压进内轴承座」
+          // 这一种设计意图，几何上表现为 4 处、8 处、甚至 16 处重叠。
+          // 一条一条写 → 用户要写 177 条；而且下一版挪动一个件，那 177 条还得重写。
+          //
+          // 于是这里给一条**按规则的声明**：写「哪些件和哪些件是怎么装的」，
+          // 让机器自己去板子上找符合的那些对。
+          //
+          //   links: [
+          //     { batch: true, a: "*内支臂", b: "*内轴承座", kind: "press", sameStation: true },
+          //   ]
+          //
+          // 语法是字符串通配（只认 *，见 matchesPattern），不是正则——
+          // 写这块板子的是模型，它不该需要知道正则的转义。
+          // 一条 batch 一对都没配上时**明确告警**，绝不静默什么都不做。
+          const expanded = []
           for (let index = 0; index < input.links.length; index += 1) {
             const raw = input.links[index]
+            if (!raw || typeof raw !== 'object' || raw.batch !== true) {
+              expanded.push({ raw, index })
+              continue
+            }
             const field = `links[${index}]`
+            const patternA = typeof raw.a === 'string' ? raw.a.trim() : ''
+            const patternB = typeof raw.b === 'string' ? raw.b.trim() : ''
+            if (!patternA || !patternB) {
+              warnings.push(`${field}：batch 需要 a 和 b 两个件名模式（如 a:"*/内支臂", b:"*/内轴承座"），已忽略`)
+              continue
+            }
+            const kindRaw = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : ''
+            const pickA = parts.filter((part) => matchesPattern(part, patternA))
+            const pickB = parts.filter((part) => matchesPattern(part, patternB))
+            const pairs = []
+            for (const pa of pickA) {
+              for (const pb of pickB) {
+                // 自己配自己要在**这里**挡掉。不能指望后面的「a===b 就丢掉」——
+                // 那会让 matchCount 数错，还会刷出一条「需要两个不同的引用」的假警告。
+                if (pa.id === pb.id) continue
+                if (raw.sameStation === true && stationOf(pa.label) !== stationOf(pb.label)) continue
+                pairs.push([pa.id, pb.id])
+              }
+            }
+            if (!pairs.length) {
+              warnings.push(
+                `${field}：a:"${patternA}" 挑出 ${pickA.length} 件、b:"${patternB}" 挑出 ${pickB.length} 件，一对都没配上，这条没生效`
+                + `——件名要写全，通配符只认开头/结尾/中间的 *`,
+              )
+              continue
+            }
+            // 一条 batch 展开成多条普通 link，后面的校验、去重、落盘全都走同一条路。
+            for (const [a, b] of pairs) {
+              expanded.push({ raw: { a, b, kind: kindRaw || raw.kind }, index, batch: index })
+            }
+            batchHits.set(index, { patternA, patternB, count: pairs.length, kind: kindRaw || 'bolt', sameStation: raw.sameStation === true })
+          }
+          for (let slot = 0; slot < expanded.length; slot += 1) {
+            const item = expanded[slot]
+            const raw = item.raw
+            const index = item.index
+            const field = item.batch === undefined ? `links[${index}]` : `links[${index}]→${slot}`
             if (!raw || typeof raw !== 'object') {
               warnings.push(`${field} 不是对象，已忽略`)
               continue
@@ -4641,8 +4703,22 @@ window.__ModuleLoader__.load({
               continue
             }
             const kindRaw = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : ''
-            // 传动副：a/b 直接写零件 id（不带 /端口），几何由画板自己补出来。
-            const isMech = MECH_KINDS.includes(kindRaw) || (!a.includes('/') && !b.includes('/'))
+            // ---- 传动副：必须写 kind ----------------------------------------------
+            //
+            // 只有**明确写了** kind 且落在 MECH_KINDS 里才是传动副。
+            //
+            // 以前这里是 `MECH_KINDS.includes(kindRaw) || (!a.includes('/') && !b.includes('/'))`——
+            // 后半句把「两件都没写端口」也当成传动副。后果不是少一条提示，是**静默改写**：
+            //   links:[{a:"p1", b:"p2", kind:"bolt"}]
+            //   →   [{a:"p1", b:"p2", kind:"mesh", mech:true}]
+            // 一块板子上写「这两件是螺栓连接」，存下来变成「这两个齿轮啮合」。
+            // 三处后果，每一处都能把设计带偏：
+            //   1. kind 字段被吞，(p1,p2) 被塞进 allied，那处螺栓连接
+            //      会被当成「声明过的关系」不再报——**穿模提醒器被静默关掉了**
+            //   2. mechsOf 把它当啮合对，stepOf 要求两边都是齿轮，不是齿轮就返回 null，
+            //      于是整条传动链从源头断掉，而板子上那条 link 看着写得好好的
+            //   3. 检查按「分度圆半径和」去量中心距，两根支臂被报「中心距 45 ≠ 40」
+            const isMech = MECH_KINDS.includes(kindRaw)
             if (isMech) {
               const pa = parts.find((part) => part.id === a)
               const pb = parts.find((part) => part.id === b)
@@ -4650,27 +4726,76 @@ window.__ModuleLoader__.load({
                 warnings.push(`${field}：传动副要写零件 id（不带 /端口），「${!pa ? a : b}」不在板上，已忽略`)
                 continue
               }
-              const kind = MECH_KINDS.includes(kindRaw) ? kindRaw : 'mesh'
+              const kind = kindRaw
               if (links.some((link) => link.mech && link.kind === kind && ((link.a === a && link.b === b) || (link.a === b && link.b === a)))) continue
               links.push({ a, b, kind, mech: true, crossed: raw.crossed === true })
               continue
             }
-            const ownerA = portOwner(parts, a)
-            const ownerB = portOwner(parts, b)
-            // 零件不存在 = 写错 id；零件在但端口没了 = 上一版改掉了这个特征。前者报错，后者降级。
-            if (!ownerA && !parts.some((part) => part.id === a.split('/')[0])) {
-              return invalid(`${field}.a`, `零件「${a.split('/')[0]}」不存在；引用形状是 零件id/端口id`)
+            // ---- 端口引用的校验 ---------------------------------------------------
+            //
+            // 带 `/` 的写法只用来指「这个零件上的这个孔/面」。校验端口真的存在，
+            // 因为那是用户明确点名的东西，写错名字应当立刻说。
+            // 但**校验失败不再丢掉整条声明**——件名仍然是对的，关系仍然成立。
+            if (a.includes('/') || b.includes('/')) {
+              const bareA = a.split('/')[0]
+              const bareB = b.split('/')[0]
+              if (!parts.some((part) => part.id === bareA)) {
+                return invalid(`${field}.a`, `零件「${bareA}」不存在；引用形状是 零件id 或 零件id/端口id`)
+              }
+              if (!parts.some((part) => part.id === bareB)) {
+                return invalid(`${field}.b`, `零件「${bareB}」不存在；引用形状是 零件id 或 零件id/端口id`)
+              }
+              if (!portOwner(parts, a)) {
+                warnings.push(`${field}.a 端口「${a}」不存在（件的端口会随特征变），只按件 ${bareA} 记装配关系`)
+              }
+              if (!portOwner(parts, b)) {
+                warnings.push(`${field}.b 端口「${b}」不存在（件的端口会随特征变），只按件 ${bareB} 记装配关系`)
+              }
             }
-            if (!ownerB && !parts.some((part) => part.id === b.split('/')[0])) {
-              return invalid(`${field}.b`, `零件「${b.split('/')[0]}」不存在；引用形状是 零件id/端口id`)
+            // ---- 装配关系：两件之间「就是这么装在一起的」 --------------------------
+            //
+            // 这是**件与件的声明**，和传动副是两码事：不写端口、不推导几何、不进 mechsOf，
+            // 只做一件事——告诉 inspectBoard「这一对不是撞上了」。
+            //
+            // 它填的正是真板子上最大的那个洞：164 件全是自由件（无 place/mount/insert），
+            // 于是 177 处几何重叠只能按「没声明关系的穿模」报。而这些重叠里绝大多数
+            // 是支臂压进轴承座、蜗杆肋焊在门架梁上——**设计上本来就该重叠**。
+            //
+            // 以前这块是**空的**：LINK_KINDS 里写着 bolt/press/slide/pin，
+            // 但只有带端口的写法走得通；而盒/轴/轴承这些形状的端口是自动生成的
+            // （轴向件只有 e0/e1 两个端面，box 一个都没有），
+            // 所以 {a:"p1/e0", b:"p2/e0"} 稳定报「端口已经不存在」被整条丢掉——
+            // 也就是说，**在真板子上，装配关系根本写不出来**。
+            if (kindRaw && !MECH_KINDS.includes(kindRaw) && !LINK_KINDS.includes(kindRaw)) {
+              warnings.push(`${field}.kind「${kindRaw}」认不出（可写 ${LINK_KINDS.filter((k) => k !== 'auto').join(' / ')}，传动另写 ${MECH_KINDS.join(' / ')}），已按 bolt 记`)
             }
-            if (!ownerA || !ownerB) {
-              warnings.push(`${field} 端口「${!ownerA ? a : b}」已经不存在（零件被改过？），这处接头已忽略`)
-              continue
+            {
+              const bareA = a.split('/')[0]
+              const bareB = b.split('/')[0]
+              if (!parts.some((part) => part.id === bareA)) {
+                return invalid(`${field}.a`, `零件「${bareA}」不存在；引用形状是 零件id 或 零件id/端口id`)
+              }
+              if (!parts.some((part) => part.id === bareB)) {
+                return invalid(`${field}.b`, `零件「${bareB}」不存在；引用形状是 零件id 或 零件id/端口id`)
+              }
+              if (bareA === bareB) {
+                warnings.push(`${field}：a 和 b 指向同一件「${bareA}」，已忽略`)
+                continue
+              }
+              const kind = LINK_KINDS.includes(kindRaw) && kindRaw !== 'auto' ? kindRaw : 'bolt'
+              // 同一对只留一条。传动副优先：已经声明了 belt 的一对，不该被一条 bolt 再叠一层。
+              const dup = links.find(
+                (link) => (link.a === bareA && link.b === bareB) || (link.a === bareB && link.b === bareA),
+              )
+              if (dup) continue
+              const entry = { a: bareA, b: bareB, kind }
+              // 端口写法（p1/f0）保留下来当**证据**：它说明是哪个孔、哪个面。
+              if (a.includes('/')) entry.aPort = a.slice(a.indexOf('/') + 1)
+              if (b.includes('/')) entry.bPort = b.slice(b.indexOf('/') + 1)
+              // 这一条是哪条 batch 展开出来的：存下来，下一版才知道「这一对是规则管的」。
+              if (item.batch !== undefined) entry.rule = item.batch
+              links.push(entry)
             }
-            const kind = LINK_KINDS.includes(raw.kind) ? raw.kind : 'auto'
-            if (links.some((link) => (link.a === a && link.b === b) || (link.a === b && link.b === a))) continue
-            links.push({ a, b, kind: kind === 'auto' ? 'bolt' : kind })
           }
         }
       }
@@ -4925,6 +5050,17 @@ window.__ModuleLoader__.load({
       }
     
       const level = levelOf(parts, links)
+      // 批量声明原样留着（连同这一版命中了多少对）。
+      //
+      // 为什么必须留：展开出来的 link 已经落进 board.links，但**规则本身**才是
+      // 用户写的那句话。留一份原文，下一版改一块板的结构（加一个「左内支臂」）
+      // 时这条规则还会重新展开、自动覆盖新件；只存展开结果的话，新件就漏了。
+      // matchCount 是用来诊断「规则现在管着几对」的——它从 4 掉到 3，
+      // 说明有一件改名/删掉了，这比对着 177 行展开结果找不同快得多。
+      const batches = []
+      for (const [index, hit] of batchHits) {
+        batches.push({ index, a: hit.patternA, b: hit.patternB, kind: hit.kind, sameStation: hit.sameStation === true, matchCount: hit.count })
+      }
       const board = {
         schema: 'draft-board/1',
         rev: 0,
@@ -4936,6 +5072,8 @@ window.__ModuleLoader__.load({
         params: Object.keys(params).length ? params : {},
         parts,
         links,
+        // 没有批量规则就不写这个字段：老板子读回来/写回去不该凭空多一行。
+        batches: batches.length ? batches : undefined,
         warnings,
       }
     
@@ -4947,6 +5085,57 @@ window.__ModuleLoader__.load({
       board.level = levelOf(parts, board.links)
     
       return { ok: true, warnings, board }
+    }
+    
+    /**
+     * 件名模式 → 是否命中。**只认三种通配写法**，不做正则、不做模糊匹配。
+     *
+     *   "上内支臂"     完全相等（也认 id：写 "p29" 一样命中）
+     *   "*内支臂"      以「内支臂」结尾
+     *   "上*"          以「上」开头
+     *   "*支臂*"       包含「支臂」
+     *
+     * 为什么不做模糊/相似度匹配：这块板子上的名字是「上内支臂」「上外支臂」
+     * 「上内轴承座」「上内蜗杆座」——差一个字就是完全不同的零件。
+     * 相似度会把「内轴承座」和「内蜗杆座」撮到一起，然后一条 press 声明
+     * 就把两处该报的穿模一起放过了。**声明是要关掉一条检查的，宁可漏配不可错配。**
+     */
+    function matchesPattern(part, pattern) {
+      const name = typeof part.label === 'string' ? part.label : ''
+      const id = typeof part.id === 'string' ? part.id : ''
+      if (!pattern.includes('*')) return name === pattern || id === pattern
+      const stars = pattern.split('*').filter((chunk) => chunk.length > 0)
+      if (stars.length === 0) return true // 全是星：匹配一切
+      // 必须按顺序出现，且首尾的锚点由「开头/结尾是不是星」决定。
+      let cursor = 0
+      for (let i = 0; i < stars.length; i += 1) {
+        const chunk = stars[i]
+        const at = name.indexOf(chunk, cursor)
+        if (at < 0) return false
+        if (i === 0 && !pattern.startsWith('*') && at !== 0) return false
+        cursor = at + chunk.length
+      }
+      if (!pattern.endsWith('*') && cursor !== name.length) return false
+      return true
+    }
+    
+    /**
+     * 件名开头的那一段工位：上/前/下/后、A角/B角/C角/D角，其余算「没工位」。
+     *
+     * 这台四刀分瓣机是四重对称的：同一个结构在上/前/下/后各有一份，
+     * 件名就是「上内支臂」「前内支臂」这样加前缀。批量声明里
+     * sameStation:true 靠它把「同一工位内部」和「跨工位」分开——
+     * 「蜗杆肋焊在门架梁上」这种跨工位的关系不该用同工位的规则去套。
+     */
+    function stationOf(label) {
+      const text = typeof label === 'string' ? label : ''
+      for (const prefix of ['上', '前', '下', '后']) {
+        if (text.startsWith(prefix)) return prefix
+      }
+      for (const prefix of ['A角', 'B角', 'C角', 'D角']) {
+        if (text.startsWith(prefix)) return prefix
+      }
+      return ''
     }
     
     function levelOf(parts, links) {
@@ -5911,6 +6100,25 @@ window.__ModuleLoader__.load({
     
       // 「本来就是配合关系」的零件对：镶套、套装、传动副、显式接头。这些不算穿模。
       const allied = new Set()
+      /**
+       * 只是「声明了一句」，而**不会因此改变任何位置**的那些对。
+       *
+       * 这个区分是必须的，因为两类「声明过的关系」的证据强度完全不同：
+       *
+       *   mount / insert / place / 传动副
+       *       是**约束**，求解器真的按它摆位置（套在哪根轴上、压进哪个孔）。
+       *       几何重叠是这条约束的直接结果，本来就不该再按穿模看。
+       *
+       *   一条裸 link（bolt/press/pin…）
+       *       只是**一句话**，位置一个毫米都没动。它说「这两件是装在一起的」，
+       *       但没有任何东西保证这句话是对的——而且写它的正是模型自己。
+       *       对这类只认「物理上装不进去」的硬证据（实心件里埋着东西、轮盘没开孔），
+       *       其余噪音（贴面、穿一半）才放行。
+       *
+       * 实测把两者混为一谈的后果：写一条 {a,b,kind:"bolt"} 就能让
+       * 一个 20mm 垫块整件埋在 400mm 的机架实体里通过检查——检查器被一句话关掉了。
+       */
+      const claimOnly = new Set()
       const pairKey = (a, b) => [a, b].sort().join('|')
       for (const part of parts) {
         if (part.insert && part.insert.host) allied.add(pairKey(part.id, part.insert.host))
@@ -5926,8 +6134,18 @@ window.__ModuleLoader__.load({
         if (!link || link.mech === true) continue
         const a = String(link.a || '').split('/')[0]
         const b = String(link.b || '').split('/')[0]
-        if (a && b) allied.add(pairKey(a, b))
+        if (!a || !b) continue
+        allied.add(pairKey(a, b))
+        claimOnly.add(pairKey(a, b))
       }
+      // 有真约束的那一对，就算同时写了一条 link，也按真约束算。
+      for (const part of parts) {
+        if (part.insert && part.insert.host) claimOnly.delete(pairKey(part.id, part.insert.host))
+        if (part.mountedOn && part.mountedOn.host) claimOnly.delete(pairKey(part.id, part.mountedOn.host))
+        if (part.mount && part.mount.hostId) claimOnly.delete(pairKey(part.id, part.mount.hostId))
+      }
+      for (const mech of mechs) claimOnly.delete(pairKey(mech.a, mech.b))
+    
     
       /**
        * 回转件套在轴上：齿轮 / 带轮 / 轴承没写内孔时，几何上确实是「实心盘被轴贯穿」，
@@ -6145,6 +6363,103 @@ window.__ModuleLoader__.load({
         return 'clash'
       }
     
+      /**
+       * 重叠的**形状**：判断这两件是「贴在一起」还是「插进去了」。
+       *
+       * 只看深度是不够的：一根 20×20×500 的梁和一块 300×300×10 的板贴在一起，
+       * 深度能算到 10mm，但那显然不是「插进去 10mm」。
+       * 所以这里比的是**重叠体积占较小那件体积的比例**，再补一条「有没有被贯穿」。
+       *
+       * ⚠ 坐标系：obbOf() 返回的 h 是**局部**半长（来自 extent），
+       * 而 c 是**世界**中心。两者不在同一个系里，直接按世界轴相减是错的。
+       * 实测真板子上这件错得非常具体：轴承座 rot:[90,0,0]、extent:[60,60,32]，
+       * 它的世界 Y 跨度是 **32**，拿 extent[1]=60 去算差了近一倍。
+       * 164 件里 79 件带旋转，187 处判据里 121 处牵涉旋转件——
+       * 所以这里先把两件都投影到世界轴上（用 projectRadius），再比。
+       *
+       * 世界轴的半长 = 三个局部半长在目标轴上的投影和（这正是 OBB 的性质）。
+       * 于是每件变成一个「世界轴对齐的包围盒」，相减才有意义。
+       *
+       *   contact  比例 < 15% 且没有贯穿 → 角部/端面相交，贴装、焊接、榫接都是这个形状
+       *   through  某个轴上重叠 ≥ 较薄件在该轴尺寸的 95% → 一件捅穿了另一件
+       *   pierce   其余（真的互相插进去一块）
+       */
+      function overlapShape(boxA, boxB, depth) {
+        if (!boxA || !boxB || !boxA.h || !boxB.h) return { kind: 'pierce', ratio: 1 }
+    
+        // 世界轴对齐的半长。projectRadius(box, e_k) 就是这盒在第 k 根世界轴上的半宽。
+        const worldAxis = [
+          [1, 0, 0],
+          [0, 1, 0],
+          [0, 0, 1],
+        ]
+        const halfA = worldAxis.map((axis) => projectRadius(boxA, axis))
+        const halfB = worldAxis.map((axis) => projectRadius(boxB, axis))
+        const sizeA = halfA.map((h) => h * 2)
+        const sizeB = halfB.map((h) => h * 2)
+        const volA = sizeA[0] * sizeA[1] * sizeA[2]
+        const volB = sizeB[0] * sizeB[1] * sizeB[2]
+        if (!(volA > 0) || !(volB > 0)) return { kind: 'pierce', ratio: 1 }
+    
+        // 用「较薄那件」做基准：重叠体积占它多少。
+        const thinIsA = volA <= volB
+        const thinHalf = thinIsA ? halfA : halfB
+        const thickHalf = thinIsA ? halfB : halfA
+        const thinSize = thinIsA ? sizeA : sizeB
+        const thinCenter = thinIsA ? boxA.c : boxB.c
+        const thickCenter = thinIsA ? boxB.c : boxA.c
+        const small = Math.min(volA, volB)
+    
+        // 世界轴对齐下逐轴算重叠长度。
+        // 注意这不是 15 轴 SAT 的结果，只是「轴对齐近似」——
+        // 旋转件用轴对齐盒会略大，但**两侧都按同一口径放大**，
+        // 比例仍然可用；真要精确得做凸多面体裁剪，为一条提示不值得。
+        const overlap = [0, 1, 2].map((axis) => {
+          const lo = Math.max(thinCenter[axis] - thinHalf[axis], thickCenter[axis] - thickHalf[axis])
+          const hi = Math.min(thinCenter[axis] + thinHalf[axis], thickCenter[axis] + thickHalf[axis])
+          return Math.max(0, hi - lo)
+        })
+        const overlapVolume = overlap[0] * overlap[1] * overlap[2]
+        const ratio = Math.min(1, overlapVolume / small)
+    
+        const sorted = thinSize.slice().sort((x, y) => x - y)
+    
+        // 贯穿：某一世上重叠吃掉了较薄件在该轴的全部 → 一件捅穿了另一件。
+        // **这条要先判**：贯穿的件比例也可能很小（细长轴穿薄板），
+        // 但那是真问题，不能被「比例小」降级成贴合。
+        const through = sorted[0] > 0 && overlap.some((span, axis) => span >= thinSize[axis] * 0.95 - 1e-9)
+        if (through) return { kind: 'through', ratio }
+        if (ratio < 0.15) return { kind: 'contact', ratio }
+    
+        // ---- 端部插入：重叠只发生在较薄件的**一端**，不是从中间捅出来 ----------
+        //
+        // 实测真板子：没被判成贴合的 clash 里，大部分重叠区间都贴着较薄件的一端。
+        // 这是「一件插进另一件的端头」的形状——轴承座压进支臂端面、
+        // 蜗杆轴头塞进座孔，全是标准装配。
+        //
+        // 但**端部插入本身不能当证据**：一根轴插进实心板的端头也是这个形状，
+        // 那是真错。所以这条只把「贴着哪一端」带出去，
+        // 由调用方结合「宿主身上有没有孔」再下结论。
+        let endAxis = -1
+        let endFraction = 0
+        for (let axis = 0; axis < 3; axis += 1) {
+          if (!(thinSize[axis] > 0)) continue
+          const span = overlap[axis]
+          if (!(span > 0)) continue
+          const fraction = span / thinSize[axis]
+          if (fraction <= endFraction) continue
+          const half = thinHalf[axis]
+          const low = Math.max(thinCenter[axis] - half, thickCenter[axis] - thickHalf[axis])
+          const high = Math.min(thinCenter[axis] + half, thickCenter[axis] + thickHalf[axis])
+          const touchLow = Math.abs(low - (thinCenter[axis] - half)) < thinSize[axis] * 0.03
+          const touchHigh = Math.abs(high - (thinCenter[axis] + half)) < thinSize[axis] * 0.03
+          if (!touchLow && !touchHigh) continue
+          endAxis = axis
+          endFraction = fraction
+        }
+        return { kind: 'pierce', ratio, endAxis, endFraction }
+      }
+    
       /** 判为配合时给一句「它俩是怎么装在一起的」，帮用户把这层关系写进 board。 */
       function whatFitsHint(a, b) {
         const A = axisOfPart(a)
@@ -6161,17 +6476,114 @@ window.__ModuleLoader__.load({
       const missingBore = []
       const buried = []
       const fits = []
+      /**
+       * 「整件埋在另一件里」的硬证据：内件整个在外件内部，而外件身上
+       * 又没有装得下它的孔。这不是「零件撞了」，是「这块材料里不该有东西」——
+       * 螺栓拧进实心铁里、齿轮嵌进没有孔的座里，全是这个形状。
+       */
+      function buriedProof(a, b) {
+        const nesting = nestingOf(a, b)
+        if (!nesting) return null
+        const hole = holeDiaOf(nesting.outer)
+        const innerDia = Math.min(nesting.inner.extent[0], nesting.inner.extent[1]) || 0
+        if (hole >= innerDia * 0.9) return null // 外件有孔装得下：正常轴孔配合
+        return { inner: nesting.inner, outer: nesting.outer, hole, innerDia }
+      }
+      /**
+       * 声明过关系的一对：**不算穿模，但仍然要过一条铁律**。
+       *
+       * 最初这里是一句 `if (allied.has(...)) continue`——声明等于整对跳过。
+       * 那等于把检查器关掉：实测两块 20×20×20 的小块**完全重合**、
+       * 一块 20mm 的垫块**整件埋在 400mm 的机架实体里**，只要给它们写一条
+       * {a,b,kind:"bolt"}，七项检查全部归零，一句提示都没有。
+       *
+       * 这个洞很危险，因为声明是**模型/用户自己写**的，写错的概率不低：
+       * 批量声明的通配符一拍，就能顺手把「本该报出来的穿模」一起放过——
+       * 于是「177 → 121」这个数字看着很漂亮，其中一部分是**用错声明换来的**。
+       *
+       * 所以声明**只关掉「一处 vs 处处」的重复噪音**，不关掉**物理上装不进去**：
+       *
+       *   埋进实体     内件整件在外件里面，外件身上又没有装得下它的孔
+       *   缺内孔       轮盘套在轴上却没给孔（只对裸 link 查，见 claimOnly）
+       *
+       * 其余（贴面、穿一半、端部插入）声明一写就不报——那正是声明的用途。
+       */
+      function declaredIssue(a, b, depth, claimOnlyPair) {
+        // 「缺内孔」不能因为声明就被盖掉。
+        //
+        // 一件实心盘套在轴上，几何上必然「被轴贯穿」，只是**没写内孔**这一个特征。
+        // 声明「这轮子装在这根轴上」是对的，但工程上下一步必然发生：这个轮子要有一个孔。
+        // 用声明把它盖掉，等于让一块永远加工不出来的板子通过。
+        //
+        // ⚠ 只对**裸 link** 查这条。mount/insert/传动副 是求解器真的按它摆过位置的
+        // 约束，几何重叠是那条约束的直接结果；拿几何反过来质疑它，就会把
+        // 「轴穿在轴承孔里」（轴承本来就有孔）报成「轴缺内孔」。
+        if (claimOnlyPair) {
+          const coaxial = coaxialPair(a, b)
+          if (coaxial && coaxial.disc && coaxial.shaft) {
+            const disc = coaxial.disc
+            const shaft = coaxial.shaft
+            const needBore = !(disc.hole > 0 && disc.hole >= shaft.extent[0] * 0.98)
+            if (needBore && coaxial.boreTooSmall) {
+              return {
+                code: 'bore',
+                level: 'warn',
+                parts: [disc.id, shaft.id],
+                message: `${labelOf(disc)} 的内孔 ⌀${round2(disc.hole)} 比 ${labelOf(shaft)}（⌀${round2(shaft.extent[0])}）细，套不进去——写了装配关系也一样套不进`,
+                hint: `把 ${disc.id} 的内孔放到至少 ⌀${round2(shaft.extent[0] + 0.2)}`
+                  + `（${disc.shape === 'bearing' ? `bearing 的 dims[1] 就是内孔，现在是 ${round2(disc.hole)}` : '改 hole 或 features 里的 bore'}），`
+                  + `或者把轴改细到 ⌀${round2(disc.hole)}`,
+              }
+            }
+            if (needBore) {
+              return {
+                code: 'bore',
+                level: 'warn',
+                parts: [disc.id, shaft.id],
+                message: `${labelOf(disc)} 套在 ${labelOf(shaft)} 上，但这件没有内孔——写了装配关系也一样装不上去`,
+                hint: `给 ${disc.id} 加 features:[{kind:"bore", dia:轴径}]（建议 ⌀${Math.round(shaft.extent[0])}）。`
+                  + `「它套在这根轴上」程序已经认了；这一条说的是**它还缺那个孔**`,
+              }
+            }
+          }
+        }
+        const proof = buriedProof(a, b)
+        if (!proof) return null
+        return {
+          code: 'buried',
+          level: 'error',
+          parts: [proof.inner.id, proof.outer.id],
+          depth: round2(depth),
+          message: proof.hole
+            ? `${labelOf(proof.inner)} 整件埋在 ${labelOf(proof.outer)} 里，而外件的孔 ⌀${Math.round(proof.hole)} 装不下 ⌀${Math.round(proof.innerDia)}——写了装配关系也一样装不进去`
+            : `${labelOf(proof.inner)} 整件埋在 ${labelOf(proof.outer)} 实体里（外件没有孔）——写了装配关系也一样装不进去`,
+          hint: proof.hole
+            ? `把 ${proof.outer.id} 的孔放大到至少 ⌀${Math.round(proof.innerDia)}，或者把 ${proof.inner.id} 挪到外面。`
+              + `「它俩是配合」这件事程序已经认了；这一条说的是**孔太小，塞不进**`
+            : `给 ${proof.outer.id} 加 features:[{kind:"bore", dia:${Math.round(proof.innerDia)}}]（外件是实心的）,`
+              + `或者把 ${proof.inner.id} 挪到外面。「它俩是配合」程序已经认了；这一条说的是**实心件里开不出空间**`,
+        }
+      }
       for (let i = 0; i < boxes.length; i += 1) {
         for (let j = i + 1; j < boxes.length; j += 1) {
           const a = boxes[i]
           const b = boxes[j]
-          if (allied.has(pairKey(a.part.id, b.part.id))) continue
           // 先粗筛：中心距大于两个外接球半径之和就一定分开。
           const reach = Math.hypot(...a.box.h) + Math.hypot(...b.box.h)
           if (distance(a.box.c, b.box.c) > reach) continue
           // 传零件（不是盒子）：圆盘类要按圆柱判，否则「轴穿过齿轮中心」会报成几十毫米的重叠。
           const depth = obbPenetration(a.part, b.part)
           if (depth === null || depth <= clashTol) continue
+          if (allied.has(pairKey(a.part.id, b.part.id))) {
+            // 声明过的：不再纠缠「是不是撞了」，但「装不进去」得说。
+            const issue = declaredIssue(a.part, b.part, depth, claimOnly.has(pairKey(a.part.id, b.part.id)))
+            if (issue) {
+              if (issue.code === 'bore') missingBore.push(issue)
+              else issues.push(issue)
+            }
+            continue
+          }
+    
           // 轴穿孔：这是机械里最普遍的配合，不是穿模。两个方向都试（谁穿谁都可能）。
           if (fitsThroughHole(a.part, b.part) || fitsThroughHole(b.part, a.part)) continue
           const pair = coaxialPair(a.part, b.part)
@@ -6199,6 +6611,39 @@ window.__ModuleLoader__.load({
               hint: `给 ${pair.disc.id} 加 features:[{kind:"bore", dia:轴径}]（建议 ⌀${Math.round(pair.shaft.extent[0])}），或用 insert 声明压配`,
             })
             continue
+          }
+    
+          // ---- 端部插入 + 宿主身上有孔 → 这是「装进去」，不是「撞上了」 ----------
+          //
+          // 实测真板子最能说明问题的一对：上内支臂（box 40×40×60）与上内轴承座
+          // （bearing ⌀60×32），重叠 34mm。参进支臂/轴承座合一的传动单元制造里，
+          // 这就是「轴承座压进支臂端头」——但板子没写 insert，几何上只能报穿模。
+          //
+          // 判据刻意收紧：必须同时满足
+          //   1. 重叠贴着较薄件的一端（端部插入，不是从中间捅出来）
+          //   2. 较**厚**那件（宿主）身上真的有孔，且孔径装得下插入件的横向尺寸
+          // 第二条是关键。只看端部插入会把「轴插进实心板端头」也放过去，
+          // 而那是真错——那正是这条检查存在的理由。
+          const shape = overlapShape(a.box, b.box, depth)
+          if (shape.endAxis !== undefined) {
+            const volumeOf = (part) => part.extent[0] * part.extent[1] * part.extent[2]
+            // 宿主 = 体积大的那件（被插进去的）；插入件 = 体积小的那件。
+            const hostFirst = volumeOf(a.part) >= volumeOf(b.part)
+            const host = hostFirst ? a.part : b.part
+            const inserted = hostFirst ? b.part : a.part
+            const socket = holeDiaOf(host)
+            const width = Math.min(inserted.extent[0], inserted.extent[1])
+            if (socket > 0 && width <= socket * 1.05) {
+              fits.push({
+                code: 'fitlike',
+                level: 'warn',
+                parts: [a.part.id, b.part.id],
+                depth: round2(depth),
+                message: `${labelOf(inserted)} 插进 ${labelOf(host)} 的 ⌀${round2(socket)} 孔 ${round2(depth)} mm`,
+                hint: `几何上是「装进去」。要让它从「待改」里消失，给 ${inserted.id} 写 insert:{host:"${host.id}"}，或者给 ${host.id} 补一个对应的 bore`,
+              })
+              continue
+            }
           }
     
           // ---- 分区：是「配合」还是「干涉」 -------------------------------------
@@ -6251,11 +6696,13 @@ window.__ModuleLoader__.load({
             continue
           }
     
+          const overlap = overlapShape(a.box, b.box, depth)
           issues.push({
             code: 'clash',
             level: 'error',
             parts: [a.part.id, b.part.id],
             depth: round2(depth),
+            pattern: overlap.kind,
             message: `${labelOf(a.part)} 与 ${labelOf(b.part)} 穿模约 ${round2(depth)} mm`,
             hint: '要么挪开（给 at / place），要么它们本来就该配合——那就用 insert 或 links 声明关系',
           })
@@ -6885,8 +7332,154 @@ window.__ModuleLoader__.load({
         // 摘要里分开报，用户才知道这版是「装歪了」还是「还没细化」。
         errors: all.filter((issue) => issue.level === 'error').length,
       }
-      return { ok: true, counts, issues: all }
+      return { ok: true, counts, issues: all, families: familiesOf(all, new Map(parts.map((part) => [part.id, part]))) }
     }
+    
+    /**
+     * 把重复的穿模归成「族」，并给出一条**可以直接抄进 links 的 batch 声明**。
+     *
+     * 为什么这一步值得做：实测这块 164 件的四刀分瓣机有 177 处穿模，
+     * 但它们只来自几十类重复的搭配——四重对称（上/前/下/后）把同一个设计意图
+     * 在几何上放大了 4 倍（有时 8 倍、16 倍）。
+     * 「内支臂压进内轴承座」是一条设计意图，不是 4 条各自的错误。
+     *
+     * 一条一条说，用户要处理 177 件事，而且下一版挪一个件、这 177 条全变；
+     * 归成族以后是可数的几十件事，其中一部分可以**一句话声明掉**：
+     *
+     *   { batch:true, a:"*内支臂", b:"*内轴承座", kind:"press", sameStation:true }
+     *
+     * ⚠ 归族和**建议**是两件事，必须分开做，而且口径一严一松：
+     *
+     *   归族   纯展示用，可以宽：名字去工位前缀 + 形状一样就归一族。
+     *          归错了只影响「这几条排在一起」，不影响任何检查结论。
+     *
+     *   建议   会给出一条会**关掉检查**的声明，必须严。
+     *          这里的要求是：这一族里**每一处**都得像「真装在一起」——
+     *          深度够（不是蹭到），件名去掉工位后**完全一致**（不是「差不多」），
+     *          而且两个形状的组合在物理上讲得通（轴配盘、座配臂）。
+     *          任何一处不满足，这一族就**不给建议**，只作为「重复 N 次」呈现。
+     *
+     * 为什么建议必须这么严：一块板子上 211 个族、其中 200 个都能「一句话消掉」，
+     * 那不是声明做得好，那是**把检查器关掉了**。实测照着全部建议写下去，
+     * 177 处穿模 → 0，听着完美，其实是连「刀轴穿过蜗轮」这种真错也一起放过了。
+     * 能安全消掉的是**少数几类结构性重叠**，其余该由人去挪零件。
+     */
+    function familiesOf(issues, byId) {
+      const strip = (label) => {
+        const text = typeof label === 'string' ? label : ''
+        const station = stationOf(text)
+        return station ? text.slice(station.length).trim() || text : text
+      }
+      /**
+       * 「这两个形状装在一起正常吗」。只列真的常见的组合；表外一律不给建议。
+       */
+      const SOCKET = ['bearing', 'sleeve', 'yoke', 'bracket']
+      const SHAFTY = ['cylinder', 'rod', 'shaft']
+      const ROUND = ['gear', 'helical', 'herringbone', 'pulley', 'sprocket', 'worm', 'bevel', 'cone', 'ratchet', 'geneva']
+      const fitsPhysically = (shapeA, shapeB) => {
+        const pair = [shapeA, shapeB].sort().join('|')
+        const set = (x, y) => [x, y].sort().join('|')
+        // 座/套 ⟷ 轴类、座/套 ⟷ 轮盘、座 ⟷ 结构件
+        for (const socket of SOCKET) {
+          for (const other of [...SHAFTY, ...ROUND, 'box', 'bearing', 'sleeve', ...SOCKET]) {
+            if (socket === other && socket !== 'bearing') continue
+            if (pair === set(socket, other)) return true
+          }
+        }
+        // 轴类 ⟷ 轮盘
+        for (const shaft of SHAFTY) {
+          for (const disc of [...ROUND, 'bearing', 'sleeve', ...SHAFTY]) {
+            if (pair === set(shaft, disc)) return true
+          }
+        }
+        // 结构 ⟷ 结构
+        if (pair === set('box', 'box')) return true
+        return false
+      }
+      const buckets = new Map()
+      for (const issue of issues) {
+        if (issue.code !== 'clash' && issue.code !== 'fitlike' && issue.code !== 'buried') continue
+        const ids = Array.isArray(issue.parts) ? issue.parts : []
+        if (ids.length !== 2) continue
+        const pa = byId.get(ids[0])
+        const pb = byId.get(ids[1])
+        if (!pa || !pb) continue
+        const left = { id: pa.id, shape: pa.shape, name: strip(pa.label), station: stationOf(pa.label) }
+        const right = { id: pb.id, shape: pb.shape, name: strip(pb.label), station: stationOf(pb.label) }
+        // 方向归一：族不分左右，{支臂, 轴承座} 和 {轴承座, 支臂} 是同一族。
+        const [first, second] = `${left.shape}\u0000${left.name}` <= `${right.shape}\u0000${right.name}`
+          ? [left, right]
+          : [right, left]
+        const key = `${first.shape}:${first.name}\u0000${second.shape}:${second.name}`
+        if (!buckets.has(key)) buckets.set(key, { key, a: first, b: second, issues: [] })
+        buckets.get(key).issues.push(issue)
+      }
+      const out = []
+      for (const bucket of buckets.values()) {
+        const depths = bucket.issues.map((issue) => (finiteNumber(issue.depth) ? issue.depth : 0))
+        const stations = new Set()
+        for (const issue of bucket.issues) {
+          for (const id of issue.parts) {
+            const part = byId.get(id)
+            const station = part ? stationOf(part.label) : ''
+            if (station) stations.add(station)
+          }
+        }
+        const minDepth = Math.min(...depths, Infinity)
+        const maxDepth = Math.max(...depths, 0)
+        const codes = [...new Set(bucket.issues.map((issue) => issue.code))]
+        // ---- 能不能给一条建议：逐条核对，任何一条不过就不给 ---------------------
+        //
+        // 只给 clash 的族出建议。fitlike 本来就是「判成配合了」，不需要声明；
+        // buried 是「装不进去」的硬证据，拿声明去盖它是错的，必须留着让人看见。
+        const reasons = []
+        if (!codes.includes('clash') || codes.includes('buried')) reasons.push('这一族里有「装不进去」的硬证据')
+        if (bucket.issues.length < 2) reasons.push('只出现 1 次，写成一条规则反而更难读')
+        if (!bucket.a.name || !bucket.b.name) reasons.push('件名不规整，通配符写不准')
+        if (!fitsPhysically(bucket.a.shape, bucket.b.shape)) {
+          reasons.push(`形状组合 ${bucket.a.shape} × ${bucket.b.shape} 不在「装在一起本来就该重叠」的表里`)
+        }
+        // 深度门槛：蹭到 1~2mm 是草图误差，几十毫米是真重叠。声明只适合后者——
+        // 前者真该做的是把位置调准，用声明盖掉等于把一个「位置没摆对」永久封存。
+        if (!(minDepth >= 5)) reasons.push(`有的一处只重叠 ${round2(minDepth)} mm，更像位置没摆准，该挪而不是声明`)
+        // 同工位：这一族的每一处都发生在同一工位内部？（上↔上、前↔前）
+        // 跨工位的重叠几乎都是「A 工位的件戳到了 B 工位的件」，那不是配合。
+        const crossStation = bucket.issues.some((issue) => {
+          const sa = stationOf((byId.get(issue.parts[0]) || {}).label)
+          const sb = stationOf((byId.get(issue.parts[1]) || {}).label)
+          return sa && sb && sa !== sb
+        })
+        if (crossStation) reasons.push('族里有跨工位的重叠（A 工位的件戳到 B 工位的件），那更像装错位置')
+        const suggest = reasons.length
+          ? null
+          : {
+              batch: true,
+              a: bucket.a.name.startsWith('*') ? bucket.a.name : `*${bucket.a.name}`,
+              b: bucket.b.name.startsWith('*') ? bucket.b.name : `*${bucket.b.name}`,
+              kind: 'press',
+              sameStation: true,
+            }
+        out.push({
+          key: bucket.key,
+          a: { shape: bucket.a.shape, name: bucket.a.name },
+          b: { shape: bucket.b.shape, name: bucket.b.name },
+          count: bucket.issues.length,
+          codes,
+          stations: [...stations].sort(),
+          minDepth: round2(minDepth),
+          maxDepth: round2(maxDepth),
+          parts: [...new Set(bucket.issues.flatMap((issue) => issue.parts))],
+          suggest,
+          // 不给建议时说清楚为什么——否则用户只会看到「这一族没建议」，
+          // 然后自己去写一条更松的规则，比原来更糟。
+          why: reasons,
+        })
+      }
+      out.sort((x, y) => y.count - x.count || y.maxDepth - x.maxDepth)
+      return out
+    }
+    
+    
     
     /**
      * 接头报告：显式接头 + 自动认出来的（同轴且贴得很近）。
@@ -6952,12 +7545,42 @@ window.__ModuleLoader__.load({
       }
     
       for (const link of Array.isArray(board.links) ? board.links : []) {
-        const a = entries.find((entry) => entry.ref === link.a)
-        const b = entries.find((entry) => entry.ref === link.b)
+        // 一条 link 的 a/b 有两种写法：
+        //   端口引用 "p1/f0" —— 直接对到那一个端口
+        //   零件 id  "p1"    —— 声明的是**两件之间**的关系，端点取那件身上
+        //                       最合适的端口（写了 aPort 就用它，否则取离对方最近的）
+        // 第二种是新的（以前只有端口写法，而盒/轴/轴承的端口是自动生成的，
+        // 于是真板子上根本写不出一条装配关系——见 normalize 里那段注释）。
+        const endOf = (ref, portId, otherRef) => {
+          if (typeof ref !== 'string' || !ref) return null
+          if (ref.includes('/')) return entries.find((entry) => entry.ref === ref) || null
+          const mine = entries.filter((entry) => entry.partId === ref)
+          if (!mine.length) return null
+          if (typeof portId === 'string' && portId) {
+            const named = mine.find((entry) => entry.ref === `${ref}/${portId}`)
+            if (named) return named
+          }
+          // 没点名端口：挑离对方最近的那个端口，这样「未接」里显示的是真实的那一头。
+          const other = entries.find((entry) => entry.partId === otherRef) || null
+          if (!other) return mine[0]
+          let best = mine[0]
+          let bestGap = Infinity
+          for (const entry of mine) {
+            const gap = distance(entry.p, other.p)
+            if (gap < bestGap) {
+              bestGap = gap
+              best = entry
+            }
+          }
+          return best
+        }
+        const a = endOf(link.a, link.aPort, link.b)
+        const b = endOf(link.b, link.bPort, link.a)
         if (!a || !b || a.ref === b.ref) continue
         if (taken.has(a.ref) || taken.has(b.ref)) continue
         push(a, b, link.kind || 'bolt', false)
       }
+    
     
       // 自动配对：只认「同轴且几乎贴住」，按间隙从小到大贪心。
       const pairs = []
