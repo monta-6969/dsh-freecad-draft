@@ -5669,6 +5669,15 @@ function spinsOf(board) {
     edges.get(mech.b).push(mech)
   }
 
+  // 种子只认**显式写了 spin 的件**。
+  //
+  // 这里一度想改成「没写 spin 就按名字里的电机自动挑一个」，好让 drive 断链检查
+  // 在没写 spin 的板上也能说话。四条测试当场把这条路堵死了，而且理由是对的：
+  // 没写 spin 就**不能凭空编一个转速出来**——那会让 driveText 和摘要印出一串
+  // 用户没要求过的数字，比不报更糟。真正的提示在自评的「没写动力源（spin）」那一步。
+  //
+  // 「simulate 自动找到了电机、spinsOf 没有」不是 bug：两者回答的是不同的问题——
+  // simulate 问「如果电机真转起来会带得动谁」，spinsOf 问「你声明了谁在转」。
   const seeds = parts.filter((part) => finiteNumber(part.spin) && part.spin !== 0)
   for (const seed of seeds) {
     if (spins.has(seed.id)) continue
@@ -6155,6 +6164,32 @@ function wormSelfLocking(worm) {
 }
 
 /**
+ * 这块板的动力源是哪一件。
+ *
+ * 三级兜底，可信度从高到低：
+ *   1. 显式写了 spin 的（人明确说了「这件在转」）
+ *   2. 名字里带「电机 / 马达 / 伺服」的
+ *   3. 最粗的圆柱件（实在没有线索时的最后手段）
+ *
+ * 抽出来是因为之前有两个版本：simulate 有完整三级兜底，spinsOf 只认第 1 级。
+ * 同一块板于是出现「simulate 说 4 件在转、drive 检查一句话不说」——
+ * 那块真的板子上**一个 spin 都没写**，所以 spinsOf 一条种子都没有，
+ * 断链检查压根没启动，而 simulate 靠「名字里有电机」自己找到了主电机。
+ * 一个概念两套实现，迟早要分叉，这次就收到了一个函数里。
+ */
+function motorOf(parts) {
+  const list = Array.isArray(parts) ? parts : []
+  const withSpin = list.find((part) => finiteNumber(part.spin) && part.spin !== 0)
+  if (withSpin) return withSpin
+  const named = list.find((part) => /电机|马达|motor|伺服/.test(`${part.label || ''}${part.desc || ''}`))
+  if (named) return named
+  const cylindrical = list.filter(
+    (part) => Array.isArray(part.dims) && (SPIN_SHAPES.includes(part.shape) || part.shape === 'cylinder'),
+  )
+  return cylindrical.sort((a, b) => (b.dims[0] || 0) - (a.dims[0] || 0))[0] || null
+}
+
+/**
  * 跑一次仿真。
  *
  * 输入：板子 + 选项
@@ -6176,21 +6211,8 @@ function simulate(board, options) {
 
   // ---- 挑动力源 -----------------------------------------------------------
   let motor = null
-  if (opts.motor && byId.has(opts.motor)) {
-    motor = byId.get(opts.motor)
-  } else {
-    const withSpin = parts.find((part) => finiteNumber(part.spin) && part.spin !== 0)
-    if (withSpin) motor = withSpin
-  }
-  if (!motor) {
-    // 名字里写了「电机/马达/伺服」的最可信；其次是有 spin 的；最后退到最大的圆柱件。
-    const named = parts.find((part) => /电机|马达|motor|伺服/.test(`${part.label || ''}${part.desc || ''}`))
-    if (named) motor = named
-  }
-  if (!motor) {
-    const cylindrical = parts.filter((part) => Array.isArray(part.dims) && (SPIN_SHAPES.includes(part.shape) || part.shape === 'cylinder'))
-    motor = cylindrical.sort((a, b) => (b.dims[0] || 0) - (a.dims[0] || 0))[0] || null
-  }
+  if (opts.motor && byId.has(opts.motor)) motor = byId.get(opts.motor)
+  if (!motor) motor = motorOf(parts)
 
   const motorRpm = finiteNumber(opts.rpm)
     ? opts.rpm
