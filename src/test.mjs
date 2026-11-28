@@ -858,6 +858,86 @@ test('描述升格不碰「齿轮箱」「轴承座」这类壳体', () => {
   assert.equal(result.board.parts[1].shape, 'box')
 })
 
+test('紧固件和结构件也能只看名字就认出来', () => {
+  // 回归：MORPH_MAP 里以前**没有**任何紧固件/结构件的词。
+  //
+  // 后果不是在图上，而是在装配意义上：用户写「侧板螺钉」，没人告诉他还得知道
+  // shape 得叫 bolt，于是他写了 cylinder——看着像颗螺钉，装配语义上是根光轴。
+  // 实测那块 164 件的板子上 5 颗「螺钉」全是 cylinder，tap 是 0、fasten 是 0，
+  // 也就是说整套紧固件检查（螺孔有没有螺钉、螺钉配不配孔、螺母规格对不对）
+  // **从来没有被真跑过一次**。
+  const cases = [
+    ['侧板螺钉', 'bolt'],
+    ['M6 螺栓', 'bolt'],
+    ['六角螺母', 'nut'],
+    ['平垫圈', 'washer'],
+    ['圆柱销', 'pin'],
+    ['叉架', 'yoke'],
+    ['角码', 'bracket'],
+  ]
+  for (const [label, want] of cases) {
+    const result = build({ parts: [{ id: 'x', label, at: [0, 0, 0] }] })
+    assert.equal(result.board.parts[0].shape, want, `「${label}」该认成 ${want}`)
+    assert.ok(
+      result.warnings.some((line) => line.includes(want)),
+      `升格该留下一条可读的警告，否则用户不知道它背着自己换了形状：${result.warnings.join(' / ')}`,
+    )
+  }
+
+  // 挡板必须还在：「连杆销」属于连杆，「齿轮箱」「轴承座」是壳体，都不许被抢走。
+  // 「销」那条规则放宽成裸「销」之后，这几条是唯一的防线。
+  const guards = [
+    ['连杆销', 'link'],
+    ['齿轮箱', 'box'],
+    ['轴承座', 'box'],
+  ]
+  for (const [label, want] of guards) {
+    const result = build({ parts: [{ id: 'x', label, shape: 'box', dims: [40, 40, 40] }] })
+    assert.notEqual(result.board.parts[0].shape, 'bolt', `「${label}」不该被当成螺钉`)
+    assert.notEqual(result.board.parts[0].shape, 'pin', `「${label}」不该被当成销`)
+    if (want === 'link') {
+      // 连杆销是连杆的一种，不该退化成裸销。
+      assert.notEqual(result.board.parts[0].shape, 'pin')
+    }
+  }
+})
+
+test('销和螺钉不是一回事：尺寸顺序和默认值都不同', () => {
+  // 销没有头、没有螺纹，dims 是 [直径, 长度]。
+  // 混进 bolt 的话，fasten 会去查「这颗销配多大的螺母」——一个没有螺纹的东西。
+  const pin = build({ parts: [{ id: 'p', shape: 'pin', dims: [8, 40] }] }).board.parts[0]
+  assert.deepEqual(pin.extent, [8, 8, 40], '销的包围盒就是 ⌀8 × 40 的光杆')
+  assert.match(dimsText(pin), /⌀8×40/, `销的尺寸文字该是直径×长度，不是螺钉的 M×长 头⌀：${dimsText(pin)}`)
+  // 螺栓有头，包围盒第三个数是「全长」而不是杆长
+  const bolt = build({ parts: [{ id: 'b', shape: 'bolt', spec: 'M8', dims: [8, 40, 8] }] }).board.parts[0]
+  assert.ok(bolt.extent[0] > 8, '螺钉的头比杆粗，包围盒横向尺寸该是头径')
+})
+
+test('spec 和 dims[0] 打架时以 spec 为准，而且要说出来', () => {
+  // 回归：写 {spec:"M6", dims:[8,6,0]} 曾经得到「杆 ⌀8 + 头高 6」——
+  // 一个现实中不存在的混血件，检查器一句都不说，因为大径和头高各自都合法。
+  // 更糟的是 fasten 那一节按 dims[0] 判规格，于是这颗混血件会被当成 M8
+  // 去和 M8 的螺母配对，可画出来的头又是 M6 的。
+  const result = build({
+    parts: [{ id: 'b', shape: 'bolt', spec: 'M6', dims: [8, 6, 0], at: [0, 0, 0] }],
+  })
+  const bolt = result.board.parts[0]
+  const standard = metricDimsOf('bolt', 6)
+  assert.equal(bolt.dims[0], 6, 'spec 说 M6，大径就得是 6')
+  assert.equal(bolt.dims[2], standard.headHeight, '头高也该是 M6 的，不能留着 M8 那档')
+  assert.ok(
+    result.warnings.some((line) => /M6/.test(line) && /8/.test(line)),
+    `得说清「spec 是 M6、dims[0] 是 8」这件事：${result.warnings.join(' / ')}`,
+  )
+
+  // 反面对照：两个数一致时不该多嘴。
+  const clean = build({ parts: [{ id: 'b', shape: 'bolt', spec: 'M6', dims: [6, 6, 0], at: [0, 0, 0] }] })
+  assert.ok(
+    !clean.warnings.some((line) => /各说各的/.test(line)),
+    `spec 和 dims 一致时不该报冲突：${clean.warnings.join(' / ')}`,
+  )
+})
+
 // ---------------------------------------------------------------------------
 // 常用机构：斜齿轮 / 人字齿轮 / 锥齿轮 / 轴套 / 螺孔
 // ---------------------------------------------------------------------------

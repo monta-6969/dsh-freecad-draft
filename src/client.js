@@ -2953,6 +2953,12 @@ window.__ModuleLoader__.load({
       yoke: { dims: 3, defaults: [40, 50, 12], mech: '叉架' },
       // 角码 / L 形支架：两个板面互成直角，装配里最常见的那种连接件。
       bracket: { dims: 3, defaults: [30, 30, 4], mech: '角码' },
+      // 圆柱销 / 定位销：光杆，没有头也没有螺纹，直径就是公称。
+      //
+      // 为什么它不能并进 bolt：bolt 的 dims 是 [大径, 杆长, 头高]，销只有 [直径, 长度]，
+      // 而且 fasten 那一整套检查（螺纹配孔、配螺母垫圈）对销完全不适用——
+      // 把销塞进 bolt 会让检查器去查一颗没有螺纹的东西拧不拧得住。
+      pin: { dims: 2, defaults: [8, 40], axial: true, mech: '圆柱销' },
       // 外部网格：从 STL / OBJ / GLB / 3MF 读进来的东西。
       //
       // 它和别的形状不是一类：别的形状由 dims 决定外形，这一件的外形在 `mesh` 里，
@@ -3299,6 +3305,8 @@ window.__ModuleLoader__.load({
     const MORPH_FLAT = ['rack', 'link']
     /** 管类（轴套/衬套）：圆柱给个内孔就成管。 */
     const MORPH_TUBE = ['sleeve']
+    /** 紧固件与结构件：从「方料/圆柱」升格，且默认尺寸来自标准而非 dims。 */
+    const MORPH_PART = ['bolt', 'nut', 'washer', 'yoke', 'bracket', 'pin']
     const MORPH_MAP = [
       ['齿轮箱|齿轮座|齿轮盖|减速箱|轴承座|轴承盖|轴承架|弹簧座|凸轮轴|蜗杆轴|丝杠螺母|连杆销|齿条座', ''],
       ['人字齿轮|人字齿|herringbone', 'herringbone'],
@@ -3317,6 +3325,28 @@ window.__ModuleLoader__.load({
       ['轴承', 'bearing'],
       ['轴套|衬套|套筒|铜套|导向套|bushing|sleeve', 'sleeve'],
       ['连杆|摆杆|摇杆', 'link'],
+      // ---- 紧固件与结构件 -----------------------------------------------------
+      //
+      // 这一段以前是**没有的**，而它正是「完整装配点位」那条目标最容易卡住的地方：
+      // 用户写「侧板螺钉」，没人告诉他还得知道 shape 得叫 `bolt`，于是他写了
+      // `cylinder`——几何上看着像颗螺钉，装配意义上却是根光轴。后果是
+      // 整套紧固件检查（fasten / 螺钉配孔 / 螺母规格）**从来没被真跑过**：
+      // 实测那块 164 件的板子上，5 颗「螺钉」全是 cylinder，tap 是 0，fasten 是 0。
+      //
+      // ⚠ 顺序要紧：这些词必须排在「轴承」「轴套」之后，否则「轴承座螺钉」会先
+      // 命中「轴承」变成 bearing。同时上面那条空规则（齿轮箱/轴承座…）必须仍在最前，
+      // 它是用来**挡住**这些壳体不被误当成机构件的。
+      //
+      // ⚠ 「销」单独一条而不是并到螺钉里：销没有头、没有螺纹，标准尺寸也不一样
+      // （直径就是公称，长度是用户给的）。混进 bolt 会让 fasten 去查一颗没有螺纹的销。
+      ['垫圈|平垫|弹垫|弹簧垫圈|washer', 'washer'],
+      ['螺母|螺帽|nut', 'nut'],
+      ['螺柱|螺栓|螺钉|螺丝|bolt|screw', 'bolt'],
+      // 销：光杆，没有头也没有螺纹。复合词「连杆销」「销轴」都算，靠上面那条
+      // 空规则挡住「连杆销」这种其实属于连杆的写法。
+      ['销|pin', 'pin'],
+      ['叉架|叉座|轴承叉|拨叉|yoke', 'yoke'],
+      ['角码|角件|角铁|L形支架|支架|bracket', 'bracket'],
     ]
     
     /** 从 label / desc 里读出「这是什么东西」。读不出返回 ''。 */
@@ -3338,6 +3368,11 @@ window.__ModuleLoader__.load({
       if (MORPH_ROUND.includes(to)) return ['cylinder', 'rod', 'capsule', 'sleeve', ''].includes(from)
       if (MORPH_FLAT.includes(to)) return ['box', 'plate', ''].includes(from)
       if (MORPH_TUBE.includes(to)) return ['cylinder', 'rod', 'capsule', ''].includes(from)
+      // 紧固件与结构件：来料只有「方料」和「圆柱」两种，销只从圆柱来。
+      if (MORPH_PART.includes(to)) {
+        if (to === 'pin') return ['cylinder', 'rod', 'capsule', ''].includes(from)
+        return ['box', 'plate', 'cylinder', 'rod', 'capsule', 'sleeve', ''].includes(from)
+      }
       return false
     }
     
@@ -3477,6 +3512,9 @@ window.__ModuleLoader__.load({
         case 'bracket':
           // L 形：长 d[0]、宽 d[1]、板厚 d[2] 挤出，所以厚度方向是 d[2]。
           return [dims[0], dims[1], dims[2]]
+        case 'pin':
+          // 光杆：直径 d[0]、长 d[1]。没有头，所以包围盒就是个圆柱。
+          return [dims[0], dims[0], dims[1]]
         case 'mesh':
           // 包围盒由 normalize 从网格本身量出来；这里只兜住「还没量过」的场合。
           return [dims[0], dims[1], dims[2]]
@@ -4026,10 +4064,32 @@ window.__ModuleLoader__.load({
         if (fastener && shape === 'bolt') {
           // 螺栓的杆长必须用户给（它取决于夹紧厚度），所以只补「大径」和「头高」。
           const filled = Array.isArray(raw.dims) ? raw.dims.slice() : []
+          // ⚠ spec 和 dims[0] 打架时，**spec 说了算**，而且要报出来。
+          //
+          // 这里踩过一个坑：写 {spec:"M6", dims:[8,6,0]} 得到的是
+          // 杆 ⌀8（M8）+ 头高 6（M6 的值）——一个现实中不存在的混血件，
+          // 而检查器一句都不说，因为「大径」和「头高」各自都是合法数字。
+          // 后果比报错严重：fasten 那一整节按 dims[0] 判规格，于是这颗
+          // 「M8 的杆 + M6 的头」会被当成 M8 去和 M8 的螺母配对，
+          // 可它画出来的头又是 M6 的，两种判断各自自洽、互相打脸。
+          const mentioned = raw.spec === undefined ? raw.metric : raw.spec
+          const explicitSize = finiteNumber(filled[0]) && filled[0] > 0 ? filled[0] : 0
+          if (explicitSize > 0 && Math.abs(explicitSize - fastener.dia) > 0.01) {
+            warnings.push(
+              `${field}：spec 写的是 ${mentioned}（大径 ⌀${round2(fastener.dia)}），`
+              + `dims[0] 却是 ⌀${round2(explicitSize)}——按 spec 为准改成 ⌀${round2(fastener.dia)}。`
+              + `要 M${round2(explicitSize)} 就写 spec:"M${round2(explicitSize)}"，别让两个数各说各的`,
+            )
+            filled[0] = fastener.dia
+          }
           if (!finiteNumber(filled[0]) || filled[0] <= 0) filled[0] = fastener.dia
           if (!finiteNumber(filled[2]) || filled[2] <= 0) filled[2] = fastener.headHeight
+          // 头高也用**最终定下来的**大径去查标准，而不是 spec 里那个——
+          // 两者现在一致了，但万一以后有别的分支改了 filled[0]，这里也不会悄悄地错开。
+          const headHeight = metricDimsOf('bolt', filled[0])
+          if (headHeight) filled[2] = headHeight.headHeight
           if (finiteNumber(filled[0]) && finiteNumber(filled[2])) {
-            warnings.push(`${field}：按 ${raw.spec || raw.metric} 补成 M${round2(filled[0])}，头⌀${fastener.head}×${round2(filled[2])}（头径由 ISO 4762 定，不再按 1.5d 估）`)
+            warnings.push(`${field}：按 ${raw.spec || raw.metric} 补成 M${round2(filled[0])}，头⌀${boltHeadDia(filled[0])}×${round2(filled[2])}（头径由 ISO 4762 定，不再按 1.5d 估）`)
           }
           raw.dims = filled
         } else if (fastener && Array.isArray(fastener.dims)) {
@@ -9387,6 +9447,9 @@ window.__ModuleLoader__.load({
           return yokeMesh(dims[0], dims[1], dims[2], part.hole)
         case 'bracket':
           return bracketMesh(dims[0], dims[1], dims[2])
+        case 'pin':
+          // 圆柱销就是一根光杆 —— 和 cylinder 同一套画法，只是语义不同。
+          return cylinderMesh(dims[0], dims[1], part.hole)
         default:
           return boxMesh(40, 40, 40, [])
       }
@@ -11425,6 +11488,9 @@ window.__ModuleLoader__.load({
             [],
           )
         }
+        case 'pin':
+          // 光杆圆柱：π r² L。销没有头，比螺栓简单。
+          return ringVolume(d[0], part.hole > 0 ? part.hole : 0, d[1])
         default:
           // 认不出的形状：退回包围盒。至少是个上界，不会算出 0。
           return d[0] * (d[1] || d[0]) * (d[2] || d[1])
@@ -13328,6 +13394,9 @@ window.__ModuleLoader__.load({
           return `宽${round(d[0])} 高${round(d[1])} 厚${round(d[2])}`
         case 'bracket':
           return `长${round(d[0])} 宽${round(d[1])} 板厚${round(d[2])}`
+        case 'pin':
+          // 销没有头也没有螺纹，只有直径和长度 —— 别套螺钉那套「M×长 头⌀」。
+          return `⌀${round(d[0])}×${round(d[1])} 销`
         default:
           return d.map(round).join('×')
       }
