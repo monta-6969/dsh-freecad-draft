@@ -3193,6 +3193,65 @@ window.__ModuleLoader__.load({
         })
       }
     
+      // ---- 传动链断在这儿 -----------------------------------------------------
+      //
+      // 上面那条只看「认出来了但摆错了」。还有一种更安静的断：**什么都没认出来**。
+      // 电机转、四个刀轮一动不动，而检查器一条错都不报——因为每一件单独看都摆得
+      // 规规矩矩。实测那块板子正是如此：四条带把动力送到电机那一边，四个分动轮
+      // 套在四根蜗杆上，可**这两组之间没有任何一件东西接起来**。
+      // 画面上的表现是「电机在转、刀盘不转」，文字上一个字都没有。
+      //
+      // 按**连通块**报，不按「离谁最近」：最近邻会给出一对几何上毫无关系的零件
+      // （实测把 ⌀44 的带轮和 55mm 外的分动轮配成一对），照着提示补一条带只会更乱。
+      // 一块板上有几组就该报几条，不是每个件报一条。
+      const driveSeeds = new Set(drive.seeds || [])
+      if (driveSeeds.size) {
+        // 主动件的名字：seeds 里第一个写了 spin 的那件。驱动链从它长出去。
+        const seedPart = parts.find((part) => driveSeeds.has(part.id))
+        const seedName = seedPart ? labelOf(seedPart) : '主动件'
+        const spinEdges = rotationLinksOf(board)
+        const parentOf = new Map()
+        const findRoot = (id) => {
+          let root = id
+          while (parentOf.has(root) && parentOf.get(root) !== root) root = parentOf.get(root)
+          return root
+        }
+        const join = (x, y) => {
+          if (!parentOf.has(x)) parentOf.set(x, x)
+          if (!parentOf.has(y)) parentOf.set(y, y)
+          const a = findRoot(x)
+          const b = findRoot(y)
+          if (a !== b) parentOf.set(a, b)
+        }
+        for (const part of parts) if (!parentOf.has(part.id)) parentOf.set(part.id, part.id)
+        for (const edge of spinEdges) join(edge.a, edge.b)
+    
+        const rootOfSeed = new Set([...driveSeeds].map((id) => findRoot(id)))
+        const groups = new Map()
+        for (const part of parts) {
+          if (part.hidden) continue
+          if (!SPIN_SHAPES.includes(part.shape)) continue
+          const root = findRoot(part.id)
+          if (rootOfSeed.has(root)) continue
+          if (!groups.has(root)) groups.set(root, [])
+          groups.get(root).push(part)
+        }
+        for (const members of groups.values()) {
+          // 只有「真该转的」才值得报：单独一颗垫圈没接上不是设计问题。
+          const named = members.filter((part) => Array.isArray(part.at) && roundOf(part))
+          if (!named.length) continue
+          const names = named.slice(0, 4).map((part) => labelOf(part)).join('、')
+          const more = named.length > 4 ? ` 等 ${named.length} 件` : ''
+          issues.push({
+            code: 'drive',
+            level: 'warn',
+            parts: named.map((part) => part.id),
+            message: `${names}${more} 这一组跟主动件（${seedName}）之间没有任何传动副，电机转它们不转`,
+            hint: '两组之间缺一条带/链或一根同轴的轴：links 里补一条，或者把某个带轮和某个分动轮摆到同轴/同一中心距上',
+          })
+        }
+      }
+    
       // ---- 紧固件对位：螺丝孔有没有对应的螺丝 --------------------------------
       //
       // 「完整的装配点位」不只是把螺孔画出来。画了 M6 的孔却一颗 M6 都没拧上去，

@@ -5931,3 +5931,48 @@ test('转速：平行的两根独立轴不会被连起来', () => {
   assert.equal(spins.has('b1'), false, '平行的两根独立轴不该互相带动')
 })
 }
+
+// ---- 传动链断点 ----------------------------------------
+{
+test('传动链断开：两组之间没有任何传动副时要报出来', () => {
+  // 回归：电机转、刀轮一动不动，而检查器一条错都不报——每一件单独看都摆得对。
+  // 实测那块板子上，带轮组和蜗杆组之间确实什么都没有，画面上就是「电机在转、
+  // 刀盘不转」，文字上一个字都没有。
+  const board = build({
+    parts: [
+      { id: 'motor', shape: 'cylinder', dims: [40, 60], at: [0, 0, 0], spin: 1500 },
+      { id: 'pul', shape: 'pulley', dims: [60, 20], at: [40, 0, 0] },
+      // 隔得很远、看得见但没接上的另一组
+      { id: 'wheel', shape: 'gear', dims: [80, 14], teeth: 40, at: [0, 200, 0] },
+    ],
+  }).board
+  const issues = inspectBoard(board).issues.filter((issue) => issue.code === 'drive')
+  assert.ok(issues.length >= 1, '断链必须报出来，不能一声不吭')
+  assert.match(issues.map((issue) => issue.message).join(' '), /没有任何传动副/)
+  assert.match(issues.map((issue) => issue.message).join(' '), /电机转它们不转/)
+})
+
+test('传动链断开：接上了就不报', () => {
+  // 对照组。只有「确实断了」才报，别把正常的传动链也标红。
+  const board = build({
+    parts: [
+      { id: 'worm', shape: 'worm', dims: [14, 180], at: [0, 0, 0], rot: [0, 90, 0], spin: 1500 },
+      { id: 'wheel', shape: 'gear', dims: [50, 12], teeth: 50, at: [0, 0, 32], rot: [90, 0, 0] },
+    ],
+  }).board
+  const issues = inspectBoard(board).issues.filter((issue) => issue.code === 'drive')
+  assert.equal(issues.length, 0, `接上的链不该报断：${issues.map((i) => i.message).join('；')}`)
+})
+
+test('传动链断开：没有一个件写了 spin 时一条都不报', () => {
+  // 没给主动件就没法谈「该转却没转」——全板都不转是正常的，不是错。
+  const board = build({
+    parts: [
+      { id: 'pul', shape: 'pulley', dims: [60, 20], at: [40, 0, 0] },
+      { id: 'wheel', shape: 'gear', dims: [80, 14], teeth: 40, at: [0, 200, 0] },
+    ],
+  }).board
+  const issues = inspectBoard(board).issues.filter((issue) => issue.code === 'drive')
+  assert.equal(issues.length, 0, '没写 spin 的时候不该报断链')
+})
+}
