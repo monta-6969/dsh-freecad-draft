@@ -8750,6 +8750,90 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     const moved = Math.hypot(nextAt[0] - 0, nextAt[1] - 62, nextAt[2] - 69)
     assert.ok(Math.abs(moved - 7) < 0.01, '该只挪 7mm，实际挪了 ' + moved.toFixed(3) + 'mm')
   })
+
+  test('蜗杆只和蜗轮成副，不和锥齿轮成副', () => {
+    // 回归：真板子上蜗杆 p68 认出了**两条**蜗杆副——
+    //   p68 ↔ p64（上蜗轮）：公垂线距离 32.00，want 7+25=32，分毫不差
+    //   p68 ↔ p49（上刀锥齿盘）：距离 25.00，want 7+20=27，差 2.0，在 2.7 容差内
+    //
+    // 两个都成副，可 p49 真正啮合的是角锥齿轮 p50（两轴相交、节锥相切），
+    // 跟蜗杆毫无关系。锥齿轮是相交轴传动，蜗杆是交错轴传动，几何判据分不开。
+    //
+    // 一条假边的代价：spinsOf 顺着它推转速，把锥齿盘算成「被蜗杆带动的件」。
+    const result = normalize({
+      parts: [
+        { id: 'w', label: '蜗杆', shape: 'worm', dims: [14, 180], at: [30, 62, 44], rot: [0, 90, 0] },
+        { id: 'wheel', label: '蜗轮', shape: 'gear', dims: [50, 12], teeth: 50, at: [0, 62, 76], rot: [90, 0, 0] },
+        // 锥齿盘：摆在一个「和蜗杆垂直、距离落在容差内」的位置上——
+        // 正是真板子上那个位置（距离 25，want 27）。
+        { id: 'bev', label: '刀锥齿盘', shape: 'bevel', dims: [40, 6.4], teeth: 24, hole: 15, at: [0, -52.2, 69], rot: [90, 0, 0] },
+      ],
+      links: [],
+    })
+    const board = result.board
+    const worms = mechsOf(board).filter((mech) => mech.kind === 'worm')
+    assert.equal(worms.length, 1, `只该有一条蜗杆副，实际 ${worms.length} 条：` + worms.map((m) => `${m.a}-${m.b}`).join(', '))
+    assert.equal(worms[0].b, 'wheel', '蜗杆副的另一端必须是蜗轮，不是锥齿轮')
+
+    // 反面对照：没有那条 bevel 排除时，锥齿盘**确实**落在容差里。
+    // 这一组证明上面的断言不是「怎么都不会成副」——把锥齿盘换成蜗轮摆法，就该成副。
+    const control = normalize({
+      parts: [
+        { id: 'w', label: '蜗杆', shape: 'worm', dims: [14, 180], at: [30, 62, 44], rot: [0, 90, 0] },
+        { id: 'bevAsGear', label: '真蜗轮', shape: 'gear', dims: [40, 6.4], teeth: 24, at: [0, -52.2, 69], rot: [90, 0, 0] },
+      ],
+      links: [],
+    })
+    assert.equal(
+      mechsOf(control.board).filter((mech) => mech.kind === 'worm').length,
+      1,
+      '同样位置换成 gear 就该成副——否则说明这条测试根本没走到判据里',
+    )
+  })
+
+  test('带/链必须绕在能转的轮上，不能连轴承座', () => {
+    // 回归：真板子上 8 条 belt 里有 4 条连的是 bearing——
+    // 「上蜗杆座 前 → 前蜗杆座 前」，四个**固定在机架上的轴承座**。
+    // 它们在几何上完全合法（同轴、并排、中心距 107.5mm 远大于半径差 0），
+    // 于是一条都不报；可轴承座焊在机架上，它不转，皮带绕不上去。
+    // 后果是 spinsOf 顺着这 4 条边把轴承座算成「被带动的回转件」。
+    const result = normalize({
+      parts: [
+        { id: 'brgA', label: '轴承座 A', shape: 'bearing', dims: [30, 14, 10], at: [-55, 62, 44], rot: [0, 90, 0] },
+        { id: 'brgB', label: '轴承座 B', shape: 'bearing', dims: [30, 14, 10], at: [55, 62, 44], rot: [0, 90, 0] },
+      ],
+      links: [{ a: 'brgA', b: 'brgB', kind: 'belt', mech: true }],
+    })
+    const bad = inspectBoard(result.board).issues.filter((issue) => issue.code === 'fit' && /绕不上去/.test(issue.message))
+    assert.equal(bad.length, 1, `轴承座挂带必须报出来：${inspectBoard(result.board).issues.map((i) => i.code + ':' + i.message).join(' / ')}`)
+    assert.match(bad[0].message, /轴承/, '要指名它是个轴承（不能转）')
+    // 件名带着工位前缀（「前蜗杆座 前」），提示里得能认出是哪一件——
+    // 用 label 而不是 id 是给用户看的，所以两处都要能对上。
+    assert.match(bad[0].message + bad[0].hint, /brgA|brgB|轴承座/, '要指名是哪一件')
+
+    // 正面对照：两个真正的带轮挂同一条带，一条都不该报。
+    const good = normalize({
+      parts: [
+        { id: 'p1', label: '带轮 1', shape: 'pulley', dims: [44, 16], at: [-55, 62, 44], rot: [0, 90, 0] },
+        { id: 'p2', label: '带轮 2', shape: 'pulley', dims: [44, 16], at: [55, 62, 44], rot: [0, 90, 0] },
+      ],
+      links: [{ a: 'p1', b: 'p2', kind: 'belt', mech: true }],
+    })
+    const noisy = inspectBoard(good.board).issues.filter((issue) => /绕不上去/.test(issue.message))
+    assert.equal(noisy.length, 0, `真带轮不该报：${noisy.map((i) => i.message).join(' / ')}`)
+
+    // 一端转一端不转，也要报——只查一端会漏掉这种。
+    const half = normalize({
+      parts: [
+        { id: 'pul', label: '带轮', shape: 'pulley', dims: [44, 16], at: [-55, 62, 44], rot: [0, 90, 0] },
+        { id: 'brg', label: '轴承座', shape: 'bearing', dims: [30, 14, 10], at: [55, 62, 44], rot: [0, 90, 0] },
+      ],
+      links: [{ a: 'pul', b: 'brg', kind: 'belt', mech: true }],
+    })
+    const halfBad = inspectBoard(half.board).issues.filter((issue) => /绕不上去/.test(issue.message))
+    assert.equal(halfBad.length, 1, '一端是轴承座就得报，不能只看一端')
+    assert.match(halfBad[0].message, /轴承座/, '点名那头不转的')
+  })
 }
 
 // ---------------------------------------------------------------------------
