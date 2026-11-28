@@ -885,9 +885,76 @@ NONE（无曲面）                0      ← 修之前是 56832
 
 `BRepCheck_Analyzer` 逐个校验 **384 个实体，0 个无效**；164 件、164 个装配子件。
 
-**仍未验证的**：这份新的 BREP STEP 还没有在 SolidWorks 里实际打开过。
-OCP 的判定（面有曲面、实体合法、体积为正）是必要条件，不是充分条件。
-下一次开 SW 时应当先拿 `brep-big.step` 试，别再拿旧的面片文件试。
+**2026-11-28 晚：用 SolidWorks 自己验了一遍，装配树和几何都对。**
+
+用 C# 走 COM（`Marshal.GetActiveObject` + `InvokeMember`）读到正在运行的 SW 实例：
+
+```
+component count: 4
+  brep-small.step-1                 bodies=0     ← 装配根，正常
+  brep-small.step-1/p1 底板.step-1   bodies=1     ← 3 个实体
+  brep-small.step-1/p3 轴.step-1     bodies=1
+  brep-small.step-1/p2 柱.step-1     bodies=1
+total bodies across components: 3
+scale2: 2.94                                     ← 视图有内容，不是空视口
+```
+
+关键是 **`bodies=1` 而不是 `bodies=0`**：面片文件读进来是「图形实体」，
+`GetBodies2(swSolidBody, visibleOnly)` 数不到东西；现在每一件都是真实体。
+而且 SW 把导入结果落成了原生文件——`brep-small.step.SLDASM` 加三个
+`p1 底板.step.sldprt` / `p2 柱.step.sldprt` / `p3 轴.step.sldprt`，
+中文零件名完整保留。**这就是「导入成 SW 装配体」的定义**，不是图形实体。
+
+#### 这一路踩的通信坑（不是文件的问题，但会让人误判成文件的问题）
+
+1. **PowerShell 7 连不上 SW。** `Marshal.GetActiveObject` 在 .NET Core 里被移除了，
+   拿到的 RCW 一调用就报 `TYPE_E_ELEMENTNOTFOUND (0x8002802B)`。
+   这个错看起来像「SW 不支持 COM」，其实只是宿主不对。
+   换 VBScript 或 .NET Framework 的 C# 都能连上。
+
+2. **VBScript 调 `OpenDoc6` 必然报错。** 它的 `Errors` / `Warnings` 是
+   `Int32*` 的 byref 出参，VBS 晚绑定塞不进去，一律 `类型不匹配`。
+   要么用 C# 的 `ParameterModifier` 显式标记这两个参数，
+   要么别用 `OpenDoc6`。
+
+3. **`options=0`（非静默）会让 SW 崩溃。** 实测两次
+   `RPC 服务器不可用 (0x800706BA)`。非静默导入要弹对话框，
+   没有可交互的桌面时它就直接死了。要用 `options=1`。
+
+4. **`errors=0x200000 doc=null` 与文件无关，别拿它判断文件好坏。**
+   它是 [`swFileLoadError_e`](https://help.solidworks.com/2026/English/api/swconst/SolidWorks.Interop.swconst~SolidWorks.Interop.swconst.swFileLoadError_e.html)
+   里的「文档有非关键的自定义属性数据损坏」，属**非致命**。
+   实测三个完全不同的文件结果一模一样：
+
+   | 文件 | 来源 | OpenDoc6 结果 |
+   |---|---|---|
+   | `tiny.step` | 早先手动打开成功过的 | `0x200000`, `null` |
+   | `ocp-ref2.step` | OCP 自己导出的 | `0x200000`, `null` |
+   | `ab-brep.step` | 我们的 BREP | `0x200000`, `null` |
+
+   也就是说，**在本机的 COM 静默模式下，任何 STEP 都打不开**，
+   这跟文件内容一点关系都没有。曾经差点把这句读成「我们的文件被 SW 拒绝了」，
+   是拿对照文件一比才发现不对——**没有对照实验的"验证"就是在给自己的猜想找证据**。
+
+**还没做完的一步**：本机没能在一台「干净的、可交互的」SW 会话里从头重现一次导入。
+静默模式（`options=1`）对所有 STEP 都返回 `doc=null`、文件不进内存；
+非静默模式（`options=0`）直接崩。上面那份证据是在用户已经手动打开文件的会话里读到的，
+**可信**（它读的是 SW 自己的对象模型），但不是从零开始的可复现脚本。
+
+下次人工验的时候：**双击 `brep-big.step`（164 件那份）**，
+看装配树里是不是 164 个构件、每件带实体、视口里有那块机器。
+不要再用旧的面片文件验。
+
+仓库里留了 `tools/swcheck.cs`，下次不用再摸索这一遍：
+
+```
+csc /nologo /target:exe /out:swcheck.exe tools\swcheck.cs
+swcheck.exe                    # 读当前打开的文档
+swcheck.exe <step>             # 顺带静默打开
+```
+
+判据是 `GetBodies2(swSolidBody, visibleOnly)`，不是「看起来对」：
+面片读进来是图形实体，这里数到 0；真 BREP 数到 1。
 
 **这一段刻意写得不好看**，因为它曾经是真的没通。之前那版把「165 个顶层形状」
 当成结论写进 README，还配了「下一步该改结构」的行动建议——
