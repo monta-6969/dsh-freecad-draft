@@ -232,6 +232,18 @@ test('新增的紧固件与结构件都长成自己的样子，不是拿盒子�
       assert.ok(Math.min(...zs) < -20, '杆要往下伸')
       assert.ok(Math.max(...rs) > 5.5, `头该比杆粗（半径到 ${Math.max(...rs)}）`)
       assert.ok(Math.min(...rs) < 4.5, '杆要更细')
+
+      // 内六角：头的顶面上必须真有一个**六边形**的坑。
+      //
+      // 这条以前没有，于是 carveSocket 从来没挖过坑也没人发现：它在头被
+      // translateMesh 抬高 hh/2 **之后**才按 z = hh/2 找顶圈，一个点都找不到，
+      // 直接早退。⌀10 的螺钉顶视图是个正圆，代码注释却写着「内六角」。
+      // 判据只能看**坑底那一圈**：顶面外圈本来就是圆的，看它没用。
+      const topZ = Math.max(...zs)
+      const floor = p.verts.filter((v) => v[2] > topZ - 4.5 && v[2] < topZ - 0.5)
+      assert.ok(floor.length >= 6, `头里该有坑底的一圈点（实际 ${floor.length} 个）`)
+      const floorAngles = new Set(floor.map((v) => Math.atan2(v[1], v[0]).toFixed(2)))
+      assert.equal(floorAngles.size, 6, `坑底该是六边形（六个不同角度，实际 ${floorAngles.size}）`)
     }],
     ['nut', [13, 6.5], (p) => {
       // 六棱柱：**外圈**绕轴一圈只应有 6 个不同的角度。

@@ -4525,10 +4525,16 @@ function boltMesh(dia, length, headHeight, detail) {
   // 拧到底时 at 正好落在被连接件的表面上，位置好算。
   translateMesh(mesh, 0, 0, -shaft / 2)
   const head = cylinderMesh(headDia, hh, 0)
-  translateMesh(head, 0, 0, hh / 2)
   // 内六角：凹进去的一个六边形坑（原理模式下这一下最像真螺钉）。
+  //
+  // 必须在**平移之前**挖：carveSocket 是按「顶面落在 z = headHeight/2」找顶圈的，
+  // 而下面那行 translateMesh 会把头整体抬 hh/2（头要坐在杆顶上，z 从 −hh/2…+hh/2
+  // 变成 0…hh）。顺序反了的话顶圈在 z=hh，一个点都找不到，carveSocket 直接
+  // 早退返回——**坑根本没挖**，画出来是个光圆柱。
+  // 实测：⌀10 的螺钉顶视图是个正圆，注释却写着「内六角」。
   const socket = hexProfile(d * 0.27, 6).map(([x, y]) => [x, y])
   carveSocket(head, socket, hh)
+  translateMesh(head, 0, 0, hh / 2)
   // mergeMesh 返回的是新对象——直接 return，别再把旧的 mesh 丢掉头。
   return mergeMesh(mesh, head)
 }
