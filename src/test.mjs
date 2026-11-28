@@ -2803,6 +2803,20 @@ test('相交轴锥齿轮副按配合处理，交错/平行轴的锥齿对仍然�
     ],
   })
   assert.equal(inspectBoard(parallel.board).counts.clash, 1, '平行轴上的两个锥齿轮是真的撞了，必须报 clash')
+
+  // 反例三：两轴**确实**相交，可交点在 90mm 开外——早就出了两件自己的尺度。
+  //
+  // 这一组单独钉住「交点得在件自己附近」那条闸门（reach）。去掉它，
+  // 任何「延长线终会相交」的两件都会被当成啮合，那台机器就没人看得住了。
+  // ⚠ 数字是量出来的，不是编的：y=60 时 reachA=60 < 67 会走 fitlike（正例），
+  // y=90 时 reachA=90 > 67 而穿深仍有 28.3mm —— 正好卡在闸门两侧。
+  const farAway = build({
+    parts: [
+      { id: 'a', shape: 'bevel', dims: [40, 20], teeth: 24, hole: 10, at: [0, 0, 0], rot: [90, 0, 0] },
+      { id: 'b', shape: 'bevel', dims: [200, 20], teeth: 24, hole: 10, at: [0, 90, 0], rot: [0, 90, 0] },
+    ],
+  })
+  assert.equal(inspectBoard(farAway.board).counts.clash, 1, '轴交点在 90mm 开外，那不是这一对在啮合，必须报 clash')
 })
 
 test('回归：齿轮套在轴上却没给内孔，提示补孔而不是让挪位置', () => {
