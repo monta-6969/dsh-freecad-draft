@@ -8219,6 +8219,102 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
   })
 }
 
+
+// ---------------------------------------------------------------------------
+// 形状与名字对不上、以及「差多少」要能直接照着改
+// ---------------------------------------------------------------------------
+{
+  test('名字是齿轮、形状却是 cone：要报，因为它永远不会转', () => {
+    // 实测真板子：8 个锥齿轮全写成 shape:"cone"、dims:[40,27.3,6.4]。
+    // cone 不在 SPIN_SHAPES 里，于是这 8 件永远没有转速；又没有齿，
+    // 认不出相交轴传动；还没有内孔，连「该有个孔」都说不出口。
+    // 而检查器一句都没说——因为 cone 本身是个正常形状。
+    const board = build({
+      parts: [
+        { id: 'g', label: 'A 角锥齿轮', shape: 'cone', dims: [40, 27.3, 6.4], at: [0, 0, 0] },
+      ],
+      links: [],
+    }).board
+    const hit = inspectBoard(board).issues.filter((issue) => /cone/.test(issue.message))
+    assert.equal(hit.length, 1, '该报出来')
+    assert.match(hit[0].message, /永远不会转/)
+    assert.match(hit[0].hint, /bevel/)
+  })
+
+  test('名字不是齿轮的 cone 是正常件，不许报', () => {
+    // 真圆台是有的：导套、漏斗、排屑口。判据只能是件名——
+    // 试过用 dims 比值区分，实测不成立：同板上「入口导套」60/42=0.70，
+    // 「刀锥齿盘」40/27.3=0.68，两个比值几乎一样。
+    const board = build({
+      parts: [
+        { id: 'q1', label: '入口导套', shape: 'cone', dims: [60, 42, 36], at: [0, 0, 0] },
+        { id: 'q2', label: '排屑斗', shape: 'cone', dims: [180, 50, 60], at: [200, 0, 0] },
+      ],
+      links: [],
+    }).board
+    const hit = inspectBoard(board).issues.filter((issue) => /cone/.test(issue.message))
+    assert.equal(hit.length, 0, '真圆台不该报：' + hit.map((issue) => issue.message).join(' / '))
+  })
+
+  test('cone 已经写了 teeth 就不再嚷嚷——用户正往齿轮方向走', () => {
+    const board = build({
+      parts: [
+        { id: 'g', label: '锥齿轮', shape: 'cone', dims: [40, 27.3, 6.4], teeth: 24, at: [0, 0, 0] },
+      ],
+      links: [],
+    }).board
+    assert.equal(inspectBoard(board).issues.filter((issue) => /cone/.test(issue.message)).length, 0)
+  })
+
+  test('蜗杆副差 7mm：提示要给出能直接抄的坐标，而且抄完真的对', () => {
+    // 回归：off 是**带符号**的（distance − want = −7）。写成 want − off 会算成 39，
+    // 把「差 7mm」放大成「挪 39mm」——照着改蜗轮会被推出机架，
+    // 而提示里还带着看着很精确的坐标。
+    const result = normalize({
+      parts: [
+        { id: 'w', label: '蜗杆', shape: 'worm', dims: [14, 180], at: [30, 62, 44], rot: [0, 90, 0] },
+        { id: 'g', label: '蜗轮', shape: 'gear', dims: [50, 12], teeth: 50, at: [0, 62, 69], rot: [90, 0, 0] },
+      ],
+      links: [],
+    })
+    assert.equal(result.ok, true)
+    const board = result.board
+    const suspect = inspectBoard(board).issues.find((issue) => issue.code === 'mesh')
+    assert.ok(suspect, '该认出这是一对摆错的蜗杆副')
+    assert.match(suspect.message, /25.*32/, suspect.message)
+    // 提示里要出现「挪 7mm」和一个明确的 at 改法
+    assert.match(suspect.hint, /挪 7mm/, suspect.hint)
+    const m = suspect.hint.match(/改成 \[([-\d.,\s]+)\]/)
+    assert.ok(m, '提示要给出目标坐标：' + suspect.hint)
+    const nextAt = m[1].split(',').map((value) => Number(value.trim()))
+    assert.equal(nextAt.length, 3)
+    // 照着提示改完之后，中心距必须**真的是 32**——直接量几何，不看有没有报错。
+    //
+    // ⚠ 这里不能用「改完不再报 mesh」当断言。off 算错成 39 时，挪完中心距
+    // 是 25+39=64，远远离开 32，于是嫌疑判据（只在靠近目标时才认）不再触发，
+    // 一条 issue 都没有——**假通过**。所以必须自己量两轴之间的公垂线距离。
+    const toRad = (deg) => (deg * Math.PI) / 180
+    const axisOf = (rot) => {
+      const [rx, ry, rz] = rot.map(toRad)
+      const rotX = (p) => [p[0], p[1] * Math.cos(rx) - p[2] * Math.sin(rx), p[1] * Math.sin(rx) + p[2] * Math.cos(rx)]
+      const rotY = (p) => [p[0] * Math.cos(ry) + p[2] * Math.sin(ry), p[1], -p[0] * Math.sin(ry) + p[2] * Math.cos(ry)]
+      const rotZ = (p) => [p[0] * Math.cos(rz) - p[1] * Math.sin(rz), p[0] * Math.sin(rz) + p[1] * Math.cos(rz), p[2]]
+      return rotZ(rotY(rotX([0, 0, 1])))
+    }
+    const cross = (u, v) => [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+    const dot = (u, v) => u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+    const aW = axisOf([0, 90, 0])
+    const aG = axisOf([90, 0, 0])
+    const nrm = cross(aW, aG)
+    const nUnit = nrm.map((value) => value / Math.hypot(...nrm))
+    const dist = Math.abs(dot([nextAt[0] - 30, nextAt[1] - 62, nextAt[2] - 44], nUnit))
+    assert.ok(Math.abs(dist - 32) < 0.01, '照提示改完中心距该是 32，实际 ' + dist.toFixed(3) + '（提示给的坐标 ' + nextAt.join(',') + '）')
+    // 顺便确认它确实只挪了 7mm，不是被推出去老远
+    const moved = Math.hypot(nextAt[0] - 0, nextAt[1] - 62, nextAt[2] - 69)
+    assert.ok(Math.abs(moved - 7) < 0.01, '该只挪 7mm，实际挪了 ' + moved.toFixed(3) + 'mm')
+  })
+}
+
 // ---------------------------------------------------------------------------
 // 穿模归族：重复的搭配要说一次，而不是说 177 次
 // ---------------------------------------------------------------------------

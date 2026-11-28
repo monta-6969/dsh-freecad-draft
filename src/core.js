@@ -3827,6 +3827,46 @@ export function inspectBoard(board, options) {
     }
   }
 
+  // ---- 「锥齿轮」写成了 cone -----------------------------------------------
+  //
+  // 实测这块 164 件的板子：8 个锥齿轮全是 shape:"cone"、dims:[40,27.3,6.4]——
+  // 那是一个**实心圆台**，不是齿轮：没有齿、没有内孔、也没有分度圆。
+  // 于是三件事同时失效，而检查器一句都没说：
+  //
+  //   1. cone 不在 SPIN_SHAPES 里  → 这 8 件**永远没有转速**，动画里一动不动
+  //   2. 没有齿 → 认不出相交轴传动，4 条锥齿轮传动链在图上就是断的
+  //   3. 没有内孔 → 它们套在角轴上，本该报「缺内孔」，可 cone 是「实心圆台」，
+  //      连「该有个孔」这句话都说不出口
+  //
+  // 为什么以前不报：cone 是个**正常形状**（真正的圆台零件是有的，
+  // 导套、漏斗、排屑口都用它），所以不能一律把 cone 当错。
+  //
+  // ⚠ 判据只能是**件名**，不能看几何。
+  // 我先试过「dims 前两个数接近就是假圆台」，实测不成立：
+  // 同板上的「入口导套」是 60/42 = 0.70，「刀锥齿盘」是 40/27.3 = 0.68——
+  // 两个比值几乎一样，分不开真假圆台。几何上看它们都是同一个形状，
+  // 唯一的差别是**用户说它是齿轮**。
+  //
+  // 所以这条检查只说一件事：你写了「齿轮」，几何却是圆台。
+  // 名字里带齿、形状是 cone、又**没有 teeth**——三条同时成立才报。
+  // 有 teeth 说明用户已经在往齿轮方向走了，那就不该再嚷嚷。
+  const GEAR_WORD = /齿轮|锥齿|伞齿|角齿|齿盘|齿圈|bevel|gear/i
+  for (const part of parts) {
+    if (part.hidden || part.shape !== 'cone') continue
+    if (!GEAR_WORD.test(part.label || '')) continue
+    if (part.teeth > 0) continue
+    const dims = Array.isArray(part.dims) ? part.dims : []
+    issues.push({
+      code: 'fit',
+      level: 'warn',
+      parts: [part.id],
+      message: `${labelOf(part)} 名字是齿轮，形状却是 cone（实心圆台 ${dims.map(round2).join('×')}）——没有齿、没有内孔，也永远不会转`,
+      hint: `改成 shape:"bevel" 并给 teeth 和 hole（cone 是给真正的圆台件的：导套、漏斗、排屑口）。`
+        + `dims 也要照 bevel 的写法改成 [分度圆直径, 齿宽]，现在这三个数是 cone 的 [底径,顶径,高]`,
+    })
+  }
+
+
   // ---- 角度 ---------------------------------------------------------------
   for (const part of parts) {
     if (part.hidden || part.oblique === true) continue
@@ -3951,12 +3991,30 @@ export function inspectBoard(board, options) {
         // 这里漏了——两个地方算同一个东西，就该只有一个实现。
         const off = commonPerpendicular(worm, wheel, WA.axis, WB.axis)
         if (off !== null && Math.abs(off - want) > Math.max(2, want * MESH_GAP_TOL)) {
+          // 「差 7mm」还不够——用户要的是**往哪儿挪多少**。
+          //
+          // 中心距就是两轴之间那根公垂线的长度，所以要调的位移也在那根线上：
+          // 把蜗轮沿公垂线往外挪 |want − off|，中心距就正好等于分度圆半径和。
+          //
+          // 光说「差 -7」很容易被理解成「蜗杆往外挪 7」——那会把蜗杆从
+          // 轴承座和蜗杆肋里拔出来（真板子上那两处是装好的）。
+          // 挪**蜗轮**才是对的那一头：它套在刀轴上，沿公垂线平移 7mm 只是
+          // 在轴上换个位置，不动任何配合。所以提示里连方向一起给出来。
+          const deltaW = want - off
+          const nW = crossNorm(WA.axis, WB.axis)
+          let directionW = ''
+          if (nW && Math.abs(deltaW) > 1e-9) {
+            const dW = [wheel.at[0] - worm.at[0], wheel.at[1] - worm.at[1], wheel.at[2] - worm.at[2]]
+            const signW = dot3(dW, nW) >= 0 ? 1 : -1
+            const stepW = [0, 1, 2].map((axis) => round2(nW[axis] * signW * deltaW))
+            directionW = `，把 ${wheel.id} 沿公垂线挪 [${stepW.join(',')}]（中心距 ${round2(off)} → ${round2(want)}）`
+          }
           issues.push({
             code: 'fit',
             level: 'warn',
             parts: [mech.a, mech.b],
-            message: `蜗轮蜗杆 ${labelOf(worm)}×${labelOf(wheel)} 的中心距 ${round2(off)} ≠ 分度圆半径和 ${round2(want)}`,
-            hint: '中心距要等于蜗杆和蜗轮的分度圆半径之和，否则一个悬空一个插进去',
+            message: `蜗轮蜗杆 ${labelOf(worm)}×${labelOf(wheel)} 的中心距 ${round2(off)} ≠ 分度圆半径和 ${round2(want)}（差 ${round2(deltaW)}）`,
+            hint: `中心距要等于蜗杆和蜗轮的分度圆半径之和，否则一个悬空一个插进去${directionW}`,
           })
         }
       }
@@ -4158,14 +4216,56 @@ export function inspectBoard(board, options) {
   // 「看着是蜗杆副、中心距却不对」比「什么都不是」严重：它一定是个摆错的零件，
   // 而且因为摆错，整条链在这一点断开——电机转，后面全不动。
   for (const suspect of inferDrive(board).suspects || []) {
+    // 「沿公垂线挪 7mm」听着像指令，其实还差最关键的一半：**往哪边**。
+    // 公垂线是一条直线，两个方向都能让中心距变大 7mm，挪反了就是把两个轮子
+    // 从「咬不上」变成「撞进去」。真板子上 4 对蜗杆副全部差 -7mm，
+    // 而四对的方向各不相同（看上/前/下/后怎么摆）——只说「挪 7mm」
+    // 等于让模型自己再做一遍向量运算，那正是这个插件要消灭的事。
+    //
+    // 所以这里直接把**位移向量**算出来。公垂线方向取「蜗杆指向蜗轮」的那一侧，
+    // 这样向量本身带着符号，模型照着加到 at 上就是对的。
+    // 挪谁也有讲究：挪从动轮（第 2 件）——它通常套在轴上，沿公垂线平移不破坏配合；
+    // 挪主动件（蜗杆）会把它从轴承座和肋板里拔出来。
+    const target = parts.find((part) => part.id === suspect.parts[1])
+    let move = null
+    if (target && Array.isArray(target.at) && suspect.axisA && suspect.axisB) {
+      const n = crossNorm(suspect.axisA, suspect.axisB)
+      const from = parts.find((part) => part.id === suspect.parts[0])
+      if (n && from && Array.isArray(from.at)) {
+        const delta = [
+          target.at[0] - from.at[0],
+          target.at[1] - from.at[1],
+          target.at[2] - from.at[2],
+        ]
+        const sign = dot3(delta, n) >= 0 ? 1 : -1
+        // ⚠ `off` 是**带符号**的（distance − want），不是「差多少」的绝对值。
+        // 所以沿公垂线要走的是 `-off`，不是 `want - off`。
+        // 这里写成 want - off 的后果很具体：真板子上 off = −7、want = 32，
+        // want − off 算成 39——把「差 7mm」放大成「挪 39mm」，
+        // 照着改的话蜗轮会被推到机架外面去，而提示看上去还带着精确的坐标。
+        //
+        // 更糟的是**测试也可能抓不到**：挪 39mm 会把中心距推到 32mm 以外，
+        // 于是嫌疑判据（只在靠近 32 时才认）失效、这条错**根本不再被报出来**，
+        // 一个「没有 issue」的假通过。所以断言必须验证**真实几何**，
+        // 不能只断言「没有 issue」。
+        const step = -suspect.off * sign
+        move = [0, 1, 2].map((axis) => round2(n[axis] * step))
+      }
+    }
     issues.push({
       code: 'mesh',
       level: 'error',
       parts: suspect.parts,
       message: suspect.message,
-      hint: `把 ${suspect.parts[1]} 沿两轴公垂线挪 ${round2(Math.abs(suspect.off))}mm，写到中心距 ${suspect.want}mm；差这一点点，链就是断的`,
+      hint: move
+        ? `把 ${suspect.parts[1]} 沿两轴公垂线挪 ${round2(Math.abs(suspect.off))}mm：`
+          + `at 从 ${JSON.stringify(target.at.map(round2))} 改成 `
+          + `${JSON.stringify(target.at.map((value, axis) => round2(value + move[axis])))}（中心距就到 ${round2(suspect.want)}mm）`
+          + `。挪从动轮不破坏它和轴的配合；挪主动件会把它从轴承座里拔出来`
+        : `把 ${suspect.parts[1]} 沿两轴公垂线挪 ${round2(Math.abs(suspect.off))}mm，写到中心距 ${suspect.want}mm；差这一点点，链就是断的`,
     })
   }
+
 
   // ---- 传动链断在这儿 -----------------------------------------------------
   //
@@ -7700,6 +7800,10 @@ export function inferDrive(board) {
       distance: round2(candidate.distance),
       want: round2(candidate.want),
       off: round2(candidate.off),
+      // 两轴方向一起带出去：调用方要算「往哪边挪多少」，而那要解公垂线方向。
+      // 不带的话调用方只能自己再算一遍 axisOfPart —— 同一个量算两遍必然分叉。
+      axisA: axisOfPart(worm),
+      axisB: axisOfPart(wheel),
       message: `${labelOf(worm)}×${labelOf(wheel)} 看着是蜗杆副，但公垂线距离 ${round2(candidate.distance)} ≠ 分度圆半径和 ${round2(candidate.want)}（差 ${round2(candidate.off)}mm）`,
     })
   }
