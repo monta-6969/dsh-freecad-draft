@@ -12617,6 +12617,9 @@ window.__ModuleLoader__.load({
 .draftb-head { display:flex; align-items:center; gap:6px; padding:8px 10px 0; flex:0 0 auto; }
 .draftb-title { font-weight:600; font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:42%; }
 .draftb-sub { color:var(--dsw-alias-label-secondary); font-size:11px; white-space:nowrap; }
+/* 复制路径失败时把路径摆出来：绝对路径可以很长，不能让它把顶栏撑爆。
+   截断 + 省略号比换行好——换行会把工具栏挤成两行，截断至少还能点开 title 看全。 */
+.draftb-pathnote { max-width:16em; overflow:hidden; text-overflow:ellipsis; direction:rtl; text-align:left; user-select:all; cursor:text; }
 .draftb-pill { border:1px solid var(--dsw-alias-border-l1); border-radius:999px; padding:0 7px; font-size:10px; line-height:16px; color:var(--dsw-alias-label-secondary); white-space:nowrap; }
 .draftb-pill[data-lvl="1"] { border-color:color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, transparent); color:var(--dsw-alias-label-primary); }
 .draftb-pill[data-lvl="2"] { border-color:var(--dsw-alias-brand-primary); background:color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, transparent); color:var(--dsw-alias-label-primary); }
@@ -13529,6 +13532,51 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /**
+     * 复制一段文字到剪贴板。
+     *
+     * 为什么不能只写 `navigator.clipboard.writeText`：那个 API 有两个前提——
+     * **安全上下文**（https 或 localhost）和**用户手势**。DSH 的右栏未必是 https，
+     * 而且在 `await` 之后手势就过期了。只写这一条的话，在某些环境里点一下毫无反应，
+     * 没有任何提示，用户只会以为按钮坏了。
+     *
+     * 所以退到 `execCommand('copy')`：老、丑，但几乎哪儿都能用。
+     * 两条都失败就把文字**选中**显示出来，让用户自己 Ctrl+C —— 复制不成至少能把东西拿走。
+     *
+     * 返回 'clipboard' | 'exec' | false，调用方据此决定要不要换提示语。
+     */
+    async function copyText(text) {
+      const value = String(text == null ? '' : text)
+      if (!value) return false
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(value)
+          return 'clipboard'
+        }
+      } catch {
+        /* 落到下面的老办法 */
+      }
+      try {
+        const area = document.createElement('textarea')
+        area.value = value
+        // 必须在文档里、且不能在滚动视野外被浏览器忽略：用 fixed + 透明，而不是 display:none。
+        area.setAttribute('readonly', '')
+        area.style.position = 'fixed'
+        area.style.top = '0'
+        area.style.left = '0'
+        area.style.opacity = '0'
+        document.body.appendChild(area)
+        area.select()
+        area.setSelectionRange(0, value.length)
+        const ok = document.execCommand && document.execCommand('copy')
+        document.body.removeChild(area)
+        if (ok) return 'exec'
+      } catch {
+        /* ignore */
+      }
+      return false
+    }
+
     function BoardPanel(props) {
       const onClose = props && props.onClose ? props.onClose : () => {}
       // 收在右栏 tab 里时没有「放大/缩小」这回事：栏本身就能拖宽、能拆。
@@ -13568,6 +13616,37 @@ window.__ModuleLoader__.load({
       // 删草稿要先问一句：这是不可撤销的，而且「删板子」听上去像「删对话」，得说清。
       const [pendingRemove, setPendingRemove] = React.useState(null)
       const [removeNote, setRemoveNote] = React.useState('')
+      // 「复制路径」的即时反馈。三种结果：成功了（复制到剪贴板）、成功了但走了老办法、
+      // 两条路都失败（那就把路径露出来让用户自己选）。null = 还没点过。
+      const [pathNote, setPathNote] = React.useState(null)
+      const pathNoteTimer = React.useRef(0)
+      const showPathNote = React.useCallback((note) => {
+        setPathNote(note)
+        // 提示是「一次性回执」，不是状态：3 秒后自己消失，否则它会永远挂在那儿
+        // 变成第二个按钮，用户下次还得先关掉它。
+        //
+        // 定时器优先用全局的那个：`window.setTimeout` 在真实浏览器里当然有，
+        // 但这个文件也跑在几个精简的宿主壳里（测试、预览沙箱），那里可能只给了全局的。
+        // 为这个去要求宿主补一个 window.setTimeout 不值得——两种写法在浏览器里完全等价。
+        const setTimer = typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+          ? window.setTimeout.bind(window)
+          : setTimeout
+        const clearTimer = typeof window !== 'undefined' && typeof window.clearTimeout === 'function'
+          ? window.clearTimeout.bind(window)
+          : clearTimeout
+        if (pathNoteTimer.current) clearTimer(pathNoteTimer.current)
+        pathNoteTimer.current = setTimer(() => setPathNote(null), 3200)
+      }, [])
+      React.useEffect(
+        () => () => {
+          if (!pathNoteTimer.current) return
+          const clearTimer = typeof window !== 'undefined' && typeof window.clearTimeout === 'function'
+            ? window.clearTimeout.bind(window)
+            : clearTimeout
+          clearTimer(pathNoteTimer.current)
+        },
+        [],
+      )
 
       const requestRemove = (entry) => {
         setRemoveNote('')
@@ -13627,6 +13706,10 @@ window.__ModuleLoader__.load({
       // 所有对话的草稿（Host 每块板一行摘要），列表拿它换板看、删板、跳对话。
       const boards = Array.isArray(state.boards) ? state.boards : []
       const currentBoard = boards.find((entry) => entry.key === state.board) || boards[0] || null
+      // 这块板在磁盘上的目录。Host 侧 boardState 给的，没落盘时是空。
+      // 用 current.json 那一级（而不是 current.json 本身）：用户要的多半是「打开这个文件夹」，
+      // 想看文件的话文件夹里就是。
+      const boardDir = (state.paths && typeof state.paths.dir === 'string' && state.paths.dir) || ''
       const canOpenSession = typeof props.onOpenSession === 'function'
       // 两块以上默认就把列表铺开；只有一块时收着，省下窄栏的空间。
       const listOpen = boardsOpen === null ? boards.length > 1 : !!boardsOpen
@@ -14010,6 +14093,41 @@ window.__ModuleLoader__.load({
             },
             '复位',
           ),
+          // 一键复制这块草稿的本地路径：贴到资源管理器、终端、或者别的工具里。
+          // 没有路径（板子还空着）时按钮禁用而不是藏起来——藏起来用户会以为这功能没有。
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'draftb-toggle',
+              'data-on': pathNote && pathNote.ok ? '1' : '0',
+              disabled: !boardDir,
+              title: boardDir
+                ? `复制这块草稿的本地路径：${boardDir}`
+                : '这块板还没有落盘（先让 agent 画点东西）',
+              onClick: async () => {
+                const result = await copyText(boardDir)
+                if (result === false) {
+                  // 两条路都没成：不能只说「失败」，得把路径给人看。
+                  showPathNote({ ok: false, text: boardDir })
+                  return
+                }
+                showPathNote({ ok: true, text: boardDir })
+              },
+            },
+            pathNote && pathNote.ok ? '已复制' : '复制路径',
+          ),
+          pathNote
+            ? h(
+                'span',
+                {
+                  className: 'draftb-sub draftb-pathnote',
+                  key: 'pnote',
+                  title: pathNote.ok ? '已复制到剪贴板' : '浏览器不让复制，路径在下面，手动选一下',
+                },
+                pathNote.ok ? '草稿目录已复制' : pathNote.text,
+              )
+            : null,
         ),
         scrub && pastError
           ? h('div', { className: 'draftb-err', key: 'pasterr' }, `历史版本：${pastError}`)

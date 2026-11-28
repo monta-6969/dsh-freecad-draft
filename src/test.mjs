@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
 import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, metricSizeOf, metricDimsOf, hideRoles, partClasses, shapeLabel, holesOf, decodeMeshFile } from './core.js'
-import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText } from './host.js'
+import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText, boardPaths } from './host.js'
 import { boardToStep, boardToStl, exportBoard, tessellatePart, triangulateFace, volumeOfTriangles } from './export.js'
 import { assess, assessText, stageOf, STAGES } from './assess.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
@@ -3840,6 +3840,17 @@ const sandbox = {
     throw new Error('test fetch not armed')
   },
   __sources: [],
+  // 剪贴板：真浏览器里有；测试里给一个能记账的壳，好验证「点了之后复制的是什么」。
+  // 不给的话 copyText 会落到 execCommand 那条路，而沙箱也没有 document，
+  // 于是「复制失败」这个正确行为会被误判成 bug。
+  navigator: {
+    clipboard: {
+      written: [],
+      async writeText(text) {
+        this.written.push(text)
+      },
+    },
+  },
   EventSource: class {
     constructor(url) {
       this.url = url
@@ -4013,6 +4024,83 @@ test('右栏有阻力控件：调大阻力稳态下降，调够大就堵转', as
   } finally {
     sandbox.fetch = realFetch
     sandbox.window.localStorage.removeItem(KEY)
+  }
+})
+
+test('复制路径：按钮拿的是 Host 给的真实目录，点下去复制的是它', async () => {
+  // 这条盯三件事，缺一件这功能就是坏的：
+  //   1. Host 侧 boardState 真的把 paths.dir 传出来（不是只存在于想象里）
+  //   2. 面板读的是 state.paths.dir（字段名写错会静默变成空字符串）
+  //   3. 点下去调的是剪贴板，而且传的就是那个路径
+  const Panel = registrations.get('sidebar.right.pane.tab|dsh-freecad-draft/board-tab')
+  assert.ok(Panel)
+
+  const realDir = 'C:\\Users\\test\\.dsh\\draft\\boards\\sess-copy'
+  const state = {
+    ok: true,
+    rev: 2,
+    board: 'sess-copy',
+    title: '复制路径板',
+    view: 'iso',
+    level: 2,
+    count: 1,
+    parts: [],
+    links: [],
+    revs: [],
+    // Host 侧新加的字段。真值来自 boardPaths()，这里用一个能认出来的路径。
+    paths: { dir: realDir, current: `${realDir}\\current.json` },
+    boards: [{ key: 'sess-copy', title: '复制路径板', rev: 2, count: 1, conversation: '测试', updatedAt: new Date().toISOString() }],
+  }
+
+  const copied = sandbox.navigator.clipboard
+  const realFetch = sandbox.fetch
+  sandbox.fetch = async () => ({ ok: true, json: async () => state })
+  try {
+    for (const source of sandbox.__sources) {
+      const listener = source.listeners.get('rev')
+      if (listener) listener({})
+    }
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      if (sandbox.__loaded) break
+    }
+    sandbox.__loaded = false
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    const tree = mount(react.createElement(Panel, { useTabInfo: () => ({ tab: { actions: { close() {} } } }) }))
+    const flat = flatten(tree)
+    const button = flat.find(
+      (element) => element.type === 'button' && /复制路径|已复制/.test(String(element.props && element.props.children)),
+    )
+    assert.ok(button, `该有「复制路径」按钮；现在有这些按钮：${flat.filter((e) => e.type === 'button').map((e) => String(e.props.children)).join(' / ')}`)
+
+    // 有路径时不该是禁用的——禁用了就点不动，功能等于没有。
+    assert.ok(!button.props.disabled, '有路径时按钮不该禁用')
+
+    // 真点一下。
+    await button.props.onClick()
+    assert.deepEqual(copied.written, [realDir], `复制的内容要是那个目录，实际：${JSON.stringify(copied.written)}`)
+  } finally {
+    sandbox.fetch = realFetch
+    sandbox.navigator.clipboard.written.length = 0
+  }
+})
+
+test('复制路径：Host 侧确实把目录算出来了，而且指向真实存在的文件夹', () => {
+  // 上一条用的是手写的 paths，这条盯**真值**：boardState 有没有把 boardPaths 交出来。
+  // 少这一条，字段名改成 paths.dir2 之类的错就两头都发现不了。
+  const dir = mkdtempSync(path.join(tmpdir(), 'dsh-copy-'))
+  try {
+    const paths = boardPaths(dir)
+    const board = { rev: 1, title: '真路径', parts: [], links: [] }
+    const state = boardState(board, paths, [])
+    assert.ok(state.paths, 'boardState 要给出 paths')
+    assert.equal(state.paths.dir, dir, 'paths.dir 就是传进去的那个目录')
+    assert.equal(state.paths.current, path.join(dir, 'current.json'))
+    // 没给 paths 时不能崩，也不要编一个假路径出来。
+    assert.equal(boardState(board, null, []).paths, null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 

@@ -1030,5 +1030,19 @@ export function boardState(board, paths, revisions) {
     revs: revisions || [],
     digest: digestText(board, paths),
     views: Object.keys(VIEWS),
+    // 这块板在磁盘上的真实位置。右栏那个「复制路径」按钮就靠它。
+    //
+    // 只给**路径**，不给文件内容：用户要的是「去资源管理器里打开」「贴到终端」，
+    // 而这些路径本来就是本机的（DSH_HOME 下），不是秘密。
+    // 出厂是绝对路径——相对路径在这里没用，粘贴出去找不到东西。
+    paths: paths
+      ? {
+          dir: paths.dir,
+          current: paths.current,
+          history: paths.history,
+          render: paths.render,
+          digest: paths.digest,
+        }
+      : null,
   }
 }
