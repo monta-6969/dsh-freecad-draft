@@ -2698,24 +2698,32 @@ test('两条轴正交啮合，不许报「内孔比轴细，套不进去」', ()
   //
   // 这条错误特别有欺骗性：⌀15 和 ⌀20 确实差 5mm，用户照着把孔改成 ⌀20
   // 会直接改坏一个本来正确的锥齿轮。
+  //
+  // ⚠ 夹具必须让两件的**包围盒真的重叠**（obbPenetration > CLASH_TOL），
+  // 否则根本走不到 coaxialPair，测试就成了摆设——第一版正是这么写的：
+  // 轴摆在离齿轮中心 62.5mm 处，两件压根不相交，新旧代码都是 0 条，
+  // 变异体 M1/M2/M3/M6 全部逃逸。下面的数字是从真板子那对
+  // （p49 上刀锥齿盘 / p45 角轴 A，穿深 6.85mm）直接搬过来的。
   const { board } = build({
     parts: [
-      // 锥齿轮：轴线沿 X，中心在原点
-      { id: 'bevel', shape: 'bevel', dims: [40, 8], teeth: 24, hole: 15, at: [0, 0, 0], rot: [0, 90, 0] },
-      // 轴：轴线沿 Z，正交、离齿轮中心 62.5mm —— 相交轴传动的标准摆法
-      { id: 'axis', shape: 'cylinder', dims: [20, 265], at: [62.5, 0, 0], rot: [90, 0, 0] },
+      // 锥齿轮：轴线沿 Y（rot[90,0,0]），内孔 ⌀15
+      { id: 'bevel', shape: 'bevel', dims: [40, 27.3], teeth: 24, hole: 15, at: [0, 0, 0], rot: [90, 0, 0] },
+      // 轴：轴线沿 X（rot[0,90,0]），⌀20。正交、且环绕齿轮边缘 → 包围盒重叠
+      { id: 'axis', shape: 'cylinder', dims: [20, 265], at: [12, 0, 0], rot: [0, 90, 0] },
     ],
   })
   const report = inspectBoard(board)
   const bore = report.issues.filter((item) => item.code === 'bore')
   assert.equal(bore.length, 0, `正交的两件不该谈「套不套得进去」：${bore.map((i) => i.message).join(' / ')}`)
+  // 几何上它们确实撞了，那就该老老实实报穿模 —— 不是「孔细」。
+  assert.equal(report.counts.clash, 1, '正交且真的重叠，该报 clash，不是 bore')
 
   // 对照组：把轴**摆成同轴**，孔确实比轴细 —— 这时必须报 boreTooSmall。
   // 有这一组才能证明上面那条不是「怎么都不报」。
   const coaxial = build({
     parts: [
-      { id: 'bevel', shape: 'bevel', dims: [40, 8], teeth: 24, hole: 15, at: [0, 0, 0], rot: [0, 90, 0] },
-      { id: 'axis', shape: 'cylinder', dims: [20, 265], at: [0, 0, 0], rot: [0, 90, 0] },
+      { id: 'bevel', shape: 'bevel', dims: [40, 27.3], teeth: 24, hole: 15, at: [0, 0, 0], rot: [90, 0, 0] },
+      { id: 'axis', shape: 'cylinder', dims: [20, 265], at: [0, 0, 0], rot: [90, 0, 0] },
     ],
   })
   const tight = inspectBoard(coaxial.board).issues.filter((item) => item.code === 'bore')
