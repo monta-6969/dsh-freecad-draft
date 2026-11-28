@@ -1494,9 +1494,14 @@ export function apply(ctx, rawConfig) {
               verts: part.verts.map((v) => [near((v[0] - cx) * scale), near((v[1] - cy) * scale), near((v[2] - cz) * scale)]),
               faces: part.faces.map((face) => ({ indices: face.indices })),
             },
+            // at 就是这一件在板上的位置 = 它自己的中心。
+            //   - 用户给了 at 就用用户的（这时是「把文件整体摆到这里」）
+            //   - 没给就保持文件里原来的位置（缩放过），这样多件文件的相对关系不变。
+            //     注意**不能**用 cx*scale 当 at：mesh 已经平移到以 0 为原点了，
+            //     再给 cx*scale 就等于把中心算了两次，整件会偏出去一倍距离。
             at: Array.isArray(args.at) && args.at.length >= 3
               ? [args.at[0], args.at[1], args.at[2]]
-              : [near((cx * scale) - ((minX + maxX) / 2) * 0), near(cy * scale), near(cz * scale)],
+              : [near(cx * scale), near(cy * scale), near(cz * scale)],
             color: typeof args.color === 'string' && args.color.trim() ? args.color.trim() : part.color,
             role: args.role,
           }

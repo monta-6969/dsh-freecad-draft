@@ -7458,6 +7458,48 @@ test('外部网格：坏面丢掉并说一声，一个面都不剩就是错', ()
   const empty = normalize({ parts: [{ id: 'm', mesh: { verts: [[0, 0, 0]], faces: [] } }] })
   assert.equal(empty.ok, false, '一个三角面都没有的网格必须报错，不能静默画成空盒子')
 })
+
+test('外部网格：多件之间的相对位置必须保住（居中不能把它们叠到一起）', () => {
+  // 这条盯的是「每件各自居中之后，at 有没有把原来的中心补回去」。
+  // 漏了那一步，两块相距 100mm 的零件会双双落在原点，画出来是一坨——
+  // 而且每条检查都过、没有任何报错。
+  //
+  // 注意 at 必须**显式给**：不给 at 的零件会被自动排成一行（所有形状都这样，
+  // 见 normalize 里的 cursor 逻辑）。draft_import 也正是显式给 at 的，
+  // 所以这里照着它的行为写，测的才是真路径。
+  const result = normalize({
+    parts: [
+      { id: 'a', mesh: cubeMesh([0, 0, 0]), at: [10, 0, 0] },
+      { id: 'b', mesh: cubeMesh([100, 0, 0]), at: [110, 0, 0] },
+    ],
+  })
+  assert.equal(result.ok, true)
+  const compiled = compileBoard(result.board)
+  const centreX = (part) => (Math.min(...part.verts.map((v) => v[0])) + Math.max(...part.verts.map((v) => v[0]))) / 2
+  // 每件的几何中心要落在它自己的 at 上（居中只做一次，不是两次）
+  for (const part of compiled.parts) {
+    assert.ok(Math.abs(centreX(part) - part.center[0]) < 1e-6, `${part.id} 的几何中心没落在 at 上`)
+  }
+  // 而且两件的间距必须还是 100
+  const gap = Math.abs(compiled.parts[1].center[0] - compiled.parts[0].center[0])
+  assert.ok(Math.abs(gap - 100) < 1e-6, `两件中心间距变成了 ${gap}，原本是 100`)
+})
+
+test('外部网格：不给 at 时按自动排布走，和别的形状一致', () => {
+  // 自动排布是老行为：不给 at 的零件排成一行，互不重叠。
+  // 外部件不能例外——否则「混在手工零件里」就会莫名其妙叠在原点。
+  const result = normalize({
+    parts: [
+      { id: 'a', mesh: cubeMesh([0, 0, 0]) },
+      { id: 'b', mesh: cubeMesh([100, 0, 0]) },
+    ],
+  })
+  assert.equal(result.ok, true)
+  const [a, b] = result.board.parts
+  assert.ok(b.at[0] > a.at[0], `第二件没有排在右边：${a.at[0]} → ${b.at[0]}`)
+  // 排布之后两件不该重叠（间距 ≥ 各自的半宽之和）
+  assert.ok(b.at[0] - a.at[0] >= 20, `两件挨在一起了：间距 ${b.at[0] - a.at[0]}`)
+})
 }
 
 // ---- 导出：常用格式都要能写，而且写出来的要能读回来 ----------------------
