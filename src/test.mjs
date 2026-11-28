@@ -5234,21 +5234,55 @@ test('导出入口：step 与 stl 都能出，体积为正、件数对', () => {
 })
 }
 
-test('STEP：装配关系不用复合变换实体（OCCT 读它会段错误）', () => {
-  // 回归：早先用的是
-  //   (REPRESENTATION_RELATIONSHIP(...) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#..) SHAPE_REPRESENTATION_RELATIONSHIP())
-  // 语法完全合法、引用也全在，但 OCCT 解析装配时段错误（0xC0000005），
-  // SolidWorks 用的同一套内核，于是它也打不开。现在改用简单的关系实体。
+test('STEP：装配关系必须用复合变换实体（不是简单关系）', () => {
+  // 这条以前是**反过来**断言的：「别用复合实体，OCCT 读它会段错误」。
+  // 2026-11-28 用受控实验推翻了它——同样两个零件、同样的几何，只有关系写法不同：
+  //   简单 SHAPE_REPRESENTATION_RELATIONSHIP  → OCP 读到 4 个实体（每件被数两次）
+  //   复合（REPRESENTATION_RELATIONSHIP + …_WITH_TRANSFORMATION + SHAPE_…）
+  //                                           → OCP 读到 2 个实体，正确
+  // 对照 OCP 自己导出的装配文件，用的正是复合型。
+  //
+  // 那个「段错误」的真正原因是**坐标多包了一层括号**（CARTESIAN_POINT('',((0.,0.,0.)))），
+  // 当时两处错一起改，把账算到了关系写法头上，于是这条测试守着的是一个错结论。
+  // 后果很具体：简单关系写出来的文件，在 SolidWorks 里是一棵每件两份的装配树。
   const board = build({ title: '装配测试', parts: [
     { id: 'p1', shape: 'box', dims: [40, 30, 10] },
     { id: 'p2', shape: 'cylinder', dims: [20, 30], at: [60, 0, 0] },
   ] }).board
   const text = boardToStep(board)
-  assert.ok(!text.includes('REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION'), '不许用带变换的复合实体')
-  assert.ok(text.includes('SHAPE_REPRESENTATION_RELATIONSHIP('), '要用简单的关系实体把零件挂到装配上')
+  assert.ok(text.includes('REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION('), '装配关系要带变换（复合型），否则零件会被数两次')
+  assert.ok(text.includes('ITEM_DEFINED_TRANSFORMATION('), '复合型关系要引用一个 ITEM_DEFINED_TRANSFORMATION')
   // 关系实体必须有：没有它 OCC 一个实体都拿不到（实测 SOLID 0 / 体积 0）
-  const rel = (text.match(/^\#\d+=SHAPE_REPRESENTATION_RELATIONSHIP\(/gm) || []).length
+  const rel = (text.match(/^\#\d+=\( REPRESENTATION_RELATIONSHIP\(/gm) || []).length
   assert.equal(rel, 2, `两件零件要两条关系，得到 ${rel}`)
+  // 每一处 CONTEXT_DEPENDENT 都要指向一条真的关系实体
+  const cdsr = (text.match(/^\#\d+=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION\(/gm) || []).length
+  assert.equal(cdsr, 2, `应当有两处 CONTEXT_DEPENDENT，得到 ${cdsr}`)
+})
+
+test('STEP：坐标点只有一层括号', () => {
+  // 回归：triple() 自己已经带括号了，placement() 里又包了一层，
+  // 写出 CARTESIAN_POINT('',((0.,0.,0.)))。这不是「格式难看」——
+  // OCCT 的装配解析器在 TransferRoots 里直接段错误（0xC0000005），整份文件读不进去。
+  const board = build({ title: '括号测试', parts: [{ id: 'p1', shape: 'box', dims: [40, 30, 10] }] }).board
+  const text = boardToStep(board)
+  const bad = text.match(/CARTESIAN_POINT\('[^']*',\(\(/g) || []
+  assert.equal(bad.length, 0, `坐标点被包了两层括号：${bad.slice(0, 2).join(' / ')}`)
+  // 正例也要有：确认「一层括号」的写法确实存在，免得整段没写也能过。
+  const good = text.match(/CARTESIAN_POINT\('[^']*',\(-?[\d.]/g) || []
+  assert.ok(good.length > 0, '文件里应当有单层括号的坐标点')
+})
+
+test('STEP：零件名里的中文要转义，不能直接写 UTF-8', () => {
+  // ISO-10303-21 的字符串是字节串，只保证 ASCII 可移植。中文直接写进去，
+  // 读的一方按自己的编码解释那几个字节——OCP 读出乱码，SolidWorks 同样读不对。
+  // 规范写法是 \X2\十六进制\X0\。
+  const board = build({ title: '中文标题', parts: [{ id: 'p1', label: '底板', shape: 'box', dims: [40, 30, 10] }] }).board
+  const text = boardToStep(board)
+  assert.match(text, /\\X2\\[0-9A-F]+\\X0\\/, '中文没有转义成 \\X2\\…\\X0\\')
+  // 反过来：文件里不该再有裸的中文字节。
+  const rawCjk = /[\u4e00-\u9fff]/.test(text)
+  assert.equal(rawCjk, false, '文件里还有没转义的中文')
 })
 
 test('STEP：AXIS2_PLACEMENT_3D 只引用实体，不写裸坐标', () => {

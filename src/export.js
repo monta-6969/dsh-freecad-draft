@@ -345,6 +345,37 @@ function clean(text, fallback) {
   return value || fallback
 }
 
+/**
+ * STEP 字符串里的非 ASCII 字符必须转义。
+ *
+ * ISO-10303-21 的字符串是**字节**串，只保证 ASCII 可移植。中文零件名直接写进去，
+ * 读的一方按自己的编码解释那几个字节——实测 OCP 读出来是「����װ��」这样的乱码，
+ * 而 SolidWorks 那边同样读不对。规范给出的写法是 \X2\ 十六进制 \X0\：
+ *   `底板` → `\X2\5E9576D8\X0\`
+ * 这是 UCS-2，每个字符四个十六进制位。
+ *
+ * 只转义、不丢弃：零件名是给人看的，转成问号等于把信息删了。
+ */
+function stepString(text) {
+  const value = String(text === undefined || text === null ? '' : text)
+  return value.replace(/[^\u0000-\u007f]+/g, (run) => {
+    let hex = ''
+    for (const char of run) {
+      const code = char.codePointAt(0)
+      if (code > 0xffff) {
+        // 星形平面（rare）：BMP 之外要按代理对拆成两个 UCS-2 码元。
+        const high = 0xd800 + ((code - 0x10000) >> 10)
+        const low = 0xdc00 + ((code - 0x10000) & 0x3ff)
+        hex += high.toString(16).toUpperCase().padStart(4, '0')
+        hex += low.toString(16).toUpperCase().padStart(4, '0')
+      } else {
+        hex += code.toString(16).toUpperCase().padStart(4, '0')
+      }
+    }
+    return `\\X2\\${hex}\\X0\\`
+  })
+}
+
 class Writer {
   constructor() {
     this.lines = []
@@ -368,9 +399,14 @@ class Writer {
    * 一路走过去就段错误，SolidWorks 跟着一起读不进去。
    */
   placement(name, origin, axis, ref) {
-    const pointId = this.add(`CARTESIAN_POINT('',(${triple(origin)}))`)
-    const axisId = this.add(`DIRECTION('',(${triple(axis)}))`)
-    const refId = this.add(`DIRECTION('',(${triple(ref)}))`)
+    // triple() 自己已经带括号了，这里**不能再包一层**。
+    // 多包一层的后果不是「格式难看」：CARTESIAN_POINT('',((0.,0.,0.))) 让 OCCT 的
+    // 装配解析器在 TransferRoots 里直接段错误（0xC0000005）——整份文件读不进去。
+    // 这才是那个「复合型关系会崩」的旧结论的真正原因：崩的是坐标多了一层括号，
+    // 只是当时两处错一起改，把账算到了关系写法头上。
+    const pointId = this.add(`CARTESIAN_POINT('',${triple(origin)})`)
+    const axisId = this.add(`DIRECTION('',${triple(axis)})`)
+    const refId = this.add(`DIRECTION('',${triple(ref)})`)
     return this.add(`AXIS2_PLACEMENT_3D('${name}',#${pointId},#${axisId},#${refId})`)
   }
 }
@@ -433,7 +469,9 @@ export function boardToStep(board, options) {
   const addPart = (part, index, mesh) => {
     const id = clean(part && part.id, `p${index + 1}`)
     const label = clean(part && part.label, '') || (SHAPES[part && part.shape] ? SHAPES[part.shape].label : '') || id
-    const name = `${id} ${label}`.trim()
+    // 名字进了三个地方（PRODUCT / 表示 / 落位点），**每一处都要转义**：
+    // 只转一半，读的一方在同一份文件里会看到两种编码。
+    const name = stepString(`${id} ${label}`.trim())
 
     const product = writer.add(`PRODUCT('${name}','${name}','',(#${writer.partContext}))`)
     const formation = writer.add(`PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE('','',#${product},.NOT_KNOWN.)`)
@@ -482,18 +520,24 @@ export function boardToStep(board, options) {
   }
   // ---- 装配 ------------------------------------------------------------
   //
-  // **每个 AXIS2_PLACEMENT_3D 都必须属于某个表示**——这是这一块唯一真正的坑。
+  // **每个 AXIS2_PLACEMENT_3D 都必须属于某个表示**——这是这一块真正的坑之一。
   // ITEM_DEFINED_TRANSFORMATION(name, desc, itemDef1, itemDef2) 的两个参数是
   // 「某个表示里的几何项」的引用，不是随便一个放置点。早先这里给每件各建了一个
   // 悬空的 placement（不在任何 representation 的 items 里），文件语法完全合法、
   // 引用也全都指得到，但 OCCT 的装配解析器会当场段错误（0xC0000005）——
   // SolidWorks 用的也是这套内核，所以它一样读不进去。
   //
-  // 正确形状（对照 OCCT 自己写出来的装配）：
+  // 正确形状（对照 OCP 自己写出来的装配）：
   //   板 的 SHAPE_REPRESENTATION('', (#origin, #childPlace1, #childPlace2, …), context)
   //   每件 的 ITEM_DEFINED_TRANSFORMATION('', '', #origin, #childPlace_i)
   // 两个放置点都挂在这块板的表示里，变换才有确定的位置语义。
-  const rootProduct = writer.add(`PRODUCT('${title}','${title}','',(#${writer.assemblyContext}))`)
+  //
+  // 另一个坑在坐标本身：triple() 已经带括号，**不能再包一层**。
+  // CARTESIAN_POINT('',((0.,0.,0.))) 会让 TransferRoots 段错误。
+  // 这个和上面那条以前被混成了一件事故——那一轮同时改了两处，
+  // 于是「复合型关系危险」这个错结论被写进了注释和测试，直到 2026-11-28 才纠正。
+  const rootName = stepString(title)
+  const rootProduct = writer.add(`PRODUCT('${rootName}','${rootName}','',(#${writer.assemblyContext}))`)
   const rootFormation = writer.add(`PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE('','',#${rootProduct},.NOT_KNOWN.)`)
   const rootDefinition = writer.add(`PRODUCT_DEFINITION('design','',#${rootFormation},#${writer.definitionContext})`)
   const rootShape = writer.add(`PRODUCT_DEFINITION_SHAPE('','',#${rootDefinition})`)
@@ -501,7 +545,7 @@ export function boardToStep(board, options) {
   // 板的表示列出原点 + 每一件的落位点：ITEM_DEFINED_TRANSFORMATION 引用的
   // 两个放置点必须都属于某个表示，否则 OCCT 读装配时会直接崩。
   const rootRepresentation = writer.add(
-    `SHAPE_REPRESENTATION('${title}',(#${origin}${products.map((entry) => `,#${entry.place}`).join('')}),#${context})`,
+    `SHAPE_REPRESENTATION('${rootName}',(#${origin}${products.map((entry) => `,#${entry.place}`).join('')}),#${context})`,
   )
   writer.add(`SHAPE_DEFINITION_REPRESENTATION(#${rootShape},#${rootRepresentation})`)
 
@@ -514,13 +558,26 @@ export function boardToStep(board, options) {
     // **这个关系实体不能省**：没有它，OCC 认得出装配树却一个实体都拿不到
     // （实测：删掉之后 SOLID 0 / FACE 0 / 体积 0）——零件几何要靠它挂到装配表示上。
     //
-    // 但**必须用简单的那一种**，不能用复合实体
-    // `(REPRESENTATION_RELATIONSHIP(…) …_WITH_TRANSFORMATION(#…) SHAPE_REPRESENTATION_RELATIONSHIP())`：
-    // 那个写法语法合法、引用也全在，可 OCCT 走装配解析时段错误（0xC0000005），
-    // SolidWorks 用的同一套内核，于是它也打不开。
-    // 位置已经烘进顶点（两套坐标系本来就重合），所以这里不需要任何变换算子。
+    // 而且**必须写成复合型**，不能只写裸的 SHAPE_REPRESENTATION_RELATIONSHIP。
+    //
+    // 这条以前记反了：旧注释说「复合型会让 OCCT 段错误，所以用简单的那种」。
+    // 2026-11-28 用受控实验推翻了它——同样两个零件、同样的几何，只有关系写法不同：
+    //   裸 SHAPE_REPRESENTATION_RELATIONSHIP  → OCP 读到 4 个实体（每件被数了两次）
+    //   复合型（REPRESENTATION_RELATIONSHIP + …_WITH_TRANSFORMATION + SHAPE_…）
+    //                                        → OCP 读到 2 个实体，正确
+    // 对照 OCP 自己导出的装配文件，用的正是复合型。
+    //
+    // 后果很具体：裸写法在 SolidWorks 里打开会看到一个全是重复零件的装配树，
+    // 每件两份、位置重叠。旧的「段错误」结论大概来自当时**同时**还有别的错
+    // （AXIS2_PLACEMENT_3D 里塞裸三元组），把两件事混成了一件。
+    //
+    // 位置已经烘进顶点（两套坐标系本来就重合），所以变换算子取单位阵即可——
+    // 但它必须存在：装配树靠它把子件挂到父表示上。
+    const transform = writer.add(`ITEM_DEFINED_TRANSFORMATION('','',#${origin},#${entry.place})`)
     const relationship = writer.add(
-      `SHAPE_REPRESENTATION_RELATIONSHIP('${entry.name}','',#${entry.representation},#${rootRepresentation})`,
+      `( REPRESENTATION_RELATIONSHIP('','',#${entry.representation},#${rootRepresentation}) ` +
+        `REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#${transform}) ` +
+        `SHAPE_REPRESENTATION_RELATIONSHIP() )`,
     )
     writer.add(`CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#${relationship},#${usageShape})`)
   }
@@ -536,7 +593,7 @@ export function boardToStep(board, options) {
     'ISO-10303-21;',
     'HEADER;',
     `FILE_DESCRIPTION(('draft board exported by dsh-freecad-draft'),'2;1');`,
-    `FILE_NAME('${title}.step','${stamp}',(''),(''),'dsh-freecad-draft','dsh-freecad-draft','');`,
+    `FILE_NAME('${stepString(title)}.step','${stamp}',(''),(''),'dsh-freecad-draft','dsh-freecad-draft','');`,
     `FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'));`,
     'ENDSEC;',
     'DATA;',
