@@ -4270,6 +4270,36 @@ export function inspectBoard(board, options) {
           hint: '带/链的两轮要分开：中心距至少大于两半径之差（大轮在外、小轮在内那样同心是不成立的）',
         })
       }
+      // 带/链必须绕在**能转的轮**上。这一条以前没有，而它漏掉的正是最根本的一种错：
+      //
+      // 实测真板子上 8 条 belt 里有 4 条连的是 `bearing`——「上蜗杆座 前 →
+      // 前蜗杆座 前」，那是四个**固定的轴承座**。它们在几何上完全合法
+      // （同轴、并排、中心距 107.5mm 远大于半径差 0），于是一条都不报；
+      // 可轴承座是焊在机架上的，它不转，皮带绕不上去。
+      //
+      // 后果比报错严重：spinsOf 顺着这 4 条边推转速，把四个轴承座算成
+      // 「被带动的回转件」，`传动副 16 处` 里有 4 处是假的。
+      //
+      // 判据用形状而不是「有没有 spin」：spin 只有主动件才写，从动轮本来就没有。
+      const SPINNING = ['pulley', 'sprocket', 'gear', 'helical', 'herringbone', 'bevel', 'worm', 'ratchet', 'geneva', 'screw']
+      const spinning = (part) => SPINNING.includes(part.shape)
+      const stuck = []
+      if (!spinning(a)) stuck.push(a)
+      if (!spinning(b)) stuck.push(b)
+      if (stuck.length) {
+        issues.push({
+          code: 'fit',
+          level: 'error',
+          parts: [mech.a, mech.b],
+          message: `${{ belt: '带', chain: '链' }[mech.kind]} ${labelOf(a)}→${labelOf(b)}：`
+            + `${stuck.map((part) => `${labelOf(part)}（${shapeLabel(part.shape)}）`).join('、')}`
+            + ' 不是能转的轮，带/链绕不上去',
+          hint: `带/链两端都得是带轮/链轮/齿轮这类会转的件。`
+            + `${stuck.map((part) => part.id).join('、')} 是固定在机架上的，`
+            + `要么把这两条 links 指向真正的轮子（比如同一根轴上的分动轮），要么它们本来就不该用带连——`
+            + `如果是「同一个轴上的两个件」，用 kind:"coaxial"`,
+        })
+      }
     }
     if (mech.kind === 'mesh') {
       const gap = centerGap(a, b, A.axis)
@@ -7472,6 +7502,18 @@ export function mechsOf(board) {
       const b = parts[other]
       // 蜗杆只和齿盘配（gear 系），不会和带轮/凸轮成副。
       if (!GEAR_SHAPES.includes(b.shape)) continue
+      // ⚠ 但**锥齿轮（bevel）要排除**：它和蜗杆都是「轴垂直」的，
+      // 几何判据分不开这两种传动，于是会认错。
+      //
+      // 实测真板子上：蜗杆 p68 和上蜗轮 p64 的公垂线距离正好 32.00
+      // （= 7 + 25，分毫不差），而它和刀锥齿盘 p49 是 25.00（want 27.0，差 2.0，
+      // 在 2.7 的容差内）——**两个都成副**。可 p49 真正的啮合对象是
+      // 角锥齿轮 p50（两轴相交、节锥相切），跟蜗杆毫无关系。
+      //
+      // 一条假边的代价不只是数字难看：spinsOf 顺着它推转速，
+      // 会把锥齿盘算成「被蜗杆带动的件」，传动链从此是错的。
+      // 锥齿轮有自己的一对（相交轴、按 bevel×bevel 判），不归蜗杆管。
+      if (b.shape === 'bevel') continue
       const B = roundOf(b)
       if (!B) continue
       // 两轴必须近乎垂直（交错轴传动）。
