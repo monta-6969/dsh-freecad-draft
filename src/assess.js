@@ -118,7 +118,17 @@ export function stageOf(board, report, sim) {
   // 于是「把齿轮装在轴上」这件事在统计里跟「随便丢在空间里」是一样的，都被算成自由件。
   const loose = parts.filter((part) => !part.place && !part.insert && !part.mount && !part.placedOn).length
   const placed = parts.length - loose
-  if (parts.length >= 4 && placed / parts.length < 0.5 && counts.fitlike === 0) {
+  // ⚠ 门槛**只能是 3**，不能是 4。
+  //
+  // 以前写的是 `parts.length >= 4`，本意是「板子太小就别谈装配了」。可 3 件的板子
+  // 一样能是一个完整的小机构，而且这条门槛是**跳过整步**用的——3 个互不相干、
+  // 相距 20mm 的铁块，因此一路穿到「仿真自查 100%，这版可以导出」。
+  // 没有孔、没有传动、没有 spin、没有任何相对关系，却报「可以导出」。
+  //
+  // 装配有没有做出来，跟件数没有关系，只跟「有没有声明过谁挨着谁」有关系。
+  // 3 件是「设想构型」这一步自己要求的件数下限（见 STAGES[0].ask「3–8 件」），
+  // 也是唯一该用的门槛：到这儿了却全悬着，就该退回去做摆放。
+  if (placed / parts.length < 0.5 && counts.fitlike === 0) {
     return STAGES[1]
   }
 

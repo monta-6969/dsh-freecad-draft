@@ -6337,6 +6337,39 @@ test('自评：流水线顺序不能为了句子通顺去改', () => {
   assert.match(onlyBore.next, /开内孔/, `该给开孔建议：${onlyBore.next}`)
 })
 
+test('自评：三个互不相干的铁块不算「走完了」，更不算「可以导出」', () => {
+  // 这一条守的是 stageOf 里那个 `parts.length >= 4` 门槛。
+  //
+  // 那块门槛本意是「板子太小就别谈装配了」，可它跳过的是**整整一步**，
+  // 于是 3 件板子一路穿到「仿真自查 100%」，next 写「这版可以导出」。
+  // 实测那三个件相距 20mm、没有孔、没有传动、没有 spin、没有任何相对关系——
+  // 三个铁块并排躺着，自评说可以拿去 CAD 了。
+  //
+  // 判断装配做没做，跟件数没关系，只跟「有没有声明过谁挨着谁」有关系。
+  const three = assess(board({
+    parts: [
+      { id: 'a', shape: 'box', dims: [10, 10, 10] },
+      { id: 'b', shape: 'box', dims: [10, 10, 10], at: [20, 0, 0] },
+      { id: 'c', shape: 'box', dims: [10, 10, 10], at: [40, 0, 0] },
+    ],
+  }))
+  assert.equal(three.stage.key, 'place', `三件全悬空该退回摆放（第 2 步），实际 ${three.stage.key}`)
+  assert.ok(three.progress < 0.3, `进度不该过 30%，实际 ${Math.round(three.progress * 100)}%`)
+  assert.doesNotMatch(three.next, /可以导出/, `全悬空的板子不能说可以导出：${three.next}`)
+  assert.match(three.next, /place|mount/, `下一步该教它怎么声明装配：${three.next}`)
+
+  // 反面：把同样的三件真正装起来（贴到同一块底板上），就该放行。
+  // 少了这一半，把门槛改成「永远返回 STAGES[1]」也能让上面全绿。
+  const assembled = assess(board({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [100, 60, 10] },
+      { id: 'b', shape: 'box', dims: [20, 20, 20], place: { on: 'base/top' } },
+      { id: 'c', shape: 'box', dims: [20, 20, 20], place: { on: 'base/top', at: [30, 0] } },
+    ],
+  }))
+  assert.notEqual(assembled.stage.key, 'place', `装起来了就不该停在摆放，实际 ${assembled.stage.key}`)
+})
+
 test('自评：没写 material 就不吹「估重 0.0 kg」', () => {
   const value = assess(board({
     parts: [
