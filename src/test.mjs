@@ -2766,6 +2766,45 @@ test('「套在轴上」的两个几何闸门各自都要挡住', () => {
   assert.equal(offsetReport.counts.clash, 1, '轴偏心戳在实心处，该报 clash')
 })
 
+test('相交轴锥齿轮副按配合处理，交错/平行轴的锥齿对仍然报 clash', () => {
+  // 真板子上 4 对「刀锥齿盘 ↔ 角锥齿轮」被报成穿模 8.07mm，而它们轴线的
+  // **交点距离是 0.00** —— 那是标准相交轴传动。OBB 把每件当圆柱，
+  // 两个半径 21.7 的圆柱中心距 23.76，包围盒必然重叠，可节锥本来就相切。
+  //
+  // 这条守卫只做**降噪**：把「相交轴锥齿」从 error 降成 fitlike。
+  // 下面正反各两组，证明它没被放宽成「锥齿轮怎么都不报」。
+
+  // 正例：真板子那对（交点距离 0，穿深 8.07）
+  const miter = build({
+    parts: [
+      { id: 'a', shape: 'bevel', dims: [40, 6.4], teeth: 24, hole: 15, at: [0, -52.2, 69], rot: [90, 0, 0] },
+      { id: 'b', shape: 'bevel', dims: [40, 6.4], teeth: 24, hole: 20, at: [16.8, -69, 69], rot: [0, 90, 0] },
+    ],
+  })
+  const miterReport = inspectBoard(miter.board)
+  assert.equal(miterReport.counts.clash, 0, '相交轴锥齿对不该报 clash')
+  assert.equal(miterReport.counts.fitlike, 1, '它该落进「按配合处理」那一列，而不是消失')
+
+  // 反例一：交叉轴（两轴垂直但**错开 6mm**，并不相交）——必须仍然报 clash。
+  // 这一组是关键：只判「两轴垂直」会把它放过，而它真的是两件硬怼在一起。
+  const skew = build({
+    parts: [
+      { id: 'a', shape: 'bevel', dims: [40, 20], teeth: 24, hole: 10, at: [0, 0, 0], rot: [90, 0, 0] },
+      { id: 'b', shape: 'bevel', dims: [40, 20], teeth: 24, hole: 10, at: [0, 0, 6], rot: [0, 90, 0] },
+    ],
+  })
+  assert.equal(inspectBoard(skew.board).counts.clash, 1, '交错轴的锥齿对是真的撞了，必须报 clash')
+
+  // 反例二：平行轴（den → 0）。锥齿对不可能是平行轴。
+  const parallel = build({
+    parts: [
+      { id: 'a', shape: 'bevel', dims: [40, 20], teeth: 24, hole: 10, at: [0, 0, 0], rot: [90, 0, 0] },
+      { id: 'b', shape: 'bevel', dims: [40, 20], teeth: 24, hole: 10, at: [30, 0, 0], rot: [90, 0, 0] },
+    ],
+  })
+  assert.equal(inspectBoard(parallel.board).counts.clash, 1, '平行轴上的两个锥齿轮是真的撞了，必须报 clash')
+})
+
 test('回归：齿轮套在轴上却没给内孔，提示补孔而不是让挪位置', () => {
   const { board } = build({
     parts: [
