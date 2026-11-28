@@ -902,8 +902,39 @@ test('紧固件和结构件也能只看名字就认出来', () => {
   }
 })
 
+test('描述里提到螺钉，不代表这件东西就是螺钉', () => {
+  // 回归：第 31 轮加紧固件词表的当天就踩了这个坑。
+  //
+  // 真板子上的 `上夹盘 内` 是个 ⌀34×7 的卡盘，desc 写着
+  // 「6× M4×12 沉头螺钉穿过刀盘拉紧另一侧夹盘」——那是一句
+  // **它怎么被装上**的说明。可 guessShape 把 label 和 desc 拼起来搜，
+  // 于是「螺钉」两个字把它整个变成了 bolt：一个 ⌀34 的卡盘长出
+  // 一颗 M34 的螺栓头（包围盒 51×51×23.8），立刻和进料盘、刀轮
+  // 穿模 11.9mm——错误信息还以为是「没有内孔的盘」。
+  //
+  // 判据：紧固件/结构件只看 label；desc 只在 label 认不出时补位，
+  // 且那几条不参与投票。齿轮不受影响——desc 里提到齿轮基本是真在说齿轮。
+  const clamp = build({
+    parts: [{
+      id: 'b1', label: '上夹盘 内', shape: 'cylinder', dims: [34, 7],
+      desc: 'Ø34×7 夹盘（内），6× M4×12 沉头螺钉穿过刀盘拉紧另一侧夹盘',
+    }],
+  })
+  assert.equal(clamp.board.parts[0].shape, 'cylinder', 'desc 里提到螺钉，不该把卡盘变成螺钉')
+  assert.deepEqual(clamp.board.parts[0].extent, [34, 34, 7], '包围盒该还是那个 ⌀34×7 的盘')
+
+  // 反过来：label 自己写着螺钉，就必须是 bolt。
+  const realScrew = build({ parts: [{ id: 's', label: 'M6 螺钉', shape: 'cylinder', dims: [6, 20] }] })
+  assert.equal(realScrew.board.parts[0].shape, 'bolt', 'label 写着螺钉就得是螺钉')
+
+  // 齿轮那族不受影响：desc 补位仍然有效（「斜齿轮」就是这么细分出来的）。
+  const gearFromDesc = build({
+    parts: [{ id: 'g', shape: 'cylinder', dims: [100, 16], desc: '这是斜齿轮，主动轮' }],
+  })
+  assert.equal(gearFromDesc.board.parts[0].shape, 'helical', 'desc 认得斜齿轮，这条不能被误伤')
+})
+
 test('销和螺钉不是一回事：尺寸顺序和默认值都不同', () => {
-  // 销没有头、没有螺纹，dims 是 [直径, 长度]。
   // 混进 bolt 的话，fasten 会去查「这颗销配多大的螺母」——一个没有螺纹的东西。
   const pin = build({ parts: [{ id: 'p', shape: 'pin', dims: [8, 40] }] }).board.parts[0]
   assert.deepEqual(pin.extent, [8, 8, 40], '销的包围盒就是 ⌀8 × 40 的光杆')

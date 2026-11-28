@@ -468,15 +468,41 @@ const MORPH_MAP = [
   ['角码|角件|角铁|L形支架|支架|bracket', 'bracket'],
 ]
 
-/** 从 label / desc 里读出「这是什么东西」。读不出返回 ''。 */
+/**
+ * 从 label / desc 里读出「这是什么东西」。读不出返回 ''。
+ *
+ * ⚠ 紧固件与结构件（MORPH_PART 那一族）**只看 label，不看 desc**。
+ *
+ * 这条区分是被真板子逼出来的：`上夹盘 内` 是个 ⌀34×7 的卡盘，
+ * 它的 desc 写着「6× M4×12 沉头螺钉穿过刀盘拉紧另一侧夹盘」——
+ * 那是一句**它怎么被装上**的说明，不是它是什么。可 guessShape 会把
+ * label 和 desc 拼起来搜，于是「螺钉」两个字把它整个变成了 `bolt`：
+ * 一个 ⌀34 的卡盘长出一颗 M34 的螺栓头（包围盒 51×51×23.8），
+ * 于是它立刻和进料盘、刀轮穿模 11.9mm —— 而上一条错误信息还以为
+ * 这是块「没有内孔的盘」。
+ *
+ * 齿轮那一族没有这个风险：desc 里提到齿轮通常是真的在说「这是个齿轮」，
+ * 而且它们本来就靠 desc 里的「斜齿/人字齿」来细分。紧固件不一样——
+ * 「用 M6 螺钉固定」几乎出现在每一份标准 desc 里，那是最常被提到的零件。
+ *
+ * 判据：只要 label 自己就写明了是什么，就用 label；只有 label 认不出来时，
+ * 才允许 desc 补位，而且补位时**紧固件那几条不参与**。
+ */
 export function guessShape(raw) {
   if (!raw || typeof raw !== 'object') return ''
-  const text = [raw.label, raw.desc, raw.name]
-    .filter((value) => typeof value === 'string')
-    .join(' ')
-  if (!text.trim()) return ''
+  const label = [raw.label, raw.name].filter((value) => typeof value === 'string').join(' ')
+  const desc = typeof raw.desc === 'string' ? raw.desc : ''
+  if (label.trim()) {
+    for (const [pattern, shape] of MORPH_MAP) {
+      if (new RegExp(pattern).test(label)) return shape
+    }
+  }
+  if (!desc.trim()) return ''
+  // 描述只在 label 认不出时补位，且紧固件/结构件那几条不参与投票——
+  // 「用 M6 螺钉固定」是装配说明，不是这件东西的名字。
   for (const [pattern, shape] of MORPH_MAP) {
-    if (new RegExp(pattern).test(text)) return shape
+    if (MORPH_PART.includes(shape)) continue
+    if (new RegExp(pattern).test(desc)) return shape
   }
   return ''
 }
