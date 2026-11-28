@@ -9153,6 +9153,31 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     const pinion = spins.get('pinion').rpm
     assert.equal(Math.abs(pinion), Math.abs(disc), '等齿数的 miter 对，转速大小该一样')
     assert.equal(Math.sign(pinion), -Math.sign(disc), '相交轴锥齿反向')
+
+    // ⚠ **不等齿数**的一组，必须单独钉。
+    //
+    // 上一组是 24 对 24 的 miter：直径相同，于是「按齿数比」和「按分度圆半径比」
+    // 给出同一个数（24/24 = 20/20 = 1）。变异测试因此放走了一个变异体——
+    // 把 stepOf 里 bevel 那一支删掉，边会掉进下面的带/链兜底，
+    // 而兜底照样算出 ratio=1、sign=-1，与正确答案分毫不差。
+    //
+    // 这一组 24 对 12：齿数比 0.5，半径比（20/10）却是 2 —— 差了 4 倍。
+    // 只有真的走 bevel 分支才对得上。
+    const reducer = normalize({
+      parts: [
+        { id: 'shaft', label: '刀轴', shape: 'cylinder', dims: [30, 200], at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'disc', label: '刀锥齿盘', shape: 'bevel', dims: [40, 6.4], teeth: 24, hole: 30, at: [0, -52.2, 0], rot: [90, 0, 0] },
+        { id: 'pinion', label: '小角锥齿轮', shape: 'bevel', dims: [20, 6.4], teeth: 12, hole: 20, at: [16.8, -69, 0], rot: [0, 90, 0] },
+      ],
+    }).board
+    reducer.parts.find((part) => part.id === 'shaft').spin = 240
+    const reduced = spinsOf(reducer).spins
+    assert.ok(reduced.has('pinion'), '不等齿数的锥齿副也得传转速')
+    assert.equal(
+      Math.abs(reduced.get('pinion').rpm),
+      Math.abs(reduced.get('disc').rpm) * 2,
+      '齿数 24 带 12，小轮该转两倍快——按半径比会算成一半，差 4 倍',
+    )
   })
 
   test('轴承座焊在机架上：转速表里不该有它，但同轴传动不能被它掐断', () => {

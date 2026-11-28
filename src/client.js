@@ -11026,12 +11026,6 @@ window.__ModuleLoader__.load({
      */
     const SUPPORT_SHAPES = ['bearing']
     
-    /** 这件是回转件吗（会转、且转速该被报出来）。 */
-    function isRotor(part) {
-      if (!part) return false
-      return SPIN_DECLARED_SHAPES.includes(part.shape) && !SUPPORT_SHAPES.includes(part.shape)
-    }
-    
     /**
      * 从几何推断传动拓扑。返回边表，每条边说清楚「谁带谁、什么关系、比是多少、凭什么这么认」。
      *
@@ -12014,10 +12008,15 @@ window.__ModuleLoader__.load({
         // 用 SPIN_DECLARED_SHAPES：锥齿轮不进传动比推断（相交轴是另一套算法），
         // 但只要 links 里声明过关系，转速就该照传——否则声明了也白声明。
         //
-        // ⚠ 支撑件（轴承座）要挡在这里：它和蜗杆**同轴**（轴从内孔里穿过去），
-        // 可它焊在机架上不转。镀进 speeds 的后果是摘要把四个铸件印成「1440rpm 正」，
-        // 而且动画会让它们跟着转。判据和 spinsOf 用同一个 isRotor。
-        if (!isRotor(part)) continue
+        // ⚠ 这里**不需要**再排支撑件（轴承座）。转动件的白名单本身就不含 bearing，
+        // 所以轴承座压根进不到 speeds 里——真板子上 simulate 一直是干净的，
+        // 脏的是 spinsOf（它对形状一个字都没筛，只要同轴就往下传）。
+        //
+        // 曾经在这里加过一道 `if (!isRotor(part)) continue`，变异测试证明它是
+        // 死代码：把这道闸门换回形状白名单，13 个变异体里它一个都杀不掉，
+        // 因为两条判据对「bearing 转不转」给出同一个答案。宁可删掉，也不留一道
+        // 看着在防守、其实永远不会触发的闸门——那会让人误以为这里有人把守。
+        if (!SPIN_DECLARED_SHAPES.includes(part.shape)) continue
         speeds.push({
           id: part.id,
           label: labelOf(part),
