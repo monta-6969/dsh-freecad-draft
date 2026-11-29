@@ -3075,6 +3075,23 @@ window.__ModuleLoader__.load({
      */
     const FROM = { user: 'user', model: 'model', measured: 'measured' }
 
+    /**
+     * 「量什么」的合法取值。
+     *
+     * `distance` 和 `displacement` 是同一件事：用户说的是「走了多少毫米」，
+     * 提示词里的示例写的是 `displacement`。只认一个就会让另一个静默降级成默认值，
+     * 而默认值恰好也是位移 —— 于是**看起来没坏，其实「量什么」被换掉了**
+     * （比如写了 `rotation` 打成 `rot`，就变成量位移了）。所以两个都收，统一成 displacement。
+     */
+    const OBSERVABLE_QUANTITIES = ['displacement', 'distance', 'rotation', 'angle', 'clamp', 'load-path']
+
+    /** 归一化的量名：distance → displacement，其余原样。 */
+    function observableQuantityOf(value) {
+      const raw = text(value, 20)
+      if (!OBSERVABLE_QUANTITIES.includes(raw)) return 'displacement'
+      return raw === 'distance' ? 'displacement' : raw
+    }
+
     function fromOf(value) {
       const raw = text(value, 12).toLowerCase()
       return FROM[raw] ? raw : FROM.model
@@ -3113,7 +3130,17 @@ window.__ModuleLoader__.load({
         for (const [key, value] of Object.entries(patch.requirements)) {
           if (value === undefined) continue
           if (key === 'inputs' || key === 'observables' || key === 'constraints' || key === 'workpieces') {
-            merged[key] = mergeById(listOf(base.requirements[key]), listOf(value))
+            // 和 normalizeDesign 走同一套兜底 id 规则：不写 id 的时候拿 part 认人。
+            // 只在这里写一遍「必须带 id」，模型就会在「第一次登记」时成功、
+            // 「下一轮补一条」时被静默丢掉。
+            merged[key] = mergeList(
+              listOf(base.requirements[key]),
+              listOf(value),
+              `requirements.${key}`,
+              undefined,
+              key === 'inputs' || key === 'observables' ? 'part' : key === 'workpieces' ? 'label' : null,
+              warnings,
+            )
             continue
           }
           if (key === 'delivery') {
@@ -3153,16 +3180,16 @@ window.__ModuleLoader__.load({
 
       // ---- modules（按 id）----------------------------------------------------
       if (patch.modules !== undefined) {
-        base.modules = mergeById(base.modules, listOf(patch.modules), (item) => normalizeModule(item, warnings))
+        base.modules = mergeList(base.modules, listOf(patch.modules), 'modules', (item) => normalizeModule(item, warnings), 'id', warnings)
       }
       if (patch.ports !== undefined) {
-        base.ports = mergeById(base.ports, listOf(patch.ports), (item) => normalizePort(item, warnings))
+        base.ports = mergeList(base.ports, listOf(patch.ports), 'ports', (item) => normalizePort(item, warnings), 'id', warnings)
       }
       if (patch.relations !== undefined) {
-        base.relations = mergeById(base.relations, listOf(patch.relations), (item) => normalizeRelation(item, warnings))
+        base.relations = mergeList(base.relations, listOf(patch.relations), 'relations', (item) => normalizeRelation(item, warnings), 'id', warnings)
       }
       if (patch.obligations !== undefined) {
-        base.obligations = mergeById(base.obligations, listOf(patch.obligations), (item) => normalizeObligation(item, warnings))
+        base.obligations = mergeList(base.obligations, listOf(patch.obligations), 'obligations', (item) => normalizeObligation(item, warnings), 'id', warnings)
       }
 
       // ---- decisions（**不可被模型静默改写**）----------------------------------
@@ -3176,7 +3203,7 @@ window.__ModuleLoader__.load({
 
       // ---- evidence（只能 append 或按 id 覆盖，不能整体清空）------------------
       if (patch.evidence !== undefined) {
-        base.evidence = mergeById(base.evidence, listOf(patch.evidence), (item) => normalizeEvidence(item, warnings))
+        base.evidence = mergeList(base.evidence, listOf(patch.evidence), 'evidence', (item) => normalizeEvidence(item, warnings), 'id', warnings)
       }
 
       // ---- 显式的整体清空：必须写明，且要留一条警告 ---------------------------
@@ -3185,7 +3212,15 @@ window.__ModuleLoader__.load({
         return { ok: true, design: emptyDesign(patch.requirements), warnings }
       }
 
-      return { ok: true, design: normalizeDesign(base, { quiet: true }).design, warnings }
+      // 最后统一走一遍 normalizeDesign 保证形状一致。
+      //
+      // 它的 warnings 必须**并进这一轮的 warnings**，不能丢：mergeDesign 自己那几条
+      // （认可条目不变量、数组丢项…）全在这一层产生，而「丢了哪几条」正是
+      // 「模型以为登记了、程序其实丢了」的唯一出口。以前这里 return 的是
+      // `normalizeDesign(base).design`，警告被静默吞掉 —— 上面 mergeList 报什么都白报。
+      const normalized = normalizeDesign(base, { quiet: true })
+      for (const item of normalized.warnings || []) if (!warnings.includes(item)) warnings.push(item)
+      return { ok: true, design: normalized.design, warnings }
     }
 
     /**
@@ -3235,23 +3270,77 @@ window.__ModuleLoader__.load({
       return out.filter(Boolean)
     }
 
-    function mergeById(previous, incoming, normalizeItem) {
+    /**
+     * 按 id 合并一组数组项。
+     *
+     * `fallbackId`：没写 id 时拿哪个字段当 id。
+     *
+     * 为什么需要它：`requirements.inputs` / `requirements.observables` 这两个数组
+     * 的「主人」是**零件**，不是记录本身。模型（和用户）天然会写
+     * `{part:"滑台", frame:"底座", expect:10}` —— 「量滑台相对底座走 10mm」，
+     * 这里面根本没有「这一条观测叫什么名字」这回事。
+     *
+     * 这里曾经要求必须写 id，没有就 `continue` **静默丢掉**，而且不报警。实测后果：
+     *   · 一份写了 observables + inputs 的设计状态，落盘后**两个数组都是空的**；
+     *   · `nextStep` 于是报「没说要量哪一件」「板上没有任何输入」；
+     *   · 模型照着这个提示去「补」一个它明明已经写过的东西，再写一遍还是不写 id，
+     *     再被丢一次——**死循环，而且每一轮都看不出是程序干的**。
+     * 缺输入不许判成结论为假；**给了输入却丢掉、再报「你没给」，更坏**：它会让人
+     * 以为是自己表达不清楚。
+     *
+     * 所以：能推的 id 推出来（part → obs/in），推不出来也**不静默丢**，报一条 warning
+     * 说明白丢了第几条、为什么。
+     */
+    function mergeById(previous, incoming, normalizeItem, fallbackId) {
       const out = listOf(previous).map((item) => ({ ...item }))
-      for (const raw of incoming) {
-        if (!isObject(raw)) continue
-        const id = cleanId(raw.id)
-        if (!id) continue
-        const at = out.findIndex((item) => item.id === id)
+      const dropped = []
+      for (let at0 = 0; at0 < incoming.length; at0 += 1) {
+        const raw = incoming[at0]
+        if (!isObject(raw)) {
+          dropped.push(`第 ${at0 + 1} 条不是对象`)
+          continue
+        }
+        // 没有 id 的时候按 fallbackId 指定的字段兜底：这两类数组的 id 就是那一件零件的 id。
+        const derived = fallbackId ? cleanId(raw[fallbackId]) : ''
+        const id = cleanId(raw.id) || derived
+        // **没有 id 也照样往下走**：normalizer 内部还会用序号兜一层（`obs1` / `in1`）。
+        // 以前这里在 id 空着时就 continue，于是 normalizer 里那些
+        // `cleanId(item.id) || cleanId(item.part) || 'obs'` 的兜底**永远执行不到** ——
+        // 兜底写在了走不到的地方，等于没写。
+        const at = id ? out.findIndex((item) => item.id === id) : -1
         if (raw.remove === true) {
           if (at >= 0) out.splice(at, 1)
           continue
         }
-        const normalized = normalizeItem ? normalizeItem(raw) : { ...raw, id }
-        if (!normalized) continue
-        if (at >= 0) out[at] = { ...out[at], ...normalized, id }
-        else out.push({ ...normalized, id })
+        const normalized = normalizeItem ? normalizeItem(raw, at0) : { ...raw, id }
+        const finalId = id || cleanId(normalized && normalized.id) || ''
+        if (!normalized || !finalId) {
+          dropped.push(`第 ${at0 + 1} 条既没写 id 也没写 ${fallbackId || '能当 id 的字段'}`)
+          continue
+        }
+        // 兜底出来的 id 要写回去：下一轮 mergeDesign 靠它认人，missing 的话又会重来一遍。
+        const patch = { ...normalized }
+        if (!cleanId(raw.id)) patch.from = normalized.from || FROM.model
+        if (at >= 0) out[at] = { ...out[at], ...patch, id: finalId }
+        else out.push({ ...patch, id: finalId })
       }
-      return out
+      return { list: out, dropped }
+    }
+
+    /**
+     * `mergeById` 的调用外壳：把「丢了哪几条」变成一条 warning。
+     *
+     * 一切「程序把用户/模型给的东西丢掉了」的地方都必须走这里，不许静默 continue。
+     * 见 mergeById 的长注释：静默丢弃 + 回头报「你没给」是最坏的一种组合。
+     */
+    function mergeList(previous, incoming, label, normalizeItem, fallbackId, warnings) {
+      const merged = mergeById(previous, incoming, normalizeItem, fallbackId)
+      if (merged.dropped.length && Array.isArray(warnings)) {
+        warnings.push(
+          `design.${label} 里有 ${merged.dropped.length} 条被忽略（${merged.dropped.slice(0, 3).join('；')}）`,
+        )
+      }
+      return merged.list
     }
 
     function normalizeModule(raw, warnings) {
@@ -3405,7 +3494,12 @@ window.__ModuleLoader__.load({
         id,
         label: text(raw.label, 200) || id,
         // 这一条是谁说的。approved 的 from 才有意义：模型自己批自己不算数。
-        from: fromOf(raw.from),
+        //
+        // `source` 是 `from` 的别名。用户原话是「哪些是我说的，哪些是它先假设的」，
+        // 而提示词/字段名一直是 `from`——两套词指同一件事，模型写哪个都对。
+        // 只认 from 的话，写了 source:'user' 的决定会静默变成 model，
+        // 于是「用户说过的话」在右栏和 mergeDecisions 里都降级成模型假设。
+        from: fromOf(raw.from || raw.source),
         status: ['proposed', 'approved', 'rejected', 'superseded'].includes(status) ? status : 'proposed',
         scope: ['layout', 'module', 'interface', 'detail'].includes(scope) ? scope : 'layout',
         // 认可时是第几版：之后要能说「第 4 版那会儿你认可的布局」。
@@ -3440,39 +3534,54 @@ window.__ModuleLoader__.load({
       const requirements = {
         task,
         purpose: text(requirementsRaw.purpose, 300),
-        workpieces: mergeById([], listOf(requirementsRaw.workpieces), (item) =>
+        workpieces: mergeList([], listOf(requirementsRaw.workpieces), 'requirements.workpieces', (item) =>
           isObject(item)
             ? { id: cleanId(item.id) || cleanId(item.label) || 'wp', label: text(item.label || item.id, 60), spec: text(item.spec, 60), from: fromOf(item.from) }
             : { id: cleanId(item) || 'wp', label: text(item, 60), from: 'user' },
-        ),
-        inputs: mergeById([], listOf(requirementsRaw.inputs), (item) => {
+        null, warnings),
+        // inputs / observables 的 id 兜底规则：
+        //   · 有 part 就用 part 名 —— 「量滑台」这件事本来就叫滑台，重复登记同一件是**改那一条**，
+        //     不是加一条新的。这也正好对上 mergeDesign 的 merge 语义。
+        //   · 没有 part 才用 'in'/'obs'，而且要带序号，否则两条无名输入会撞成一个 id 互相覆盖。
+        inputs: mergeList([], listOf(requirementsRaw.inputs), 'requirements.inputs', (item, at) => {
           if (!isObject(item)) return null
-          const id = cleanId(item.id) || cleanId(item.part) || 'in'
+          const part = cleanId(item.part)
+          const id = cleanId(item.id) || part || `in${at + 1}`
           return {
             id,
             // 输入的种类：转动 / 直线 / 力 / 人手。决定 probe 怎么算。
             kind: ['rotation', 'linear', 'force', 'manual'].includes(text(item.kind, 12)) ? text(item.kind, 12) : 'rotation',
             // 输入作用在哪一件上。没有件就没法量——所以这是 probe 的必需项。
-            part: cleanId(item.part),
+            part,
+            // 转速 / 线速度 / 力的大小。
+            //
+            // **`spin` 不许落到 `value` 里**。`spin` 的语义是「转多快」（rpm），
+            // `value` 配合 `unit` 才是「转多少 / 走多远」。两者混在一个字段里，
+            // 下游 `turnsOf` 看到空 unit 就会把 rpm 当成圈数——
+            // 实测差 6 倍，而且量测会报 `failed 实测 0`，看起来像机械问题。
+            // 所以 spin 单独存，`turns` 单独存；真正算圈数的是 `turns`。
             value: num(item.value),
+            spin: num(item.spin),
+            // 「转几圈」——缺它就算不出转角，量测会判 insufficient（不是 0）。
+            turns: num(item.turns),
             unit: text(item.unit, 12),
             from: fromOf(item.from),
           }
-        }),
-        observables: mergeById([], listOf(requirementsRaw.observables), (item) => {
+        }, 'part', warnings),
+        observables: mergeList([], listOf(requirementsRaw.observables), 'requirements.observables', (item, at) => {
           if (!isObject(item)) return null
-          const id = cleanId(item.id) || cleanId(item.part) || 'obs'
+          const part = cleanId(item.part)
+          const id = cleanId(item.id) || part || `obs${at + 1}`
           return {
             id,
             label: text(item.label, 60),
             // 要量谁
-            part: cleanId(item.part),
+            part,
             // 相对谁量。空 = 相对世界，那通常没意义——probe 会要求补。
             frame: cleanId(item.frame),
             // 量什么：位移 / 转角 / 夹紧 / 受力路径
-            quantity: ['displacement', 'rotation', 'angle', 'clamp', 'load-path'].includes(text(item.quantity, 20))
-              ? text(item.quantity, 20)
-              : 'displacement',
+            // `distance` 是用户最直白的说法（「走了多少」），等价于 displacement。
+            quantity: observableQuantityOf(item.quantity),
             axis: ['x', 'y', 'z'].includes(text(item.axis, 4).toLowerCase()) ? text(item.axis, 4).toLowerCase() : '',
             // 预期值：可以给数，也可以给算式（导程×圈数这种由程序展开，见 expectFromDrive）
             expect: num(item.expect) !== undefined ? designRound(item.expect) : text(item.expect, 60) || undefined,
@@ -3480,15 +3589,15 @@ window.__ModuleLoader__.load({
             unit: text(item.unit, 12) || 'mm',
             from: fromOf(item.from),
           }
-        }),
-        constraints: mergeById([], listOf(requirementsRaw.constraints), (item) => {
+        }, 'part', warnings),
+        constraints: mergeList([], listOf(requirementsRaw.constraints), 'requirements.constraints', (item, at) => {
           if (!isObject(item)) return null
           return {
-            id: cleanId(item.id) || 'c',
+            id: cleanId(item.id) || `c${at + 1}`,
             statement: text(item.statement || item.label, 200),
             from: fromOf(item.from),
           }
-        }),
+        }, null, warnings),
         delivery,
         // 来源：哪些是用户说的、哪些是模型先假设的。这一条要能一眼看出来。
         source: {
@@ -3771,7 +3880,6 @@ window.__ModuleLoader__.load({
      * 换句话说：这份 import 在浏览器里会被 build.mjs 剥掉，靠注入的那份顶上。
      */
 
-    
     /**
      * 草稿板的几何内核：归一化 → 网格 → 特征边 → 正交投影 → 可绘制列表。
      *
@@ -3790,7 +3898,7 @@ window.__ModuleLoader__.load({
      *
      * 单位：毫米；坐标：Z 轴朝上；角度：度（对外）/ 弧度（内部）。
      */
-    
+
     const SHAPES = {
       box: { dims: 3, defaults: [40, 40, 40], flat: true },
       plate: { dims: 3, defaults: [80, 40, 6], flat: true },
@@ -3841,9 +3949,9 @@ window.__ModuleLoader__.load({
       // 顶点和面，投影、上色、遮挡、导出全都照旧，外部模型在板子上就是一件普通零件。
       mesh: { dims: 3, defaults: [40, 40, 40], external: true },
     }
-    
+
     const SHAPE_NAMES = Object.keys(SHAPES)
-    
+
     /**
      * 形状的中文名，筛选面板上给人看。
      *
@@ -3883,15 +3991,15 @@ window.__ModuleLoader__.load({
       bracket: '角码',
       mesh: '外部网格',
     }
-    
+
     /** 取一个形状的中文名；认不出就退回 key（宁可显示英文，也不要空白）。 */
     function shapeLabel(shape) {
       return SHAPE_LABELS[shape] || (SHAPES[shape] && SHAPES[shape].mech) || shape || ''
     }
-    
+
     /** 机构形态（会真的改外形的那一组），供工具 schema / 摘要共用。 */
     const MECH_SHAPES = SHAPE_NAMES.filter((name) => SHAPES[name].mech)
-    
+
     const SHAPE_HINT =
       'box/plate [宽,深,高]；cylinder/sleeve [外径,长]；rod [直径,长]；sphere [直径]；cone [底径,顶径,高]；torus [外径,管径]；capsule [直径,长]；gear/helical/herringbone/bevel [分度圆直径,厚]（也可以只给 module+teeth 让它算）；sprocket [分度圆直径,厚]；pulley [外径,厚]；worm/screw [直径,长]；ratchet/geneva [外径,厚]；cam [基圆直径,升程,厚]；rack [长,宽,高]；link [中心距,宽,厚]；spring [中径,自由长度,线径]；bearing [外径,内径,宽]；'
       // 紧固件与结构件：装配里占件数最多的就是这些，写清尺寸顺序能省掉反复试错。
@@ -3899,10 +4007,10 @@ window.__ModuleLoader__.load({
       + 'pin [直径,长度]（光杆，没有头也没有螺纹——别用 bolt 代替）；'
       + 'yoke [宽,高,厚]（槽口朝 +Y，槽宽缺省 0.5×宽）；bracket [长,宽,板厚]（L 形，两安装面朝 −X / −Y）；'
       + 'mesh [包围盒宽,深,高]（外部导入的网格，外形在 mesh 里，dims 只当包围盒）'
-    
+
     /** 四个齿轮外形共用齿形轮廓与模数换算，别处按「是不是齿轮」分支时用它。 */
     const GEAR_SHAPES = ['gear', 'helical', 'herringbone', 'bevel']
-    
+
     /**
      * 靠 M 规格定尺寸的紧固件。
      *
@@ -3912,7 +4020,7 @@ window.__ModuleLoader__.load({
      * 而那是 M8 的螺母套在 M6 的杆上。
      */
     const FASTENER_SHAPES = ['bolt', 'nut', 'washer']
-    
+
     const PALETTE = {
       gray: '#8a8f98',
       blue: '#4aa3df',
@@ -3923,19 +4031,19 @@ window.__ModuleLoader__.load({
       purple: '#8a6fd1',
       yellow: '#d8b52a',
     }
-    
+
     const VIEWS = {
       iso: { yaw: -35, pitch: 32 },
       front: { yaw: 0, pitch: 0 },
       side: { yaw: 90, pitch: 0 },
       top: { yaw: 0, pitch: 89 },
     }
-    
+
     const LOW_CONFIDENCE = 0.4
-    
+
     /** 等级标签：板上自动算，模型不需要声明。 */
     const LEVEL_LABEL = ['L0 构想', 'L1 构造', 'L2 装配']
-    
+
     /**
      * 零件分层：一台机器就拆成这四层，画板按层显示/隐藏，便于「只看传动」「只看机壳」。
      * 写 role 时认英文键，也认中文/口语（"机壳"、"支架"、"齿轮"、"刀"），认不出就当固定件。
@@ -3948,7 +4056,7 @@ window.__ModuleLoader__.load({
     }
     const ROLE_KEYS = ['shell', 'fix', 'drive', 'act']
     const DEFAULT_ROLE = 'fix'
-    
+
     const ROLE_ALIASES = {
       shell: ['壳', '机壳', '外壳', '壳体', '机罩', '护罩', '罩', '机架外壳', 'case', 'housing', 'cover', 'shell',
         // 包起来的那层板子：罩、盖、窗。这些以前全落进固定件，四层里就永远只有两层有人。
@@ -3963,7 +4071,7 @@ window.__ModuleLoader__.load({
       act: ['执行', '执行机构', '末端', '末端执行器', '刀', '刀具', '锯', '钻头', '夹爪', '爪', '推杆', '喷嘴', '吸盘', '抓手', 'blade', 'cutter', 'gripper', 'tool', 'actuator', 'nozzle',
         '刀轮', '刀盘', '刀片', '刀刃', '铣刀', '切刀', '锯片', '切削'],
     }
-    
+
     /**
      * 把用户写的 role 归一到四个键之一；认不出返回空串（由调用方决定怎么兜底）。
      *
@@ -3999,14 +4107,14 @@ window.__ModuleLoader__.load({
       }
       return picked
     }
-    
+
     /** 按形状猜一个默认层：转的、传力的当传动件，其余算固定件。 */
     function guessRole(shape) {
       return ['gear', 'helical', 'herringbone', 'bevel', 'sprocket', 'pulley', 'worm', 'ratchet', 'screw', 'rack', 'geneva'].includes(shape)
         ? 'drive'
         : DEFAULT_ROLE
     }
-    
+
     /**
      * 取一件的分层，三档从硬到软：
      *   1. 板子里写死的 `role`  —— 这是作者说的，最算数（认中文/口语，认不出往下走）；
@@ -4027,14 +4135,14 @@ window.__ModuleLoader__.load({
       if (fromName) return fromName
       return guessRole(part && part.shape)
     }
-    
+
     /** 数一数每层有几件——摘要和 UI 都用它。 */
     function roleCounts(parts) {
       const counts = { shell: 0, fix: 0, drive: 0, act: 0 }
       for (const part of parts || []) counts[partRole(part)] += 1
       return counts
     }
-    
+
     /**
      * 按「层 + 形状」给零件分类，给画板上的筛选面板用。
      *
@@ -4068,7 +4176,7 @@ window.__ModuleLoader__.load({
       }
       return out
     }
-    
+
     /**
      * 「只看这几层」：把不要的层打上 hidden，不删零件——下标不变，摘要和图例仍然对得上。
      * 服务端渲染（出图给模型看）和画板（人在右栏看）用的是同一套几何代码，所以隐藏语义也只有一份。
@@ -4112,7 +4220,7 @@ window.__ModuleLoader__.load({
         return hiddenPart ? { ...part, hidden: true } : part
       })
     }
-    
+
     /** 把 hide/show 两种写法并成一份「藏起来」的层集合：hide 里有的藏，show 只留下那几层。 */
     function roleFilterOf(spec) {
       const raw = spec && typeof spec === 'object' ? spec : {}
@@ -4133,11 +4241,11 @@ window.__ModuleLoader__.load({
       }
       return hide
     }
-    
+
     /** 几何注释色（接头 / 端口），刻意不用材料色，免得和零件混淆。 */
     const ANNOTATION = { color: '#475569', light: '#a3b1c2' }
     const OPEN_PORT = { color: '#b45309', light: '#f0a94a' }
-    
+
     const DEG = Math.PI / 180
     const DEFAULT_COLOR = PALETTE.gray
     /**
@@ -4164,7 +4272,7 @@ window.__ModuleLoader__.load({
     // 一类重叠（支臂压进轴承座、蜗杆肋顶进门架梁）恰恰是焊死的，让模型写 bolt 是在撒谎，
     // 而以前的提示让它写 insert——那是「轴套装进孔」，两个盒子里根本走不通（实测 DRAFT_INVALID）。
     const LINK_KINDS = ['bolt', 'press', 'slide', 'pin', 'weld', 'auto']
-    
+
     /**
      * 传动副：a/b 直接写零件 id（不带 /端口）。画板会自动补出带、链、分度圆。
      *
@@ -4176,7 +4284,7 @@ window.__ModuleLoader__.load({
      * 电机转、下游一个都带不起来，而板子上那条 link 明明写得好好的。
      */
     const MECH_KINDS = ['belt', 'chain', 'mesh', 'rack', 'worm', 'coaxial', 'idler']
-    
+
     /**
      * 惰轮：带/链绕过去把转速带给它，但**它不参与传动比**。
      *
@@ -4193,7 +4301,7 @@ window.__ModuleLoader__.load({
      * 所以单独一个 kind：**转速照传（比 1），传动比不吃它**。
      */
     const IDLER_KINDS = ['idler']
-    
+
     /**
      * 描述 → 形态：只从「通用形状」升格（cylinder→gear 这种），已经写明机构形状的不动。
      * 所以「这是齿轮」既可以直接写 shape:"gear"，也可以只写 label:"齿轮" 让它自己长出来。
@@ -4245,7 +4353,7 @@ window.__ModuleLoader__.load({
       ['叉架|叉座|轴承叉|拨叉|yoke', 'yoke'],
       ['角码|角件|角铁|L形支架|支架|bracket', 'bracket'],
     ]
-    
+
     /**
      * 从 label / desc 里读出「这是什么东西」。读不出返回 ''。
      *
@@ -4284,7 +4392,7 @@ window.__ModuleLoader__.load({
       }
       return ''
     }
-    
+
     /** 形状能不能承接这次「描述升格」：只换外形兼容的，别把 block 硬当齿轮。 */
     function canMorph(from, to) {
       if (to === '') return false
@@ -4298,16 +4406,16 @@ window.__ModuleLoader__.load({
       }
       return false
     }
-    
+
     function clamp(value, low, high) {
       return value < low ? low : value > high ? high : value
     }
-    
+
     function alphaOf(confidence) {
       const c = clamp(typeof confidence === 'number' && isFinite(confidence) ? confidence : 0.5, 0, 1)
       return Math.round((0.1 + 0.7 * c) * 100) / 100
     }
-    
+
     function sanitizeColor(value) {
       if (typeof value !== 'string') return undefined
       const text = value.trim().toLowerCase()
@@ -4318,7 +4426,7 @@ window.__ModuleLoader__.load({
       if (long) return '#' + long[1]
       return undefined
     }
-    
+
     /** 零件 / 特征的稳定标识：字母数字和 - _，最多 16 字；大小写照原样保留，引用时按原样匹配。 */
     function sanitizeId(value) {
       if (typeof value !== 'string') return ''
@@ -4326,12 +4434,12 @@ window.__ModuleLoader__.load({
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$/.test(text)) return ''
       return text
     }
-    
+
     function hexToRgb(hex) {
       const text = typeof hex === 'string' ? hex : DEFAULT_COLOR
       return [parseInt(text.slice(1, 3), 16), parseInt(text.slice(3, 5), 16), parseInt(text.slice(5, 7), 16)]
     }
-    
+
     function rgbToHex(rgb) {
       const part = (value) => {
         const clamped = Math.round(clamp(value, 0, 255))
@@ -4339,19 +4447,19 @@ window.__ModuleLoader__.load({
       }
       return '#' + part(rgb[0]) + part(rgb[1]) + part(rgb[2])
     }
-    
+
     function scaleColor(hex, factor) {
       const rgb = hexToRgb(hex)
       return rgbToHex([rgb[0] * factor, rgb[1] * factor, rgb[2] * factor])
     }
-    
+
     /** 没给齿数时按尺寸猜一个好看的：齿太密在草稿里会糊成一条边。 */
     function defaultTeeth(shape, dims) {
       const span = dims[0]
       const raw = shape === 'ratchet' ? span / 14 : shape === 'sprocket' || shape === 'rack' ? span / 12 : span / 6
       return clamp(Math.round(raw), 6, shape === 'gear' ? 72 : 48)
     }
-    
+
     /** 外轮廓尺寸 [X, Y, Z]：机构形态按各自的真实外径算（齿顶圆、凸轮最大半径…）。 */
     function extentOf(shape, dims, extra) {
       const e = extra || {}
@@ -4445,32 +4553,32 @@ window.__ModuleLoader__.load({
           return [40, 40, 40]
       }
     }
-    
+
     /** 零件沿自身 Z 轴的厚度：镶套要按这个长度穿过宿主。extent[2] 对所有形状都成立。 */
     function axisSizeOf(part) {
       return part.extent[2]
     }
-    
+
     function finiteNumber(value) {
       return typeof value === 'number' && isFinite(value)
     }
-    
+
     function readTriple(value) {
       if (!Array.isArray(value) || value.length < 3) return null
       if (!finiteNumber(value[0]) || !finiteNumber(value[1]) || !finiteNumber(value[2])) return null
       return [value[0], value[1], value[2]]
     }
-    
+
     function readPair(value) {
       if (!Array.isArray(value) || value.length < 2) return null
       if (!finiteNumber(value[0]) || !finiteNumber(value[1])) return null
       return [value[0], value[1]]
     }
-    
+
     // ---------------------------------------------------------------------------
     // 参数化：params 表 + 安全的算术表达式
     // ---------------------------------------------------------------------------
-    
+
     /**
      * 一块板可以带一张参数表，尺寸/角度/齿数写成算式引用它：
      *
@@ -4483,7 +4591,7 @@ window.__ModuleLoader__.load({
      * 一块板的输入来自模型，能执行任意代码就等于把工具变成了 shell。
      */
     const PARAM_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
-    
+
     /** 递归下降求值；任何看不懂的东西返回 NaN，由调用方决定是警告还是忽略。 */
     function evalExpr(source, scope) {
       const text = String(source)
@@ -4571,7 +4679,7 @@ window.__ModuleLoader__.load({
         return NaN
       }
     }
-    
+
     /**
      * 把 params 表算成一份「名字 → 数字」。参数之间可以互相引用，所以按依赖轮着算：
      * 每一轮把还能算出来的补上，八轮还剩下的就是真的有环或真的写错了。
@@ -4612,7 +4720,7 @@ window.__ModuleLoader__.load({
       for (const [key, text] of pending) warnings.push(`params.${key} 算不出来（"${text}"）：引用了不存在的参数，或者是环`)
       return out
     }
-    
+
     /** 这些字段允许写成算式字符串。 */
     const NUMERIC_KEYS = new Set([
       'dims',
@@ -4633,7 +4741,7 @@ window.__ModuleLoader__.load({
       'offset',
       'spin',
     ])
-    
+
     /**
      * 把零件 spec 里「本该是数字」的字段按参数表算成数字。
      * 只下潜一层到 features（零件字段 + 特征字段），不认识的东西原样留着，
@@ -4695,15 +4803,15 @@ window.__ModuleLoader__.load({
       if (expr) part.expr = expr
       return part
     }
-    
+
     function invalid(field, message) {
       return { ok: false, error: { code: 'DRAFT_INVALID', field, message } }
     }
-    
+
     function round2(value) {
       return Math.round(value * 100) / 100
     }
-    
+
     /**
      * 三位小数。导程 / 螺距用得上：常见值是 5、4、2.5，但也有 1.25、0.8 这种，
      * 两位小数会把 1.25 留成 1.25（没问题），却把 0.755 抹成 0.76——
@@ -4712,13 +4820,13 @@ window.__ModuleLoader__.load({
     function round3(value) {
       return Math.round(value * 1000) / 1000
     }
-    
+
     /** 连杆两端销孔直径：给了 bore 特征就用它，否则按杆宽估。 */
     function linkPin(dims, features) {
       const bore = (features || []).find((feature) => feature.kind === 'bore')
       return bore ? bore.dia : round2(dims[1] * 0.34)
     }
-    
+
     function readFeature(raw, field, shape, extent, warnings) {
       if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
         return invalid(field, '特征必须是对象，如 { kind:"bore", dia:8 }')
@@ -4731,7 +4839,7 @@ window.__ModuleLoader__.load({
       const halfD = extent[1] / 2
       const halfH = extent[2] / 2
       const at = readPair(raw.at) || [0, 0]
-    
+
       if (kind === 'bore') {
         if (!finiteNumber(raw.dia) || raw.dia <= 0) {
           return invalid(`${field}.dia`, '孔需要一个正数直径 dia（毫米）')
@@ -4769,7 +4877,7 @@ window.__ModuleLoader__.load({
         }
         return { kind: 'bore', dia, at: [cx, cy], depth, through, z: halfH }
       }
-    
+
       if (kind === 'boss') {
         const dia = finiteNumber(raw.dia) && raw.dia > 0 ? raw.dia : Math.max(4, Math.min(extent[0], extent[1]) * 0.3)
         const height = finiteNumber(raw.height) && raw.height > 0 ? raw.height : 6
@@ -4783,7 +4891,7 @@ window.__ModuleLoader__.load({
         if (raw.bore !== undefined && !bore) warnings.push(`${field}.bore 必须小于凸台直径，已忽略`)
         return { kind: 'boss', dia, height, at: [cx, cy], bore, z: halfH }
       }
-    
+
       /**
        * 螺孔（tap）：一个孔 + 一圈示意螺纹。固定点位优先用它——「螺丝孔的示意」要的是
        * 「这里有个 M6」而不是「这里有个洞」，所以螺纹圈、沉孔台阶、螺距都画出来。
@@ -4865,7 +4973,7 @@ window.__ModuleLoader__.load({
           z: halfH,
         }
       }
-    
+
       const size = readPair(raw.size) || [Math.max(4, extent[0] * 0.3), Math.max(3, extent[1] * 0.2)]
       const length = Math.min(size[0], extent[0] - 2)
       const width = Math.min(size[1], extent[1] - 2)
@@ -4878,7 +4986,7 @@ window.__ModuleLoader__.load({
       const cy = clamp(at[1], -(halfD - width / 2), halfD - width / 2)
       return { kind: 'slot', at: [cx, cy], size: [length, width], depth, z: halfH }
     }
-    
+
     /**
      * 原始输入 → 板。只有「无法理解」才返回 ok:false；其余降级并写 warnings。
      */
@@ -4887,11 +4995,11 @@ window.__ModuleLoader__.load({
       // 0 / 负数 / 不给 = 不限件数；只有显式给了上限才用。
       const maxParts = finiteNumber(opts.maxParts) && opts.maxParts > 0 ? Math.floor(opts.maxParts) : HARD_PART_LIMIT
       const warnings = []
-    
+
       if (input === null || typeof input !== 'object' || Array.isArray(input)) {
         return invalid('$', '需要一个对象：{ title?, note?, view?, parts:[…], links?:[…] }')
       }
-    
+
       const rawParts = input.parts
       if (!Array.isArray(rawParts) || rawParts.length === 0) {
         return invalid('parts', 'parts 必须是非空数组，每件至少给 shape 和 dims')
@@ -4902,12 +5010,12 @@ window.__ModuleLoader__.load({
           `一次收到 ${rawParts.length} 件，超过 ${maxParts} 件的安全闸——件数本身不限，这多半是传错了内容（比如把整份表格当成零件列表）`,
         )
       }
-    
+
       const parts = []
       const usedIds = new Set()
       // 参数表先算出来：零件里的 dims/teeth/at 都可以写成引用它的算式。
       const params = resolveParams(input.params, warnings)
-    
+
       /**
        * 上一版存下来的算式：存盘的是数字，但 expr 记着它原本是「m*z」这种写法。
        * 只重算**这一版没有亲手指定的**字段——用户明确写了 dims:[999,12]，那就是他要 999，
@@ -4934,7 +5042,7 @@ window.__ModuleLoader__.load({
         }
         return copy
       }
-    
+
       for (let index = 0; index < rawParts.length; index += 1) {
         // 算式 → 数字。先用上一版记下的算式重算（改 params 就整块跟着变），再看这次新写的算式。
         // 没有 params 时这一步只负责提醒「你写了算式却没给参数表」。
@@ -5053,19 +5161,19 @@ window.__ModuleLoader__.load({
             dims.push(spec.defaults[position])
           }
         }
-    
+
         let color = sanitizeColor(raw.color)
         if (!color) {
           if (raw.color !== undefined) warnings.push(`${field}.color 无法识别，已用灰色`)
           color = DEFAULT_COLOR
         }
-    
+
         let confidence = 0.5
         if (finiteNumber(raw.confidence)) {
           confidence = clamp(raw.confidence, 0, 1)
           if (raw.confidence < 0 || raw.confidence > 1) warnings.push(`${field}.confidence 超出 0–1，已夹住`)
         }
-    
+
         let id = sanitizeId(raw.id)
         if (raw.id !== undefined && !id) warnings.push(`${field}.id 只接受小写字母数字和 - _，已自动编号`)
         if (id && usedIds.has(id)) {
@@ -5075,7 +5183,7 @@ window.__ModuleLoader__.load({
         if (!id) id = `p${parts.length + 1}`
         while (usedIds.has(id)) id = `p${parts.length + 1}${usedIds.size}`
         usedIds.add(id)
-    
+
         // 机构参数：齿数 / 头数 / 槽数。都是可选，缺了按尺寸猜。
         //
         // `teeth: 0` 是**合法输入**，意思是「这件没有齿」——回读一份板子时，
@@ -5099,7 +5207,7 @@ window.__ModuleLoader__.load({
         if (finiteNumber(raw.starts) && raw.starts >= 1) starts = clamp(Math.round(raw.starts), 1, 8)
         let slots = 4
         if (finiteNumber(raw.slots) && raw.slots >= 3) slots = clamp(Math.round(raw.slots), 3, 12)
-    
+
         // ---- 导程与螺距（丝杠 / 蜗杆）--------------------------------------------
         //
         // 为什么这一条必须有：量测要回答「电机转两圈、滑台走多远」，那个换算的
@@ -5117,7 +5225,7 @@ window.__ModuleLoader__.load({
         let lead = 0
         if (finiteNumber(raw.lead) && raw.lead > 0) lead = round3(raw.lead)
         else if (pitch > 0) lead = round3(pitch * starts)
-    
+
         // 螺旋角（斜齿/人字齿）：0 < 角 < 45°，缺省按形状给一个好看的。
         let helix = 0
         if (shape === 'helical' || shape === 'herringbone') {
@@ -5129,7 +5237,7 @@ window.__ModuleLoader__.load({
             if (raw.helix !== undefined) warnings.push(`${field}.helix 需要 0–45 之间的角度，已用 ${fallback}°`)
           }
         }
-    
+
         // 模数换算：写 module + teeth 就能算出分度圆直径（d = m·z），比直接报直径好核对。
         // 只对齿轮（直齿/斜齿/人字/锥齿）生效，且要两者都给了才替换 dims[0]。
         if (GEAR_SHAPES.includes(shape) && finiteNumber(raw.module) && raw.module > 0 && raw.teeth !== undefined) {
@@ -5139,11 +5247,11 @@ window.__ModuleLoader__.load({
             dims[0] = byModule
           }
         }
-    
+
         const extent = extentOf(shape, dims, { teeth })
         const label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim().slice(0, 24) : ''
         const desc = typeof raw.desc === 'string' && raw.desc.trim() ? raw.desc.trim().slice(0, 60) : ''
-    
+
         // ---- 特征 -------------------------------------------------------------
         const features = []
         const featureIds = new Set()
@@ -5198,7 +5306,7 @@ window.__ModuleLoader__.load({
             }
           }
         }
-    
+
         // 镶套/衬套必须有内孔；没有就按「没给」补一个，免得渲染出实心柱。
         let hole
         if (shape === 'sleeve') {
@@ -5343,7 +5451,7 @@ window.__ModuleLoader__.load({
             })
           }
         }
-    
+
         // ---- 端口 -------------------------------------------------------------
         const ports = []
         if (spec.flat) {
@@ -5384,7 +5492,7 @@ window.__ModuleLoader__.load({
           ports.push({ id: 'e0', kind: hole ? 'bore' : 'end', dia, p: [0, 0, -half], n: [0, 0, -1] })
           ports.push({ id: 'e1', kind: hole ? 'bore' : 'end', dia, p: [0, 0, half], n: [0, 0, 1] })
         }
-    
+
         // 连杆两端是销孔，齿条两端是安装面：这两类要各有一个能对上的端口。
         if (shape === 'link') {
           const pin = linkPin(dims, features)
@@ -5406,7 +5514,7 @@ window.__ModuleLoader__.load({
           ports.push({ id: 'faceX', kind: 'face', dia: 0, p: [-t, dims[1] / 2 - t, 0], n: [-1, 0, 0] })
           ports.push({ id: 'faceY', kind: 'face', dia: 0, p: [dims[0] / 2 - t, -t, 0], n: [0, -1, 0] })
         }
-    
+
         let declaredPorts = false
         if (raw.ports !== undefined) {
           if (!Array.isArray(raw.ports)) {
@@ -5446,7 +5554,7 @@ window.__ModuleLoader__.load({
             declaredPorts = true
           }
         }
-    
+
         // ---- 镶套引用 ---------------------------------------------------------
         let insert = null
         if (raw.insert !== undefined && raw.insert !== null) {
@@ -5461,7 +5569,7 @@ window.__ModuleLoader__.load({
           // 下界是用户的意图，丢了这个数就会一路被撑长。
           if (finiteNumber(raw.insert.wantLength)) insert.wantLength = raw.insert.wantLength
         }
-    
+
         // ---- 套装：把这一件套到宿主件的轴线上 --------------------------------
         //
         // 这是装配里出现频率最高、而以前**根本写不出来**的一条约束。
@@ -5504,7 +5612,7 @@ window.__ModuleLoader__.load({
             spin: raw.mount.spin !== false,
           }
         }
-    
+
         // ---- 位移与落座：不为「把一件挪到该在的位置」写坐标 -----------------------
         //
         // 真板子上有两处机械错误，都不是「写错尺寸」，而是「位置差一点」：
@@ -5545,7 +5653,7 @@ window.__ModuleLoader__.load({
           }
           moveSpec = { to: round2(to), from: fromId }
         }
-    
+
         let seatSpec = null
         if (raw.seat !== undefined && raw.seat !== null) {
           if (typeof raw.seat !== 'object' || Array.isArray(raw.seat)) {
@@ -5560,7 +5668,7 @@ window.__ModuleLoader__.load({
           }
           seatSpec = { on: onId, until: round2(until) }
         }
-    
+
         // ---- 落位引用：让这一件的某个面贴到宿主某一面的中心 -------------------
         let placeSpec = null
         if (raw.place !== undefined && raw.place !== null) {
@@ -5642,7 +5750,7 @@ window.__ModuleLoader__.load({
             turn: raw.place.turn !== false,
           }
         }
-    
+
         const at = readTriple(raw.at)
         // 分层：写什么认什么，没写就按形状猜（转的算传动，其余算固定）。
         const rawRole = raw.role === undefined || raw.role === null ? '' : raw.role
@@ -5670,7 +5778,7 @@ window.__ModuleLoader__.load({
           )
         }
         const material = rawMaterial || materialGuess || undefined
-    
+
         parts.push({
           id,
           label,
@@ -5727,9 +5835,9 @@ window.__ModuleLoader__.load({
           meshOffset: external ? external.offset : undefined,
         })
       }
-    
+
       const byId = new Map(parts.map((part) => [part.id, part]))
-    
+
       // ---- 接头 ---------------------------------------------------------------
       const links = []
       // 每条 batch 命中了多少对：落盘时写回 board 里，下一版（以及 draft_peek）
@@ -5922,7 +6030,7 @@ window.__ModuleLoader__.load({
           }
         }
       }
-    
+
       // ---- 位置约束的求解 -----------------------------------------------------
       //
       // 落位、镶套、啮合、自动排布都是**约束**，不是坐标：每版的坐标由几何算出来，只写约束不写数。
@@ -5935,11 +6043,11 @@ window.__ModuleLoader__.load({
       // 谁的位置是「用户手写的」：在外面记一遍再进求解。
       // 后面的自动排布会给没坐标的件塞临时 at，那之后再问「有没有 at」就分不清了。
       const givenAt = new Set(parts.filter((part) => Array.isArray(part.at)).map((part) => part.id))
-    
+
       const autoLane = parts.filter((part) => !part.at && !part.insert && !part.place)
       const autoIndex = new Map(autoLane.map((part) => [part.id, part]))
       for (const part of autoLane) delete part.auto
-    
+
       // 先跑一遍自动排布：给「还没落地、也没有任何约束」的件一个临时坐标。
       // 它只用来定「从动轮该在主动轮的哪一侧」，不是最终位置——下面还要清掉重解。
       {
@@ -5950,7 +6058,7 @@ window.__ModuleLoader__.load({
           cursor = part.at[0] + halfX + Math.max(8, part.extent[0] * 0.3)
         }
       }
-    
+
       // 啮合要保留「用户把从动轮摆在哪一侧」——清空 at 之前先把方位记下来，
       // 否则每版都会按默认的垂直方向重新摆，用户挪到下面去的从动轮会跳回右边。
       // 只要驱动件的位置可信就够了：从动轮的位置本来就是上一版算出来的，
@@ -5977,14 +6085,14 @@ window.__ModuleLoader__.load({
         // 两心恰好重合时没有「哪一侧」，就用默认的垂直方向。
         if (length > 1e-6) mesh.side = [flat[0] / length, flat[1] / length, flat[2] / length]
       }
-    
+
       const meshes = facing
-    
+
       // 齿条与蜗杆：同样是约束，同样每版重算。和啮合分开解，因为几何关系不一样——
       // 齿条是「分度线相切」，蜗杆是「两轴垂直交错、蜗杆分度圆与蜗轮分度圆相切」。
       const racks = racksToSolve(links, byId, parts)
       const worms = wormsToSolve(links, byId, parts)
-    
+
       // 蜗杆：保留「用户把蜗轮摆在哪一侧」，否则每版都按默认方向重摆。
       // 同样只认上一版真解过的位置，自动排布的临时坐标不算。
       for (const pair of worms) {
@@ -5998,7 +6106,7 @@ window.__ModuleLoader__.load({
         const length = Math.hypot(delta[0], delta[1], delta[2])
         if (length > 1e-6) pair.side = [delta[0] / length, delta[1] / length, delta[2] / length]
       }
-    
+
       // 齿条同理：记下齿轮在齿条哪一侧、沿线摆在哪一段。
       // 只有「上一版真的解过这一次」才记——自动排布塞的临时坐标不算意图，
       // 否则首版齿轮会被记在齿条下方，然后一直待在下面。
@@ -6014,14 +6122,14 @@ window.__ModuleLoader__.load({
         pair.along = dot3(delta, line.tangent)
         pair.side = dot3(delta, line.normal)
       }
-    
+
       // 谁进求解队列：靠约束定位的件。手写 at 的件不在其中——那是明确的位置意图，
       // 该由检查去报「中心距 200 ≠ 60」，而不是让求解器悄悄挪走。
       const solvedIds = (list) => list.filter((item) => !givenAt.has(item.driven.id)).map((item) => item.driven.id)
       const meshIds = new Set(solvedIds(meshes))
       const rackIds = new Set(solvedIds(racks))
       const wormIds = new Set(solvedIds(worms))
-    
+
       const pending = parts.filter(
         (part) =>
           part.insert ||
@@ -6051,7 +6159,7 @@ window.__ModuleLoader__.load({
         delete part.phaseSolved
         if (part.rotGiven !== true) delete part.rot
       }
-    
+
       /** 自动排布：按数组顺序沿 +X 把还没落地的件依次摆开。 */
       const autoPlace = (part) => {
         let cursor = 0
@@ -6067,7 +6175,7 @@ window.__ModuleLoader__.load({
         }
         return false
       }
-    
+
       /**
        * 这条 move 要的中心距，和「两个分度圆半径和」会不会打架？
        *
@@ -6094,7 +6202,7 @@ window.__ModuleLoader__.load({
         if (Math.abs(part.move.to - want) <= tol) return null
         return { want: round2(want), written: round2(part.move.to) }
       }
-    
+
       /**
        * move：和 from 这件保持指定的中心距。
        *
@@ -6188,7 +6296,7 @@ window.__ModuleLoader__.load({
         // 而轴上 +80 处明明坐着一个挡圈（近端面 +75），75 <= 200 被判成
         // 「在身后」跳过，齿轮照样被推到轴端。实测就是这个。
         const dir = ownOffset >= 0 ? 1 : -1
-    
+
         /**
          * 找「挡路的最近一面」。
          *
@@ -6229,10 +6337,7 @@ window.__ModuleLoader__.load({
         part.seatOn = againstHost ? host.id : undefined
         return true
       }
-    
-    
-    
-    
+
       /** 解一条约束。解出来返回 true；宿主还没就位返回 false；确实解不动返回 {field,message}。 */
       const solveOne = (part) => {
         // move / seat 排在最前：它们只改这一件自己的 at，不解别的特征。
@@ -6334,7 +6439,7 @@ window.__ModuleLoader__.load({
         if (wormPair) return solveWorm(wormPair, byId) === true
         return autoPlace(part)
       }
-    
+
       for (let pass = 0; pass < parts.length + 4 && pending.length; pass += 1) {
         let done = 0
         for (let index = pending.length - 1; index >= 0; index -= 1) {
@@ -6356,7 +6461,7 @@ window.__ModuleLoader__.load({
           `${labelOf(stuck)} 的依赖解不出来：要挂靠的那件既没有位置，也等着别人给它位置——多半是互相引用成了环，拆掉一环`,
         )
       }
-    
+
       const level = levelOf(parts, links)
       // ---- 设计状态 -------------------------------------------------------------
       //
@@ -6400,19 +6505,19 @@ window.__ModuleLoader__.load({
         design: designResult.design,
         warnings,
       }
-    
+
       if (designResult.warnings.length) board.designWarnings = designResult.warnings
-    
+
       const view = typeof input.view === 'string' && Object.prototype.hasOwnProperty.call(VIEWS, input.view) ? input.view : 'iso'
       if (input.view !== undefined && view !== input.view) warnings.push(`view 只能是 ${Object.keys(VIEWS).join('/')}，已用 iso`)
       board.view = view
       // 等级只认「人/模型明确声明过的东西」：写了 links 或用了 insert 才算 L2。
       // 自动认出来的贴合接头照样画、照样报，但不会自己把板抬到 L2。
       board.level = levelOf(parts, board.links)
-    
+
       return { ok: true, warnings, board }
     }
-    
+
     /**
      * 件名模式 → 是否命中。**只认三种通配写法**，不做正则、不做模糊匹配。
      *
@@ -6444,7 +6549,7 @@ window.__ModuleLoader__.load({
       if (!pattern.endsWith('*') && cursor !== name.length) return false
       return true
     }
-    
+
     /**
      * 件名开头的那一段工位：上/前/下/后、A角/B角/C角/D角，其余算「没工位」。
      *
@@ -6472,7 +6577,7 @@ window.__ModuleLoader__.load({
      * 逻辑用着）。结构词是可靠的那一半信息：一根梁不管摆在哪，它都是梁。
      */
     const FRAME_WORDS = /纵梁|横梁|门架|端框|肋板|机架|机座|底架|立柱|角铁|方管|搭扣|护罩|顶盖|侧板/
-    
+
     function stationOf(label) {
       const text = typeof label === 'string' ? label : ''
       // 机架构件横跨多个工位，它跟谁重叠都是「搭接」，不是「同工位内部」。
@@ -6485,7 +6590,7 @@ window.__ModuleLoader__.load({
       }
       return ''
     }
-    
+
     function levelOf(parts, links) {
       let base = 0
       for (const part of parts) {
@@ -6496,7 +6601,7 @@ window.__ModuleLoader__.load({
       if (links.length > 0) base = Math.max(base, 2)
       return base
     }
-    
+
     function portOwner(parts, ref) {
       const slash = ref.indexOf('/')
       if (slash <= 0) return null
@@ -6507,15 +6612,15 @@ window.__ModuleLoader__.load({
       const port = part.ports.find((item) => item.id === portId)
       return port ? { part, port } : null
     }
-    
+
     // ---------------------------------------------------------------------------
     // 增量编辑：上一版 + 这一版的改动 → 完整 spec
     // ---------------------------------------------------------------------------
-    
+
     function cloneJson(value) {
       return JSON.parse(JSON.stringify(value))
     }
-    
+
     /**
      * 把「上一版板子」和「这一次要改的东西」合并成一份完整 spec，交给 normalize 再校验一遍。
      *
@@ -6578,7 +6683,7 @@ window.__ModuleLoader__.load({
         // 设计状态跟着板子走。**不在这里清坐标**——它本来就不存坐标（见 design.js）。
         base.design = previous.design && typeof previous.design === 'object' ? cloneJson(previous.design) : emptyDesign()
       }
-    
+
       if (typeof input.title === 'string') base.title = input.title
       if (typeof input.note === 'string') base.note = input.note
       // 参数表是 merge 语义：只改提到的参数，没提到的接着上一版。
@@ -6589,7 +6694,7 @@ window.__ModuleLoader__.load({
         base.params = { ...base.params, ...input.params }
       }
       if (typeof input.view === 'string') base.view = input.view
-    
+
       const rawParts = input.parts
       if (rawParts !== undefined && !Array.isArray(rawParts)) {
         return invalid('parts', 'parts 必须是数组')
@@ -6598,13 +6703,13 @@ window.__ModuleLoader__.load({
       if (!reset && base.parts.length === 0 && list.length === 0 && input.links === undefined) {
         return invalid('parts', '板上还没有东西，第一版要给 parts')
       }
-    
+
       const indexOf = (id) => base.parts.findIndex((part) => part.id === id)
       let nextNumber = base.parts.reduce((max, part) => {
         const match = /^p(\d+)$/.exec(part.id)
         return match ? Math.max(max, Number(match[1])) : max
       }, 0)
-    
+
       for (let index = 0; index < list.length; index += 1) {
         const field = `parts[${index}]`
         const raw = list[index]
@@ -6620,7 +6725,7 @@ window.__ModuleLoader__.load({
               : 'add'
         const body = cloneJson(raw)
         delete body.op
-    
+
         if (op === 'remove') {
           const at = id ? indexOf(id) : -1
           if (at < 0) {
@@ -6631,7 +6736,7 @@ window.__ModuleLoader__.load({
           base.links = base.links.filter((link) => !String(link.a).startsWith(`${removed.id}/`) && !String(link.b).startsWith(`${removed.id}/`))
           continue
         }
-    
+
         if (op === 'add' || op === 'replace') {
           if (id && indexOf(id) >= 0) {
             if (op === 'add') {
@@ -6652,7 +6757,7 @@ window.__ModuleLoader__.load({
           base.parts.push(body)
           continue
         }
-    
+
         // patch
         const at = id ? indexOf(id) : -1
         if (at < 0) {
@@ -6693,7 +6798,7 @@ window.__ModuleLoader__.load({
         // 整件替换：新写的 expr 由 normalize 那边补，旧的不要留。
         target.id = id
       }
-    
+
       if (Array.isArray(input.links)) {
         for (const raw of input.links) {
           if (!raw || typeof raw !== 'object') continue
@@ -6710,9 +6815,9 @@ window.__ModuleLoader__.load({
           base.links.push(entry)
         }
       }
-    
+
       if (reset) base.links = Array.isArray(input.links) ? base.links : []
-    
+
       // ---- 设计状态：merge，不是替换 -------------------------------------------
       //
       // 这一条决定「关闭重开还能继续」能不能成立。语义和 params 一样：
@@ -6733,14 +6838,14 @@ window.__ModuleLoader__.load({
         warnings.push('reset:true 换方案，上一版的设计状态（含已认可的决定）已清空')
         base.design = emptyDesign()
       }
-    
+
       return { ok: true, spec: base, warnings }
     }
-    
+
     // ---------------------------------------------------------------------------
     // 端口坐标
     // ---------------------------------------------------------------------------
-    
+
     /**
      * 欧拉角（度，XYZ 内旋）→ 3×3 旋转矩阵。
      *
@@ -6763,7 +6868,7 @@ window.__ModuleLoader__.load({
         [-sy, cy * sx, cy * cx],
       ]
     }
-    
+
     function applyMatrix(m, v) {
       return [
         m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
@@ -6771,7 +6876,7 @@ window.__ModuleLoader__.load({
         m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
       ]
     }
-    
+
     /** 端口的世界坐标与轴向。镶套 / 接头 / 未接提示都用它。 */
     function portWorld(part, port) {
       const rotation = rotationMatrix(part.rot || [0, 0, 0])
@@ -6782,15 +6887,15 @@ window.__ModuleLoader__.load({
         n: applyMatrix(rotation, port.n),
       }
     }
-    
+
     function distance(a, b) {
       return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])
     }
-    
+
     // ---------------------------------------------------------------------------
     // 面与落位：让某一面贴到另一个零件的某一面上
     // ---------------------------------------------------------------------------
-    
+
     /**
      * 六个面在零件本地坐标里的定义（extent 为本地包围盒）。
      * u / v 是该面内的两个正交方向，用来解释用户给的 [u,v] 偏移。
@@ -6803,10 +6908,10 @@ window.__ModuleLoader__.load({
       back: { n: [0, 1, 0], c: (e) => [0, e[1] / 2, 0], u: [-1, 0, 0], v: [0, 0, 1] },
       front: { n: [0, -1, 0], c: (e) => [0, -e[1] / 2, 0], u: [1, 0, 0], v: [0, 0, 1] },
     }
-    
+
     /** 对面的那张面：零件「贴」上去时默认用它。 */
     const OPPOSITE_FACE = { top: 'bottom', bottom: 'top', left: 'right', right: 'left', front: 'back', back: 'front' }
-    
+
     const FACE_ALIASES = {
       top: 'top', up: 'top', '+z': 'top', z: 'top', 上: 'top', 顶: 'top', 顶面: 'top', 上面的: 'top', 上面: 'top',
       bottom: 'bottom', down: 'bottom', '-z': 'bottom', 下: 'bottom', 底: 'bottom', 底面: 'bottom', 下面: 'bottom',
@@ -6815,13 +6920,13 @@ window.__ModuleLoader__.load({
       back: 'back', '+y': 'back', y: 'back', 后: 'back', 后面: 'back', 后侧: 'back',
       front: 'front', '-y': 'front', 前: 'front', 前面: 'front', 前侧: 'front',
     }
-    
+
     /** 面名归一：认英文键、±x 写法和中文。认不出返回 ''。 */
     function faceKey(value) {
       if (typeof value !== 'string') return ''
       return FACE_ALIASES[value.trim().toLowerCase()] || ''
     }
-    
+
     /** 世界坐标下的一个面：中心点、法线、面内两个方向。 */
     function faceWorld(part, key) {
       const def = FACE_DEFS[key]
@@ -6836,17 +6941,17 @@ window.__ModuleLoader__.load({
         v: applyMatrix(rotation, def.v),
       }
     }
-    
+
     function dot3(a, b) {
       return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
     }
-    
+
     function crossNorm(a, b) {
       const c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
       const length = Math.hypot(c[0], c[1], c[2])
       return length < 1e-9 ? null : [c[0] / length, c[1] / length, c[2] / length]
     }
-    
+
     /** Rodrigues：把向量 from 转到 to 的最短旋转（3×3，行主序 m[i][j]）。 */
     function rotationBetween(from, to) {
       const a = [from[0], from[1], from[2]]
@@ -6866,7 +6971,7 @@ window.__ModuleLoader__.load({
       }
       return rotationAxisAngle(axis, Math.acos(cos))
     }
-    
+
     function rotationAxisAngle(axis, angle) {
       const cos = Math.cos(angle)
       const sin = Math.sin(angle)
@@ -6878,7 +6983,7 @@ window.__ModuleLoader__.load({
         [t * x * z - sin * y, t * y * z + sin * x, t * z * z + cos],
       ]
     }
-    
+
     /** 矩阵 → [rx,ry,rz] 度；与 rotationMatrix 的 Rz·Ry·Rx 次序配套。 */
     function eulerOf(m) {
       const ry = Math.asin(clamp(-m[2][0], -1, 1))
@@ -6898,7 +7003,7 @@ window.__ModuleLoader__.load({
       // 于是「同一个 rot 写两遍值不一样」，摘要里还会印出 `-0`。
       return [rx * deg, ry * deg, rz * deg].map((value) => Math.round(value * 1000) / 1000 + 0)
     }
-    
+
     /**
      * `place.on` 的写法：`"p1/top"`、`"p1@top"`、`"p1"`（默认取朝上的面），
      * 以及 **`"p1/f0"`：直接装到宿主那个孔上**。
@@ -6931,7 +7036,7 @@ window.__ModuleLoader__.load({
       if (sanitizeId(raw)) return { host: raw, face: 'top', hole: '' }
       return null
     }
-    
+
     /**
      * 落位：把这件的 `face` 贴到宿主的 `on` 面上，两面的中心对齐。
      *
@@ -6986,7 +7091,7 @@ window.__ModuleLoader__.load({
       }
       return null
     }
-    
+
     function placePart(part, host, spec) {
       // ---- 装到孔上 ----------------------------------------------------------
       //
@@ -7021,15 +7126,15 @@ window.__ModuleLoader__.load({
         const holeDepth = finiteNumber(hole.depth) ? Math.abs(hole.depth) : 0
         const blindHole = hole.through === false && holeDepth > 0
         const centerZ = blindHole ? mouthZ - holeDepth / 2 : 0
-    
+
         const local = applyMatrix(hostRot, [hole.at[0], hole.at[1], centerZ])
         const holeCenter = [host.at[0] + local[0], host.at[1] + local[1], host.at[2] + local[2]]
-    
+
         // 朝向：这件的本地 +Z 顺着孔轴。用户写了 rot 就不动。
         if (spec.turn !== false && part.rotGiven !== true) {
           part.rot = eulerOf(rotationBetween([0, 0, 1], axis))
         }
-    
+
         // **杆向 −Z 长、头底在原点是螺钉的约定**（见 boltMesh）。
         // 所以「拧到底」＝ 让头底落在宿主**朝外的那个表面**上，也就是孔口。
         // 第一版我另外拿 host.extent[2]/2 又加了一次，结果螺钉浮在板面上 5mm——
@@ -7085,7 +7190,7 @@ window.__ModuleLoader__.load({
       part.placedOn = { host: host.id, face: spec.on, own: spec.face }
       return true
     }
-    
+
     /** 落位需要的旋转：让这件的 face 法线朝宿主的面（反平行），绕面内法向不转。 */
     function orientTo(part, host, spec) {
       const hostFace = faceWorld(host, spec.on)
@@ -7096,7 +7201,7 @@ window.__ModuleLoader__.load({
       part.rot = eulerOf(matrix)
       return part.rot
     }
-    
+
     /**
      * 套装：把这件套到宿主的轴线上。
      *
@@ -7122,14 +7227,14 @@ window.__ModuleLoader__.load({
       part.mountedOn = { host: host.id, along: round2(along) }
       return true
     }
-    
+
     // ---------------------------------------------------------------------------
     // 检查：穿模 / 摆放角度 / 传动的轴不平行 / 该贴的没贴住
     // ---------------------------------------------------------------------------
-    
+
     /** 有轴向的形状：它们的「轴」必须摆正才谈得上装配。 */
     const AXIAL_SHAPES = ['cylinder', 'rod', 'sleeve', 'gear', 'helical', 'herringbone', 'bevel', 'sprocket', 'pulley', 'worm', 'screw', 'ratchet', 'geneva', 'bearing', 'spring', 'cone', 'capsule']
-    
+
     /** 零件的轴向包围盒（OBB）：中心 + 三条本地轴 + 三个半尺寸。 */
     function obbOf(part) {
       const rotation = rotationMatrix(part.rot || [0, 0, 0])
@@ -7143,7 +7248,7 @@ window.__ModuleLoader__.load({
         ],
       }
     }
-    
+
     function projectRadius(box, axis) {
       return (
         box.h[0] * Math.abs(dot3(axis, box.a[0])) +
@@ -7151,7 +7256,7 @@ window.__ModuleLoader__.load({
         box.h[2] * Math.abs(dot3(axis, box.a[2]))
       )
     }
-    
+
     /**
      * 两个 OBB 的穿透深度：分离轴定理（15 根轴）。
      * 返回 null 表示分开；否则返回最小重叠量（越小越是「刚好贴上」）。
@@ -7176,23 +7281,23 @@ window.__ModuleLoader__.load({
       }
       return best
     }
-    
+
     const TILT_TOL = 1.5
     const CLASH_TOL = 0.6
     const MESH_GAP_TOL = 0.12
-    
+
     /**
      * 圆盘类零件的「圆柱」真身：轴心、轴向、半径、半长。
      * 齿轮、带轮、链轮、轴承这些其实是圆的，用外接方块去判穿模会把「轴穿过盘心」
      * 这类正常配合报成几十毫米深的重叠——所以圆柱要按圆柱算。
      */
     const DISC_SHAPES = ['gear', 'helical', 'herringbone', 'bevel', 'sprocket', 'pulley', 'ratchet', 'geneva', 'bearing', 'cylinder', 'rod', 'sleeve', 'cam', 'cone', 'capsule', 'spring', 'worm', 'screw']
-    
+
     /** 零件的轴：本地 +Z 旋转到世界，归一化。 */
     function axisOfPart(part) {
       return applyMatrix(rotationMatrix(part.rot || [0, 0, 0]), [0, 0, 1])
     }
-    
+
     /**
      * 这件零件上「能穿过东西的孔」：世界坐标下的轴心线 + 半径。
      *
@@ -7229,7 +7334,7 @@ window.__ModuleLoader__.load({
       if (spec) return Number(spec[1])
       return (feature.dia || 0) + (feature.pitch || 0)
     }
-    
+
     function holesOf(part, options) {
       const opts = options || {}
       const out = []
@@ -7302,10 +7407,10 @@ window.__ModuleLoader__.load({
       }
       return out
     }
-    
+
     /** 这件零件像不像「一根轴」：能穿进孔里的那种细长件。 */
     const SHAFT_SHAPES = ['cylinder', 'rod', 'screw', 'worm']
-    
+
     /**
      * Q 是不是从 P 的某个孔里穿过去的？
      * 要求：两轴平行、Q 的轴心线落在孔口以内、Q 比孔细。
@@ -7351,7 +7456,7 @@ window.__ModuleLoader__.load({
       }
       return null
     }
-    
+
     function discOf(part) {
       if (!DISC_SHAPES.includes(part.shape)) return null
       const axis = axisOfPart(part)
@@ -7359,7 +7464,7 @@ window.__ModuleLoader__.load({
       const radius = Math.max(part.extent[0], part.extent[1]) / 2
       return { c: part.at || [0, 0, 0], axis, radius, half: part.extent[2] / 2 }
     }
-    
+
     /**
      * 圆柱 vs OBB 的穿透深度。
      *
@@ -7376,7 +7481,7 @@ window.__ModuleLoader__.load({
       const flat = (point) => [dot3(point, u), dot3(point, v)]
       const c2 = flat(cyl.c)
       const b2 = flat(box.c)
-    
+
       // OBB 在 (u,v) 平面上的四个角（取三条盒子轴在平面上的投影长度）
       const halfU = box.h[0] * Math.abs(dot3(u, box.a[0])) + box.h[1] * Math.abs(dot3(u, box.a[1])) + box.h[2] * Math.abs(dot3(u, box.a[2]))
       const halfV = box.h[0] * Math.abs(dot3(v, box.a[0])) + box.h[1] * Math.abs(dot3(v, box.a[1])) + box.h[2] * Math.abs(dot3(v, box.a[2]))
@@ -7424,7 +7529,7 @@ window.__ModuleLoader__.load({
         planar = cyl.radius - nearest
         if (planar <= 0) return null
       }
-    
+
       // 轴向：圆柱区间与盒子在该轴上的投影区间
       const alongCyl = dot3(box.c, axis) - dot3(cyl.c, axis)
       const alongBox = projectRadius(box, axis)
@@ -7432,7 +7537,7 @@ window.__ModuleLoader__.load({
       if (axial <= 0) return null
       return Math.min(planar, axial)
     }
-    
+
     /**
      * 两件之间的穿透深度。圆盘按圆柱算，其它按 OBB。
      * 返回 null 表示分开；否则返回最小重叠量（越小越是「刚好贴上」）。
@@ -7463,7 +7568,7 @@ window.__ModuleLoader__.load({
       if (discB) return cylinderObbPenetration(discB, boxA)
       return obbBoxPenetration(boxA, boxB)
     }
-    
+
     /**
      * 检查一块板。只读，不改板。
      *
@@ -7483,7 +7588,7 @@ window.__ModuleLoader__.load({
       const tiltTol = finiteNumber(opts.tiltTol) && opts.tiltTol > 0 ? opts.tiltTol : TILT_TOL
       const clashTol = finiteNumber(opts.clashTol) && opts.clashTol >= 0 ? opts.clashTol : CLASH_TOL
       const issues = []
-    
+
       // 「本来就是配合关系」的零件对：镶套、套装、传动副、显式接头。这些不算穿模。
       const allied = new Set()
       /**
@@ -7531,8 +7636,7 @@ window.__ModuleLoader__.load({
         if (part.mount && part.mount.hostId) claimOnly.delete(pairKey(part.id, part.mount.hostId))
       }
       for (const mech of mechs) claimOnly.delete(pairKey(mech.a, mech.b))
-    
-    
+
       /**
        * 回转件套在轴上：齿轮 / 带轮 / 轴承没写内孔时，几何上确实是「实心盘被轴贯穿」，
        * 但那句台词在装配里几乎必然是「这轮子该有个孔」。所以这种情况不报穿模，
@@ -7615,7 +7719,7 @@ window.__ModuleLoader__.load({
         }
         return { disc, shaft }
       }
-    
+
       /**
        * 一件是不是整件埋在另一件里面。
        *
@@ -7653,7 +7757,7 @@ window.__ModuleLoader__.load({
         if (!aInB && !bInA) return null
         return aInB ? { outer: b, inner: a } : { outer: a, inner: b }
       }
-    
+
       /** 一件身上最大的那个通孔直径；没有孔就是 0。判断「装不装得下」用。 */
       function holeDiaOf(part) {
         // 盲孔也算：判断的是「外件身上有没有能让内件落座的空腔」，
@@ -7663,12 +7767,12 @@ window.__ModuleLoader__.load({
         for (const hole of holes) best = Math.max(best, hole.radius * 2)
         return best
       }
-    
+
       /** 一件的「薄」方向最小尺寸：判断是不是贴面接触用。 */
       function thinnestOf(part) {
         return Math.min(...part.extent)
       }
-    
+
       /**
        * inner 是不是真的穿过 outer 那个指定的孔。
        *
@@ -7697,7 +7801,7 @@ window.__ModuleLoader__.load({
         )
         return perp <= best.radius + 1
       }
-    
+
       /**
        * 两件体积重叠时，判断这更像「配合」还是「干涉」。
        *
@@ -7723,7 +7827,7 @@ window.__ModuleLoader__.load({
         const perp = Math.hypot(d[0] - A[0] * along, d[1] - A[1] * along, d[2] - A[2] * along)
         const extentA = Math.hypot(a.extent[0], a.extent[1]) / 2
         const extentB = Math.hypot(b.extent[0], b.extent[1]) / 2
-    
+
         // 1. 同轴贯穿：共线、至少一件是回转体、**而且真的穿在对方的孔里**。
         //
         // 最后那半句是关键，不能省。只判「同轴」会把两种真错判成配合：
@@ -7755,7 +7859,7 @@ window.__ModuleLoader__.load({
           // 不要用 'clash' 提前下定论——那会跳过 buried，把「缺孔」报成「撞了」。
           return null
         }
-    
+
         // 2. 件套在孔里：任一件的孔装得下另一件的横向尺寸。
         //
         // 这条只在「另一件真的穿过这个孔」时成立。光比直径不够：
@@ -7765,7 +7869,7 @@ window.__ModuleLoader__.load({
         const holeB = holeDiaOf(b)
         if (holeA > 0 && fitsInHole(b, a, holeA)) return 'fit'
         if (holeB > 0 && fitsInHole(a, b, holeB)) return 'fit'
-    
+
         // 3. 面贴面：重叠深度远小于较薄那件的厚度——两件是贴着而不是插进去。
         //
         // 这条阈值要小心：两个一样大的 40mm 方块叠了 20mm，那是**真的各插进去一半**，
@@ -7773,7 +7877,7 @@ window.__ModuleLoader__.load({
         // 而要拿「其中较小那件的**沿重叠方向的厚度**」来比，且要求真的只是一层皮。
         const thin = Math.min(thinnestOf(a), thinnestOf(b))
         if (thin > 0 && depth < Math.min(thin, 8) * 0.55) return 'fit'
-    
+
         // 4. 一方极薄：卡簧、垫片、挡圈天生压在别人身上。
         //
         // ⚠ 但「薄」不等于「随便插多深都算配合」。
@@ -7794,7 +7898,7 @@ window.__ModuleLoader__.load({
         const thinB = thinnestOf(b)
         const thinOne = Math.min(thinA, thinB)
         if (thinOne <= 3 && depth <= Math.max(thinOne * 1.5, 3)) return 'fit'
-    
+
         // 5. 相交轴锥齿轮副 —— 这一支**已经不需要**了，原因要写清楚，免得下次有人又加回来。
         //
         // 以前锥齿副只在 links 里声明过的才算传动副，mechsOf 一条都认不出来。
@@ -7811,10 +7915,10 @@ window.__ModuleLoader__.load({
         // 读代码的人会以为「锥齿的降噪在这里做」，而实际做降噪的是 mechsOf。
         //
         // 所以删掉。要改锥齿的判定，只有 bevelPairGap 一处。
-    
+
         return 'clash'
       }
-    
+
       /**
        * 重叠的**形状**：判断这两件是「贴在一起」还是「插进去了」。
        *
@@ -7838,7 +7942,7 @@ window.__ModuleLoader__.load({
        */
       function overlapShape(boxA, boxB, depth) {
         if (!boxA || !boxB || !boxA.h || !boxB.h) return { kind: 'pierce', ratio: 1 }
-    
+
         // 世界轴对齐的半长。projectRadius(box, e_k) 就是这盒在第 k 根世界轴上的半宽。
         const worldAxis = [
           [1, 0, 0],
@@ -7852,7 +7956,7 @@ window.__ModuleLoader__.load({
         const volA = sizeA[0] * sizeA[1] * sizeA[2]
         const volB = sizeB[0] * sizeB[1] * sizeB[2]
         if (!(volA > 0) || !(volB > 0)) return { kind: 'pierce', ratio: 1 }
-    
+
         // 用「较薄那件」做基准：重叠体积占它多少。
         const thinIsA = volA <= volB
         const thinHalf = thinIsA ? halfA : halfB
@@ -7861,7 +7965,7 @@ window.__ModuleLoader__.load({
         const thinCenter = thinIsA ? boxA.c : boxB.c
         const thickCenter = thinIsA ? boxB.c : boxA.c
         const small = Math.min(volA, volB)
-    
+
         // 世界轴对齐下逐轴算重叠长度。
         // 注意这不是 15 轴 SAT 的结果，只是「轴对齐近似」——
         // 旋转件用轴对齐盒会略大，但**两侧都按同一口径放大**，
@@ -7873,16 +7977,16 @@ window.__ModuleLoader__.load({
         })
         const overlapVolume = overlap[0] * overlap[1] * overlap[2]
         const ratio = Math.min(1, overlapVolume / small)
-    
+
         const sorted = thinSize.slice().sort((x, y) => x - y)
-    
+
         // 贯穿：某一世上重叠吃掉了较薄件在该轴的全部 → 一件捅穿了另一件。
         // **这条要先判**：贯穿的件比例也可能很小（细长轴穿薄板），
         // 但那是真问题，不能被「比例小」降级成贴合。
         const through = sorted[0] > 0 && overlap.some((span, axis) => span >= thinSize[axis] * 0.95 - 1e-9)
         if (through) return { kind: 'through', ratio }
         if (ratio < 0.15) return { kind: 'contact', ratio }
-    
+
         // ---- 端部插入：重叠只发生在较薄件的**一端**，不是从中间捅出来 ----------
         //
         // 实测真板子：没被判成贴合的 clash 里，大部分重叠区间都贴着较薄件的一端。
@@ -7911,7 +8015,7 @@ window.__ModuleLoader__.load({
         }
         return { kind: 'pierce', ratio, endAxis, endFraction }
       }
-    
+
       /** 判为配合时给一句「它俩是怎么装在一起的」，帮用户把这层关系写进 board。 */
       function whatFitsHint(a, b) {
         // ⚠ 提示里的每个写法都必须真的走得通。这两条以前都让「用 insert」：
@@ -7944,9 +8048,9 @@ window.__ModuleLoader__.load({
         }
         return `${labelOf(a)} 与 ${labelOf(b)} 贴在一起；如果它们本来就是一体或焊在一起，写 links:[{a:"${a.id}", b:"${b.id}", kind:"weld"}]（栓接 bolt / 压配 press 同理），以后不再当穿模报`
       }
-    
+
       const boxes = parts.map((part) => ({ part, box: obbOf(part) })).filter((entry) => !entry.part.hidden)
-    
+
       // ---- 穿模 ---------------------------------------------------------------
       const missingBore = []
       const buried = []
@@ -8058,7 +8162,7 @@ window.__ModuleLoader__.load({
             }
             continue
           }
-    
+
           // 轴穿孔：这是机械里最普遍的配合，不是穿模。两个方向都试（谁穿谁都可能）。
           if (fitsThroughHole(a.part, b.part) || fitsThroughHole(b.part, a.part)) continue
           const pair = coaxialPair(a.part, b.part)
@@ -8122,7 +8226,7 @@ window.__ModuleLoader__.load({
             })
             continue
           }
-    
+
           // ---- 端部插入 + 宿主身上有孔 → 这是「装进去」，不是「撞上了」 ----------
           //
           // 实测真板子最能说明问题的一对：上内支臂（box 40×40×60）与上内轴承座
@@ -8155,7 +8259,7 @@ window.__ModuleLoader__.load({
               continue
             }
           }
-    
+
           // ---- 分区：是「配合」还是「干涉」 -------------------------------------
           //
           // 一块真实装配上几何重叠有三百多处，而其中绝大多数是**该重叠的**：
@@ -8180,7 +8284,7 @@ window.__ModuleLoader__.load({
             })
             continue
           }
-    
+
           // ---- 整件埋在另一件里：外件有孔就是配合，没孔才是缺特征 -----------------
           //
           // 这一条针对「刀轮和进料套管同轴、套管整根埋在刀轮里」「轴承座装进支臂」这类：
@@ -8205,7 +8309,7 @@ window.__ModuleLoader__.load({
             })
             continue
           }
-    
+
           const overlap = overlapShape(a.box, b.box, depth)
           issues.push({
             code: 'clash',
@@ -8218,7 +8322,7 @@ window.__ModuleLoader__.load({
           })
         }
       }
-    
+
       // ---- 「锥齿轮」写成了 cone -----------------------------------------------
       //
       // 实测这块 164 件的板子：8 个锥齿轮全是 shape:"cone"、dims:[40,27.3,6.4]——
@@ -8269,8 +8373,7 @@ window.__ModuleLoader__.load({
             + `现在这三个数是 cone 的 [底径, 顶径, 高]，第二个数（顶径${dims.length >= 2 ? ` ${round2(dims[1])}` : ''}）是圆锥收口，不是厚度`,
         })
       }
-    
-    
+
       // ---- 角度 ---------------------------------------------------------------
       for (const part of parts) {
         if (part.hidden || part.oblique === true) continue
@@ -8299,7 +8402,7 @@ window.__ModuleLoader__.load({
           })
         }
       }
-    
+
       // ---- 传动副的轴必须平行 ------------------------------------------------
       for (const mech of mechs) {
         const a = parts.find((part) => part.id === mech.a)
@@ -8488,7 +8591,7 @@ window.__ModuleLoader__.load({
           }
         }
       }
-    
+
       // ---- 套装的规格对不对得上 ----------------------------------------------
       //
       // mount 已经保证了两轴重合（坐标是算出来的，写错也错不到这来），所以这里要查的是
@@ -8520,7 +8623,7 @@ window.__ModuleLoader__.load({
         const ownDia = Math.min(part.extent[0], part.extent[1])
         const bore = part.hole || 0
         const shaftDia = Math.min(host.extent[0], host.extent[1])
-    
+
         if (bore > 0 && bore < shaftDia - 0.05) {
           issues.push({
             code: 'fit',
@@ -8541,7 +8644,7 @@ window.__ModuleLoader__.load({
           })
         }
       }
-    
+
       // ---- 轴没有伸到孔里 ----------------------------------------------------
       //
       // 「一根轴穿过两块支板的孔」是装配里最常见的结构，而它错起来最安静：
@@ -8646,7 +8749,7 @@ window.__ModuleLoader__.load({
           }
         }
       }
-    
+
       // ---- 该贴的贴住了没有 --------------------------------------------------
       for (const part of parts) {
         if (!part.placedOn) continue
@@ -8710,7 +8813,7 @@ window.__ModuleLoader__.load({
           })
         }
       }
-    
+
       // ---- 传动链的转速与转向 ------------------------------------------------
       // 传动比不是一句「i 1.5」的注释：给了 spin 之后每一件的转速、转向都由它算出来。
       // 一个件被两条路带动、算出来不同的转速 = 过约束（多半是齿数配错或链路重复声明）。
@@ -8724,7 +8827,7 @@ window.__ModuleLoader__.load({
           hint: '同一条传动链从两头算过来必须一致；齿数/直径比配错，或者同一对零件被声明了两次不同关系的传动副',
         })
       }
-    
+
       // ---- 传动盘认出来了却咬不上 ---------------------------------------------
       // 「看着是蜗杆副、中心距却不对」比「什么都不是」严重：它一定是个摆错的零件，
       // 而且因为摆错，整条链在这一点断开——电机转，后面全不动。
@@ -8778,8 +8881,7 @@ window.__ModuleLoader__.load({
             : `把 ${suspect.parts[1]} 沿两轴公垂线挪 ${round2(Math.abs(suspect.off))}mm，写到中心距 ${suspect.want}mm；差这一点点，链就是断的`,
         })
       }
-    
-    
+
       // ---- 传动链断在这儿 -----------------------------------------------------
       //
       // 上面那条只看「认出来了但摆错了」。还有一种更安静的断：**什么都没认出来**。
@@ -8812,7 +8914,7 @@ window.__ModuleLoader__.load({
         }
         for (const part of parts) if (!parentOf.has(part.id)) parentOf.set(part.id, part.id)
         for (const edge of spinEdges) join(edge.a, edge.b)
-    
+
         const rootOfSeed = new Set([...driveSeeds].map((id) => findRoot(id)))
         const groups = new Map()
         for (const part of parts) {
@@ -8838,7 +8940,7 @@ window.__ModuleLoader__.load({
           })
         }
       }
-    
+
       // ---- 紧固件对位：螺丝孔有没有对应的螺丝 --------------------------------
       //
       // 「完整的装配点位」不只是把螺孔画出来。画了 M6 的孔却一颗 M6 都没拧上去，
@@ -8883,7 +8985,7 @@ window.__ModuleLoader__.load({
           if (best) used.add(best.bolt.id)
           else unfilled.push(hole)
         }
-    
+
         if (unfilled.length) {
           const sample = unfilled
             .slice(0, 3)
@@ -8898,7 +9000,7 @@ window.__ModuleLoader__.load({
           })
         }
       }
-    
+
       // ---- 紧固件规格要对得上 ------------------------------------------------
       //
       // 螺栓、螺母、垫圈是**同一套标准**里的三个零件，规格必须一致：
@@ -8958,7 +9060,7 @@ window.__ModuleLoader__.load({
         }
         void byIdLocal
       }
-    
+
       // ---- 螺钉和它插的那个孔，粗细得对得上 ------------------------------------
       //
       // 上一节查的是「螺钉配螺母/垫圈」。这一节查**螺钉配孔**——那是另一回事。
@@ -9004,7 +9106,7 @@ window.__ModuleLoader__.load({
           })
         }
       }
-    
+
       // ---- 汇总与排序 ---------------------------------------------------------
       //
       // 排序这件事比多查一类问题更重要。真实板子上穿模几百条，断链四条；
@@ -9115,7 +9217,7 @@ window.__ModuleLoader__.load({
         missingBore.length = 0
         missingBore.push(...next)
       }
-    
+
       const all = missingBore.concat(buried, fits, issues)
       all.sort((x, y) => {
         const rank = rankOf(x) - rankOf(y)
@@ -9146,7 +9248,7 @@ window.__ModuleLoader__.load({
       }
       return { ok: true, counts, issues: all, families: familiesOf(all, new Map(parts.map((part) => [part.id, part]))) }
     }
-    
+
     /**
      * 把重复的穿模归成「族」，并给出一条**可以直接抄进 links 的 batch 声明**。
      *
@@ -9240,7 +9342,7 @@ window.__ModuleLoader__.load({
       const tail = labels.every((label) => label.endsWith(core)) ? '' : '*'
       return `${head}${core}${tail}`
     }
-    
+
     function familiesOf(issues, byId) {
       // ⚠ 这里**不能**复用 stationOf。
       //
@@ -9319,7 +9421,7 @@ window.__ModuleLoader__.load({
         if (!buckets.has(key)) buckets.set(key, { key, a: first, b: second, pairs: [] })
         buckets.get(key).pairs.push({ aId: first.id, bId: second.id, issue })
       }
-    
+
       // ---- 合族：把「同一设计意图、只是另一侧按位置起名」的细族并成粗族 -------------
       //
       // 真板子上「内支臂 × 门架 上梁」「内支臂 × 门架 下梁」「内支臂 × 门架 前撑」
@@ -9365,7 +9467,7 @@ window.__ModuleLoader__.load({
         bucket.key = `${bucket.a.shape}:${bucket.a.name}\u0000${bucket.b.shape}:${bucket.b.name}`
         bucket.issues = bucket.pairs.map((pair) => pair.issue)
       }
-    
+
       const out = []
       for (const bucket of coarse) {
         const depths = bucket.issues.map((issue) => (finiteNumber(issue.depth) ? issue.depth : 0))
@@ -9522,9 +9624,7 @@ window.__ModuleLoader__.load({
       out.sort((x, y) => y.count - x.count || y.maxDepth - x.maxDepth)
       return out
     }
-    
-    
-    
+
     /**
      * 接头报告：显式接头 + 自动认出来的（同轴且贴得很近）。
      * 未接的端口会带上「最近的那个」，这就是下一版要补的东西。
@@ -9550,7 +9650,7 @@ window.__ModuleLoader__.load({
       }
       const taken = new Set()
       const links = []
-    
+
       const push = (a, b, kind, auto) => {
         const gap = distance(a.p, b.p)
         const dot = a.n[0] * b.n[0] + a.n[1] * b.n[1] + a.n[2] * b.n[2]
@@ -9558,7 +9658,7 @@ window.__ModuleLoader__.load({
         taken.add(a.ref)
         taken.add(b.ref)
       }
-    
+
       // 镶套 → 宿主孔：几何上必然同心，直接算一处压配接头，不靠距离阈值。
       for (const part of parts) {
         if (!part.insert) continue
@@ -9568,7 +9668,7 @@ window.__ModuleLoader__.load({
         const b = entries.find((entry) => entry.partId === part.id)
         if (a && b && !taken.has(a.ref) && !taken.has(b.ref)) push(a, b, 'press', true)
       }
-    
+
       // 套装 → 宿主轴：这两件是**声明过的**装配关系，等于已经接上了。
       //
       // 但不给它编一条「接头」。端口是零件的两个**端面**，而套在轴中段的一个齿轮，
@@ -9587,7 +9687,7 @@ window.__ModuleLoader__.load({
         for (const entry of mine) taken.add(entry.ref)
         for (const entry of theirs) taken.add(entry.ref)
       }
-    
+
       for (const link of Array.isArray(board.links) ? board.links : []) {
         // 一条 link 的 a/b 有两种写法：
         //   端口引用 "p1/f0" —— 直接对到那一个端口
@@ -9624,8 +9724,7 @@ window.__ModuleLoader__.load({
         if (taken.has(a.ref) || taken.has(b.ref)) continue
         push(a, b, link.kind || 'bolt', false)
       }
-    
-    
+
       // 自动配对：只认「同轴且几乎贴住」，按间隙从小到大贪心。
       const pairs = []
       for (let i = 0; i < entries.length; i += 1) {
@@ -9647,7 +9746,7 @@ window.__ModuleLoader__.load({
         if (taken.has(pair.a.ref) || taken.has(pair.b.ref)) continue
         push(pair.a, pair.b, 'auto', true)
       }
-    
+
       const open = []
       for (const entry of entries) {
         if (taken.has(entry.ref)) continue
@@ -9670,14 +9769,14 @@ window.__ModuleLoader__.load({
           nearest,
         })
       }
-    
+
       return { links, open, total: entries.length, connected: taken.size }
     }
-    
+
     // ---------------------------------------------------------------------------
     // 网格
     // ---------------------------------------------------------------------------
-    
+
     function createMesh() {
       const verts = []
       const faces = []
@@ -9694,7 +9793,7 @@ window.__ModuleLoader__.load({
       }
       return { verts, faces, addPoint, addLoop, addFace }
     }
-    
+
     function circleLoop(cx, cy, cz, radius, segments) {
       const points = []
       for (let index = 0; index < segments; index += 1) {
@@ -9703,7 +9802,7 @@ window.__ModuleLoader__.load({
       }
       return points
     }
-    
+
     /** 绕 Z 轴的回转体：profile = [[半径, z], …]，支持首尾半径为 0 的尖点。 */
     function lathe(profile, segments, capBottom, capTop) {
       const verts = []
@@ -9722,7 +9821,7 @@ window.__ModuleLoader__.load({
         }
         rings.push({ ring })
       }
-    
+
       const faces = []
       for (let index = 0; index + 1 < rings.length; index += 1) {
         const lower = rings[index]
@@ -9741,7 +9840,7 @@ window.__ModuleLoader__.load({
           faces.push({ v: indices })
         }
       }
-    
+
       if (capBottom && rings[0] && rings[0].ring) {
         faces.push({ v: rings[0].ring.slice().reverse() })
       }
@@ -9750,7 +9849,7 @@ window.__ModuleLoader__.load({
       }
       return { verts, faces }
     }
-    
+
     function torusMesh(outer, tube) {
       const major = Math.max((outer - tube) / 2, 0.5)
       const minor = tube / 2
@@ -9776,7 +9875,7 @@ window.__ModuleLoader__.load({
       }
       return { verts, faces }
     }
-    
+
     function sphereProfile(diameter) {
       const r = diameter / 2
       const profile = []
@@ -9786,7 +9885,7 @@ window.__ModuleLoader__.load({
       }
       return profile
     }
-    
+
     function capsuleProfile(diameter, length) {
       const r = diameter / 2
       const half = length / 2
@@ -9802,7 +9901,7 @@ window.__ModuleLoader__.load({
       }
       return profile
     }
-    
+
     /** 方块/板：顶面（+Z）和底面（-Z）可以被孔、槽打穿；凸台从顶面长出来。 */
     function boxMesh(w, d, h, features, detail) {
       const x = w / 2
@@ -9819,17 +9918,17 @@ window.__ModuleLoader__.load({
         [x, y, z],
         [-x, y, z],
       ].map(mesh.addPoint)
-    
+
       mesh.addFace([corners[1], corners[2], corners[6], corners[5]])
       mesh.addFace([corners[0], corners[4], corners[7], corners[3]])
       mesh.addFace([corners[3], corners[7], corners[6], corners[2]])
       mesh.addFace([corners[0], corners[1], corners[5], corners[4]])
       const topFace = mesh.addFace([corners[4], corners[5], corners[6], corners[7]])
       const bottomFace = mesh.addFace([corners[0], corners[3], corners[2], corners[1]])
-    
+
       const holesOnTop = []
       const holesOnBottom = []
-    
+
       for (const feature of features || []) {
         if (feature.kind === 'bore') {
           const radius = feature.dia / 2
@@ -9847,7 +9946,7 @@ window.__ModuleLoader__.load({
           if (!feature.through) mesh.addFace(bottomLoop.slice())
           continue
         }
-    
+
         /**
          * 螺孔：和孔一样挖穿，但孔壁做成一圈「牙」——上下交替的内外两圈顶点连成螺距。
          * 这么画不追求造出真螺纹，只求一眼看出「这是螺丝孔，不是销孔」。
@@ -9915,7 +10014,7 @@ window.__ModuleLoader__.load({
           }
           continue
         }
-    
+
         if (feature.kind === 'slot') {
           const [length, width] = feature.size
           const hx = length / 2
@@ -9938,7 +10037,7 @@ window.__ModuleLoader__.load({
           mesh.addFace(bottomLoop.slice())
           continue
         }
-    
+
         if (feature.kind === 'boss') {
           const radius = feature.dia / 2
           const cx = feature.at[0]
@@ -9963,12 +10062,12 @@ window.__ModuleLoader__.load({
           }
         }
       }
-    
+
       if (holesOnTop.length) topFace.holes = holesOnTop
       if (holesOnBottom.length) bottomFace.holes = holesOnBottom
       return { verts: mesh.verts, faces: mesh.faces }
     }
-    
+
     /** 圆柱类：给了内孔就是管（衬套、带孔的柱）。 */
     function cylinderMesh(outer, length, inner) {
       const ro = outer / 2
@@ -9998,7 +10097,7 @@ window.__ModuleLoader__.load({
         false,
       )
     }
-    
+
     /** 管的孔壁：把法线朝轴心的那圈面标成内壁（投影时只画背对相机的那半边）。 */
     function markInnerWall(mesh, radius) {
       for (const face of mesh.faces) {
@@ -10016,11 +10115,11 @@ window.__ModuleLoader__.load({
         if ((normal[0] * cx + normal[1] * cy) / (r || 1) < -0.3) face.inner = true
       }
     }
-    
+
     // ---------------------------------------------------------------------------
     // 机构形态：轮廓挤出 / 回转 / 螺旋扫掠
     // ---------------------------------------------------------------------------
-    
+
     /** 平板类（齿条）上的通孔。螺孔也挖穿，只是盒体那边多画了螺纹。 */
     function featureHoles(features) {
       const holes = []
@@ -10030,7 +10129,7 @@ window.__ModuleLoader__.load({
       }
       return holes
     }
-    
+
     /**
      * 螺孔的真螺纹孔壁：沿孔壁旋一圈 60° 三角牙。
      *
@@ -10079,7 +10178,7 @@ window.__ModuleLoader__.load({
       // 孔口那一圈还是要留在「顶面挖洞」的表里，否则上面板是实心的。
       return wall
     }
-    
+
     /** 沉孔台阶（埋头螺钉的孔口）。原理/真实两种模式共用。 */
     function addCounterBore(mesh, feature, cx, cy, z, radius, holesOnTop) {
       const counterRadius = feature.counter.dia / 2
@@ -10094,7 +10193,7 @@ window.__ModuleLoader__.load({
       }
       mesh.addFace(floor.slice(), [small])
     }
-    
+
     function circle2D(cx, cy, radius, segments) {
       const points = []
       for (let index = 0; index < segments; index += 1) {
@@ -10103,7 +10202,7 @@ window.__ModuleLoader__.load({
       }
       return points
     }
-    
+
     /**
      * 正多边形轮廓，尖朝 +Y（`rotation` 可转）。六角头 / 六角螺母用它对边宽。
      * 传的是**对边宽的一半**（内切圆半径），不是外接圆——扳手尺寸说的是对边宽。
@@ -10119,7 +10218,7 @@ window.__ModuleLoader__.load({
       }
       return points
     }
-    
+
     /** 就地平移一个网格（顶点数组直接改，网格是自己的时候用）。 */
     function translateMesh(mesh, dx, dy, dz) {
       if (!mesh || !Array.isArray(mesh.verts)) return mesh
@@ -10130,7 +10229,7 @@ window.__ModuleLoader__.load({
       }
       return mesh
     }
-    
+
     /**
      * 在螺钉头顶上挖一个内六角沉坑（原理模式下「一眼认出这是内六角」的那一笔）。
      *
@@ -10184,7 +10283,7 @@ window.__ModuleLoader__.load({
       headMesh.faces = keep
       return headMesh
     }
-    
+
     function mergeMesh() {
       const verts = []
       const faces = []
@@ -10201,7 +10300,7 @@ window.__ModuleLoader__.load({
       }
       return { verts, faces }
     }
-    
+
     /**
      * 任意二维轮廓沿 Z 挤出（带孔）。齿轮/齿条/凸轮/棘轮/槽轮/连杆都走这一条路，
      * 所以「写个形状」和「真的长出齿」之间只差一个轮廓函数。
@@ -10219,7 +10318,7 @@ window.__ModuleLoader__.load({
       }
       return sum / 2
     }
-    
+
     /**
      * 凹轮廓的端面朝向问题，以及为什么修在 faceNormal 而不是挤出这一步。
      *
@@ -10255,7 +10354,7 @@ window.__ModuleLoader__.load({
       const bottom = mesh.addLoop(loop.map(([x, y]) => [x, y, -half]))
       const topHoles = []
       const bottomHoles = []
-    
+
       for (const hole of holes || []) {
         // 孔不规整绕向：孔的「实体在外侧」，它的绕向本来就该和外轮廓相反，
         // 调用方（circle2D / 齿形孔）给的就是这个朝向。这里一动反而把孔算成了实体
@@ -10270,7 +10369,7 @@ window.__ModuleLoader__.load({
           mesh.addFace([topLoop[index], topLoop[next], bottomLoop[next], bottomLoop[index]], null, true)
         }
       }
-    
+
       mesh.addFace(top.slice(), topHoles)
       mesh.addFace(bottom.slice().reverse(), bottomHoles.map((hole) => hole.slice().reverse()))
       for (let index = 0; index < top.length; index += 1) {
@@ -10279,7 +10378,7 @@ window.__ModuleLoader__.load({
       }
       return { verts: mesh.verts, faces: mesh.faces }
     }
-    
+
     /**
      * 扭转挤出：把同一个轮廓沿 Z 逐层旋转、逐层缩放后挤出。
      *
@@ -10318,7 +10417,7 @@ window.__ModuleLoader__.load({
         }
         rings.push({ ring, holeRings })
       }
-    
+
       for (let index = 0; index + 1 < rings.length; index += 1) {
         const lower = rings[index]
         const upper = rings[index + 1]
@@ -10337,14 +10436,14 @@ window.__ModuleLoader__.load({
           mesh.addFace([lower.ring[k], lower.ring[next], upper.ring[next], upper.ring[k]])
         }
       }
-    
+
       const first = rings[0]
       const last = rings[rings.length - 1]
       mesh.addFace(first.ring.slice().reverse(), first.holeRings.map((hole) => hole.slice().reverse()))
       mesh.addFace(last.ring.slice(), last.holeRings.map((hole) => hole.slice()))
       return { verts: mesh.verts, faces: mesh.faces }
     }
-    
+
     /** 斜齿轮：齿廓沿轴向匀速扭转（螺旋角越大，齿越斜）。 */
     function helicalMesh(pitchRadius, teeth, thickness, helix, hole) {
       const angle = (helix || 20) * DEG
@@ -10361,7 +10460,7 @@ window.__ModuleLoader__.load({
       }
       return twistedPrism(loop, layers, holes)
     }
-    
+
     /**
      * 人字齿轮：两半反向扭转，中间对成一个人字尖。
      *
@@ -10387,7 +10486,7 @@ window.__ModuleLoader__.load({
       }
       return twistedPrism(loop, layers, holes)
     }
-    
+
     /**
      * 锥齿轮：齿廓沿轴向一边收缩一边「收齿」。
      * 画出来是个截锥，齿顶圆从大端往小端变小——一眼看得出它跟直齿轮不是一回事。
@@ -10405,7 +10504,7 @@ window.__ModuleLoader__.load({
       }
       return twistedPrism(loop, layers, holes)
     }
-    
+
     /** 直齿轮轮廓：齿槽底 → 齿面 → 齿顶 → 齿面，逐齿绕一圈。 */
     function gearProfile(pitchRadius, teeth) {
       const module = (2 * pitchRadius) / teeth
@@ -10427,7 +10526,7 @@ window.__ModuleLoader__.load({
       }
       return points
     }
-    
+
     /** 链轮：齿矮而圆，齿槽深，看上去就是吃链条的那个轮。 */
     function sprocketProfile(pitchRadius, teeth) {
       const step = (Math.PI * 2) / teeth
@@ -10446,7 +10545,7 @@ window.__ModuleLoader__.load({
       }
       return points
     }
-    
+
     /** 棘轮：缓坡上升 + 径向直落的锯齿轮廓。 */
     function ratchetProfile(radius, teeth) {
       const step = (Math.PI * 2) / teeth
@@ -10463,7 +10562,7 @@ window.__ModuleLoader__.load({
       }
       return points
     }
-    
+
     /** 槽轮：圆盘上开 n 条开口槽（槽口朝外），拨盘销子从槽里进出。 */
     function genevaProfile(radius, slots) {
       const step = (Math.PI * 2) / slots
@@ -10487,7 +10586,7 @@ window.__ModuleLoader__.load({
       }
       return points
     }
-    
+
     /** 凸轮：偏心圆（升程从 0 到 rise 的余弦过渡），一眼能看出「转一圈顶一次」。 */
     function camProfile(baseRadius, rise) {
       const points = []
@@ -10499,7 +10598,7 @@ window.__ModuleLoader__.load({
       }
       return points
     }
-    
+
     /** 齿条：一侧是直边，另一侧长齿。 */
     function rackProfile(length, width, teeth) {
       const halfLength = length / 2
@@ -10534,7 +10633,7 @@ window.__ModuleLoader__.load({
       if (Math.abs(first[0] - last[0]) < 1e-9 && Math.abs(first[1] - last[1]) < 1e-9) points.pop()
       return points
     }
-    
+
     /** 连杆：两端半圆 + 直腰，形状就是「一根杆两头有销孔」。 */
     function linkProfile(length, width) {
       const radius = width / 2
@@ -10551,7 +10650,7 @@ window.__ModuleLoader__.load({
       }
       return points
     }
-    
+
     /**
      * 带轮的轮廓：两侧挡边 + 中间 V 槽的回转体 —— 外圆 + 那道槽 + 中心孔壁。
      *
@@ -10576,7 +10675,7 @@ window.__ModuleLoader__.load({
         [ri, -half],
       ]
     }
-    
+
     function pulleyMesh(outer, length, inner) {
       const ro = outer / 2
       const ri = Math.max(0.8, inner ? inner / 2 : ro * 0.3)
@@ -10585,16 +10684,16 @@ window.__ModuleLoader__.load({
       markInnerWall(mesh, ri)
       return mesh
     }
-    
+
     function normalize3(v) {
       const length = Math.hypot(v[0], v[1], v[2]) || 1
       return [v[0] / length, v[1] / length, v[2] / length]
     }
-    
+
     function cross3(a, b) {
       return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
     }
-    
+
     /** 沿折线扫掠一根圆管（弹簧、螺纹、蜗杆共用）。 */
     function sweepTube(path, radius, sides) {
       const verts = []
@@ -10651,7 +10750,7 @@ window.__ModuleLoader__.load({
       }
       return { verts, faces }
     }
-    
+
     /** 绕 Z 的螺旋线，offset 用于多头螺纹错开角度。 */
     function helixPath(radius, length, pitch, offset) {
       const turns = Math.max(1, length / Math.max(1, pitch))
@@ -10665,7 +10764,7 @@ window.__ModuleLoader__.load({
       }
       return points
     }
-    
+
     /**
      * 机螺钉 / 丝杆。
      *
@@ -10701,7 +10800,7 @@ window.__ModuleLoader__.load({
       }
       return mergeMesh.apply(null, parts)
     }
-    
+
     function wormMesh(diameter, length, starts) {
       const radius = diameter / 2
       const body = cylinderMesh(diameter, length, 0)
@@ -10714,14 +10813,14 @@ window.__ModuleLoader__.load({
       }
       return mergeMesh.apply(null, parts)
     }
-    
+
     function springMesh(meanDiameter, length, wire) {
       const radius = meanDiameter / 2
       const coil = Math.max(wire * 2.4, meanDiameter * 0.55)
       const path = helixPath(radius, length, coil, 0)
       return sweepTube(path, Math.max(0.5, wire / 2), 7)
     }
-    
+
     /** 轴承：外圈 + 内圈 + 一圈滚珠。 */
     function bearingMesh(outer, inner, width) {
       const ro = outer / 2
@@ -10766,7 +10865,7 @@ window.__ModuleLoader__.load({
       }
       return mergeMesh.apply(null, [outerRing, innerRing].concat(balls))
     }
-    
+
     /**
      * 外部网格（shape:"mesh"）→ 局部网格。
      *
@@ -10801,7 +10900,7 @@ window.__ModuleLoader__.load({
       }
       return mesh
     }
-    
+
     /**
      * 一份网格文件 → 一堆零件（`shape:"mesh"`）。
      *
@@ -10845,14 +10944,14 @@ window.__ModuleLoader__.load({
         return { ok: false, error: `${format.toUpperCase()} 读失败：${error && error.message ? error.message : String(error)}` }
       }
     }
-    
+
     function finishDecode(model, format) {
       if (!model || !model.parts || !model.parts.length) {
         return { ok: false, error: `读出来了，但里面没有一个三角面（${format}）` }
       }
       return { ok: true, format, model }
     }
-    
+
     /** 认不出格式时把开头几个字节打出来：比「未知格式」有用得多。 */
     function previewBytes(bytes) {
       const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || [])
@@ -10863,7 +10962,7 @@ window.__ModuleLoader__.load({
       }
       return head.length ? `"${head.join('')}"` : '（空文件）'
     }
-    
+
     /**
      * 读一份外部网格：校验、量包围盒、算居中平移量。
      *
@@ -10879,7 +10978,7 @@ window.__ModuleLoader__.load({
       const sourceVerts = Array.isArray(raw.verts) ? raw.verts : Array.isArray(raw.vertices) ? raw.vertices : null
       const sourceFaces = Array.isArray(raw.faces) ? raw.faces : Array.isArray(raw.triangles) ? raw.triangles : null
       if (!sourceVerts || !sourceVerts.length || !sourceFaces || !sourceFaces.length) return null
-    
+
       const verts = []
       for (const point of sourceVerts) {
         if (!Array.isArray(point) || point.length < 3) continue
@@ -10887,7 +10986,7 @@ window.__ModuleLoader__.load({
         verts.push([point[0], point[1], point[2]])
       }
       if (!verts.length) return null
-    
+
       const faces = []
       let dropped = 0
       for (const face of sourceFaces) {
@@ -10909,7 +11008,7 @@ window.__ModuleLoader__.load({
       }
       if (!faces.length) return null
       if (dropped) warnings.push(`${field}.mesh：丢掉 ${dropped} 个坏面（点不够或下标越界）`)
-    
+
       // 包围盒 → 尺寸与中心。中心同时就是「挪到原点」要减掉的那个量。
       let minX = Infinity
       let minY = Infinity
@@ -10932,7 +11031,7 @@ window.__ModuleLoader__.load({
       const offset = [(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2]
       return { mesh: { verts, faces }, dims, offset }
     }
-    
+
     function localMesh(part) {
       const dims = part.dims
       const features = part.features || []
@@ -11065,7 +11164,7 @@ window.__ModuleLoader__.load({
           return boxMesh(40, 40, 40, [])
       }
     }
-    
+
     /**
      * 螺钉（原理模式）：杆 + 头。dims = [螺纹大径, 杆长, 头高]。
      *
@@ -11109,7 +11208,7 @@ window.__ModuleLoader__.load({
       // mergeMesh 返回的是新对象——直接 return，别再把旧的 mesh 丢掉头。
       return mergeMesh(mesh, head)
     }
-    
+
     /** 粗牙螺纹的螺距（近似 ISO 261 粗牙系列）；超出表的按 1.25×√d 估。 */
     function threadPitchOf(dia) {
       const d = Math.max(1, dia)
@@ -11122,7 +11221,7 @@ window.__ModuleLoader__.load({
       }
       return picked ? coarse[picked] : Math.max(0.35, 1.25 * Math.sqrt(d) * 0.45)
     }
-    
+
     /**
      * 真实模式的螺纹杆：一条真的螺旋牙绕轴转上去。
      *
@@ -11152,7 +11251,7 @@ window.__ModuleLoader__.load({
       const ridgeTube = sweepTube(helixPath(rPitch, span, p, 0), ridge, 6)
       return mergeMesh(core, ridgeTube)
     }
-    
+
     /**
      * 米制螺纹紧固件的标准尺寸（mm）。
      *
@@ -11181,7 +11280,7 @@ window.__ModuleLoader__.load({
       20: { head: 30, headHeight: 20, nutAF: 30, nutHeight: 16, washerOD: 37, washerID: 21 },
       24: { head: 36, headHeight: 24, nutAF: 36, nutHeight: 19, washerOD: 44, washerID: 25 },
     }
-    
+
     /** 认 "M6" / "m6" / "M6×20" / "6" → 6；认不出返回 0。 */
     function metricSizeOf(text) {
       if (finiteNumber(text)) return text > 0 ? text : 0
@@ -11189,7 +11288,7 @@ window.__ModuleLoader__.load({
       const match = /^\s*m?\s*(\d+(?:\.\d+)?)\s*(?:[x×*]\s*(\d+(?:\.\d+)?))?\s*$/i.exec(text)
       return match ? Number(match[1]) : 0
     }
-    
+
     /**
      * 由 M 规格推一个标准件的整套尺寸。
      *
@@ -11214,7 +11313,7 @@ window.__ModuleLoader__.load({
           return null
       }
     }
-    
+
     /** 表里没有的规格：按上下两档线性内插；超大/超小按最近档等比。 */
     function scaleMetric(d) {
       const known = Object.keys(METRIC).map(Number).sort((a, b) => a - b)
@@ -11254,7 +11353,7 @@ window.__ModuleLoader__.load({
         washerID: mix('washerID'),
       }
     }
-    
+
     /** 内六角圆柱头的头径（ISO 4762）；表里没有的按 1.5d 估。 */
     function boltHeadDia(dia) {
       const d = finiteNumber(dia) ? dia : 0
@@ -11262,7 +11361,7 @@ window.__ModuleLoader__.load({
       const spec = METRIC[d] || scaleMetric(d)
       return spec ? Math.max(d + 0.5, spec.head) : Math.max(d + 1, d * 1.5)
     }
-    
+
     /**
      * 螺母：正六棱柱 + 中心孔。dims = [对边宽, 厚]，hole 缺省按 M 系列估。
      *
@@ -11288,7 +11387,7 @@ window.__ModuleLoader__.load({
       }
       return mergeMesh(body, thread)
     }
-    
+
     /** 垫圈：一个扁环。dims = [外径, 内径, 厚]。 */
     function washerMesh(outer, inner, thickness) {
       const o = Math.max(1, outer)
@@ -11296,12 +11395,12 @@ window.__ModuleLoader__.load({
       const t = Math.max(0.2, thickness)
       return prismMesh(circle2D(0, 0, o / 2, HOLE_SEGMENTS), t, [circle2D(0, 0, i / 2, HOLE_SEGMENTS)])
     }
-    
+
     /** 六角对边宽 → 孔径的粗估（M8 对边 13、孔 8.4 ≈ 0.65w）。 */
     function nutBoreFor(width) {
       return width * 0.65
     }
-    
+
     /**
      * 叉架：U 形，托住轴端 / 卡住销子的那种。
      * dims = [宽, 高, 厚]，槽口朝 +Y，槽宽缺省按 0.5 倍宽。
@@ -11332,7 +11431,7 @@ window.__ModuleLoader__.load({
       ]
       return prismMesh(loop, t, [])
     }
-    
+
     /**
      * 角码（L 形支架）：两块板成直角。dims = [长, 宽, 板厚]。
      * 轮廓是 L，沿厚度方向挤出——装配里最便宜的连接件，也最能体现「两件怎么固定」。
@@ -11351,7 +11450,7 @@ window.__ModuleLoader__.load({
       ]
       return prismMesh(loop, t, [])
     }
-    
+
     /**
      * 多边形面的法线。
      *
@@ -11392,22 +11491,22 @@ window.__ModuleLoader__.load({
       if (length < 1e-12) return [0, 0, 0]
       return [nx / length, ny / length, nz / length]
     }
-    
+
     const LIGHT = (() => {
       const raw = [-0.35, -0.55, 0.76]
       const length = Math.hypot(raw[0], raw[1], raw[2])
       return [raw[0] / length, raw[1] / length, raw[2] / length]
     })()
-    
+
     function shadeColor(hex, normal) {
       const lambert = Math.max(0, normal[0] * LIGHT[0] + normal[1] * LIGHT[1] + normal[2] * LIGHT[2])
       return { fill: scaleColor(hex, 0.74 + 0.34 * lambert), stroke: scaleColor(hex, 0.52) }
     }
-    
+
     // ---------------------------------------------------------------------------
     // 传动副：带 / 链 / 啮合
     // ---------------------------------------------------------------------------
-    
+
     /** 圆盘类零件的有效半径（带、链、啮合都按这个半径算切点）。 */
     function roundOf(part) {
       if (!part) return null
@@ -11444,14 +11543,14 @@ window.__ModuleLoader__.load({
       const pitch = GEAR_SHAPES.includes(part.shape) || part.shape === 'sprocket' ? part.dims[0] / 2 : diameter / 2
       return { radius: diameter / 2, pitch, axis, center: part.at || [0, 0, 0] }
     }
-    
+
     function centerGap(a, b, axis) {
       const delta = [b.at[0] - a.at[0], b.at[1] - a.at[1], b.at[2] - a.at[2]]
       const along = delta[0] * axis[0] + delta[1] * axis[1] + delta[2] * axis[2]
       const planar = [delta[0] - along * axis[0], delta[1] - along * axis[1], delta[2] - along * axis[2]]
       return { planar: Math.hypot(planar[0], planar[1], planar[2]), along, delta }
     }
-    
+
     /**
      * 两条**异面直线的公垂线距离**——交错轴传动（蜗杆副、准双曲面）的中心距就是它。
      *
@@ -11471,7 +11570,7 @@ window.__ModuleLoader__.load({
       if (!cross) return null
       return Math.abs(dot3(del, cross))
     }
-    
+
     /**
      * 两个锥齿轮是不是一对**相交轴**锥齿副（节锥相切）。
      *
@@ -11523,11 +11622,11 @@ window.__ModuleLoader__.load({
       if (!(gap <= 0.5) || !(reachA <= limitA) || !(reachB <= limitB)) return null
       return { gap, reachA, reachB }
     }
-    
+
     // ---------------------------------------------------------------------------
     // 啮合求解：声明 kind:"mesh" 就该真的咬上 —— 摆到中心距上 + 齿槽对上
     // ---------------------------------------------------------------------------
-    
+
     /**
      * 把「声明了啮合的那些件」拆成「谁跟着谁解」，让结果与 links 的书写顺序无关。
      *
@@ -11560,7 +11659,7 @@ window.__ModuleLoader__.load({
         pairs.push({ a, b })
       }
       if (!pairs.length) return []
-    
+
       // 并查集把「一根轴系」里的人凑到一起。
       const parent = new Map()
       const find = (id) => {
@@ -11583,14 +11682,14 @@ window.__ModuleLoader__.load({
         if (!parent.has(pair.b.id)) parent.set(pair.b.id, pair.b.id)
         union(pair.a.id, pair.b.id)
       }
-    
+
       const groups = new Map()
       for (const pair of pairs) {
         const root = find(pair.a.id)
         if (!groups.has(root)) groups.set(root, [])
         groups.get(root).push(pair)
       }
-    
+
       const out = []
       for (const group of groups.values()) {
         const members = []
@@ -11636,7 +11735,7 @@ window.__ModuleLoader__.load({
       }
       return out
     }
-    
+
     /**
      * 解一条啮合约束：把从动轮摆到「分度圆相切」的中心距上，相位解成齿对槽。
      *
@@ -11662,18 +11761,18 @@ window.__ModuleLoader__.load({
       if (!A || !B) return true
       const want = A.pitch + B.pitch
       if (!(want > 0)) return true
-    
+
       if (driven.place || driven.insert) {
         // 被另一条约束钉住了：中心距只能由那条算，这里别抢。
         return true
       }
-    
+
       // 同轴：主动轮正放、从动轮却歪着，就把从动轮摆正（用户手写的 rot 不动）。
       if (driven.rotGiven !== true && Math.abs(dot3(A.axis, B.axis)) < 0.995) {
         driven.rot = (driver.rot || [0, 0, 0]).slice()
         driven.axisSolved = true
       }
-    
+
       const axis = applyMatrix(rotationMatrix(driven.rot || [0, 0, 0]), [0, 0, 1])
       // 连心线方向：沿用快照里记下的方位（用户摆在从动轮哪一侧就留在哪一侧）。
       // 没有快照就取主动轮自己的 +X 方向——那正是自动排布的走向，
@@ -11706,7 +11805,7 @@ window.__ModuleLoader__.load({
       ]
       delete driven.auto
       driven.meshed = { driver: driver.id, distance: round2(want) }
-    
+
       if (driven.teeth && driver.teeth && driven.rotGiven !== true) {
         const rot = driven.rot || [0, 0, 0]
         const rotA = driver.rot || [0, 0, 0]
@@ -11727,11 +11826,11 @@ window.__ModuleLoader__.load({
       }
       return true
     }
-    
+
     // ---------------------------------------------------------------------------
     // 齿条 / 蜗杆：也是约束，也每版重算
     // ---------------------------------------------------------------------------
-    
+
     /**
      * 齿条：齿轮的分度圆要**切在齿条的分度线**上。
      *
@@ -11769,7 +11868,7 @@ window.__ModuleLoader__.load({
         return true
       })
     }
-    
+
     /**
      * 检查齿轮齿条那一对：齿轮中心到齿条分度线的距离要等于分度圆半径。
      * 齿条不是圆盘，roundOf 对它返回 null，所以这条检查不能挂在「两件都得有分度圆」那个前提上。
@@ -11794,7 +11893,7 @@ window.__ModuleLoader__.load({
         })
       }
     }
-    
+
     /** 齿条分度线：齿条本地 +Y 方向、离中心 高度/2 − 齿高 的那条线在世界里的位置。 */
     function rackPitchLine(rack) {
       const width = rack.dims[1]
@@ -11817,7 +11916,7 @@ window.__ModuleLoader__.load({
         axis: applyMatrix(rotation, [0, 0, 1]),
       }
     }
-    
+
     /**
      * 解一条齿条约束：把齿轮摆到「分度圆切齿条分度线」的位置上。
      *
@@ -11834,13 +11933,13 @@ window.__ModuleLoader__.load({
       const line = rackPitchLine(rack)
       const radius = info.pitch
       if (!(radius > 0)) return true
-    
+
       const gearAxis = applyMatrix(rotationMatrix(gear.rot || [0, 0, 0]), [0, 0, 1])
       // 齿条分度线方向就是齿轮的轴线方向时，两者不是齿轮齿条关系（更像带/链），不解。
       if (Math.abs(dot3(gearAxis, line.axis)) < 0.9) {
         return true
       }
-    
+
       // 沿线方向保留用户摆的位置：快照里记着「齿轮在齿条哪一段上」。没有快照就摆中间。
       const alongTangent = pair.along || 0
       // 齿轮在分度线的哪一侧就留在哪一侧，只把距离改成半径。
@@ -11860,7 +11959,7 @@ window.__ModuleLoader__.load({
       gear.racked = { rack: rack.id, radius: round2(radius) }
       return true
     }
-    
+
     /**
      * 蜗杆：两轴垂直**交错**（不是相交），蜗杆的分度圆与蜗轮的分度圆相切。
      *
@@ -11898,7 +11997,7 @@ window.__ModuleLoader__.load({
         return true
       })
     }
-    
+
     function solveWorm(pair, byId) {
       const worm = byId.get(pair.driver.id)
       const wheel = byId.get(pair.driven.id)
@@ -11909,7 +12008,7 @@ window.__ModuleLoader__.load({
       if (!W || !G) return true
       const want = W.pitch + G.pitch
       if (!(want > 0)) return true
-    
+
       // 蜗轮轴必须与蜗杆轴**垂直**（两轴交错，不是相交）。用户没自己写 rot 就摆正它。
       //
       // 约定（实测 rotationMatrix）：rot=[90,0,yaw] 把本地 +Z 转到 (sin yaw, −cos yaw, 0)。
@@ -11936,7 +12035,7 @@ window.__ModuleLoader__.load({
         }
         wheel.axisSolved = true
       }
-    
+
       // 蜗杆是基准；蜗轮摆到中心距上。方向必须是**两轴公垂线**方向——
       // 蜗杆横放（轴沿 −Y）时，蜗轮该往水平面里摆开，不能挑到竖直方向上去，
       // 否则蜗轮会悬在蜗杆正上方、看着像两件不相干的东西。默认取 +X，与自动排布同向。
@@ -11960,7 +12059,7 @@ window.__ModuleLoader__.load({
       wheel.wormed = { worm: worm.id, distance: round2(want) }
       return true
     }
-    
+
     /**
      * 板上声明的传动副 + 自动认出来的齿轮啮合（分度圆相切）。
      * 只补注释和带/链的实体，不动零件本身。
@@ -12000,7 +12099,7 @@ window.__ModuleLoader__.load({
           add('mesh', a.id, b.id, { auto: true })
         }
       }
-    
+
       // 蜗杆副也按几何认：两轴垂直、公垂线距离 = 两分度圆半径和。
       //
       // 这一段以前**没有**，于是只有 links 里显式写了 kind:"worm" 的才算传动副。
@@ -12049,7 +12148,7 @@ window.__ModuleLoader__.load({
           add('worm', a.id, b.id, { auto: true })
         }
       }
-    
+
       // 锥齿副：两轴**相交**、交点落在两件尺度内，就是一对节锥相切的锥齿。
       //
       // 这一段以前完全没有。后果是锥齿副在 mechsOf 里根本不存在，于是：
@@ -12072,7 +12171,7 @@ window.__ModuleLoader__.load({
       }
       return mechs
     }
-    
+
     /** 传动副的一句话说明，摘要里用。 */
     function mechText(mech, parts) {
       const list = Array.isArray(parts) ? parts : []
@@ -12106,7 +12205,7 @@ window.__ModuleLoader__.load({
       if (mech.kind === 'rack') return `齿条 ${name(a)}×${name(b)}`
       return `蜗杆 ${name(a)}×${name(b)}`
     }
-    
+
     // ---------------------------------------------------------------------------
     // 转速与转向：传动比不该只是摘要里的一行字
     // ---------------------------------------------------------------------------
@@ -12127,12 +12226,12 @@ window.__ModuleLoader__.load({
     // 而用户关心的是「这一级换没换向」，所以按相对转向来说最不容易看错。
     //
     // 一个件被两条路同时驱动、算出来的转速冲突 → 这是过约束，报出来。串联时两边一致就没事。
-    
+
     /** 间歇机构：转过一圈，从动件才动一格，其余时间是停着的。 */
     function isIntermittent(part) {
       return !!part && (part.shape === 'cam' || part.shape === 'geneva' || part.shape === 'ratchet')
     }
-    
+
     /**
      * 间歇运动的「此刻转到哪了」。
      *
@@ -12167,7 +12266,7 @@ window.__ModuleLoader__.load({
       }
       return (whole + fraction) * stepAngle
     }
-    
+
     /**
      * 从 from 传到 to，转速要乘多少、要不要换向。
      *
@@ -12244,7 +12343,7 @@ window.__ModuleLoader__.load({
       if (!A || !B || !(A.pitch > 0) || !(B.pitch > 0)) return null
       return { ratio: B.pitch / A.pitch, sign: reversesOf(mech, from, to) ? -1 : 1 }
     }
-    
+
     /** 这条传动副换不换向：true = 从动件与主动件转向相反。 */
     function reversesOf(mech, a, b) {
       if (mech.kind === 'belt') return mech.crossed === true
@@ -12266,7 +12365,7 @@ window.__ModuleLoader__.load({
       if (inner > 1e-6 && Math.abs(gap - inner) < Math.abs(gap - outer)) return false
       return true
     }
-    
+
     /**
      * 把 spin 沿着传动副推下去，得到每一件的转速与转向。
      *
@@ -12296,7 +12395,7 @@ window.__ModuleLoader__.load({
       const list = mechsOf(board).slice()
       const key = (a, b) => [a, b].sort().join("|")
       const seen = new Set(list.map((mech) => key(mech.a, mech.b)))
-    
+
       const seated = parts.filter((part) => Array.isArray(part.at) && roundOf(part))
       const parent = new Map(seated.map((part) => [part.id, part.id]))
       const find = (id) => {
@@ -12309,7 +12408,7 @@ window.__ModuleLoader__.load({
         const ry = find(y)
         if (rx !== ry) parent.set(rx, ry)
       }
-    
+
       // 并查集：两件轴线重合就并成一组（同一根物理轴）。
       //
       // ⚠ 这里**必须**调 coaxialGap，不能自己再写一份容差。
@@ -12337,7 +12436,7 @@ window.__ModuleLoader__.load({
           gaps.set(key(a.id, b.id), { along: gap.along, perp: gap.perp })
         }
       }
-    
+
       const groups = new Map()
       for (const part of seated) {
         const root = find(part.id)
@@ -12363,8 +12462,7 @@ window.__ModuleLoader__.load({
       }
       return list
     }
-    
-    
+
     function spinsOf(board) {
       const parts = Array.isArray(board && board.parts) ? board.parts : []
       const byId = new Map(parts.map((part) => [part.id, part]))
@@ -12372,7 +12470,7 @@ window.__ModuleLoader__.load({
       const spins = new Map()
       const racks = new Map()
       const loops = []
-    
+
       // 邻接表：一个件连着哪些传动副。
       const edges = new Map()
       for (const part of parts) edges.set(part.id, [])
@@ -12381,7 +12479,7 @@ window.__ModuleLoader__.load({
         edges.get(mech.a).push(mech)
         edges.get(mech.b).push(mech)
       }
-    
+
       // 种子只认**显式写了 spin 的件**。
       //
       // 这里一度想改成「没写 spin 就按名字里的电机自动挑一个」，好让 drive 断链检查
@@ -12464,7 +12562,7 @@ window.__ModuleLoader__.load({
       }
       return { spins, racks, loops, seeds: seeds.map((part) => part.id) }
     }
-    
+
     /** 传动链的文字：i、转速、转向。摘要里用它，不再是「i 1.5」一行字。 */
     function driveText(board) {
       const parts = Array.isArray(board && board.parts) ? board.parts : []
@@ -12494,12 +12592,12 @@ window.__ModuleLoader__.load({
       if (loops.length) bits.push(`过约束 ${loops.length} 处`)
       return bits.join(' ')
     }
-    
+
     function wrapAngle(value) {
       const twoPi = Math.PI * 2
       return ((value % twoPi) + twoPi) % twoPi
     }
-    
+
     // ---------------------------------------------------------------------------
     // 传动拓扑：把「摆在一块板上的零件」认成「一条能动的传动链」
     // ---------------------------------------------------------------------------
@@ -12515,7 +12613,7 @@ window.__ModuleLoader__.load({
     //
     // 认错的代价是「凭空多一条传动链」，所以每条边都带 confidence 和依据（为什么认成这个），
     // 检查器把低置信度的单独列出来让人过目——这比默默不动手强。
-    
+
     /** 两件是不是同一根轴：轴平行 + 中心线重合（横向偏差在容差内）。 */
     function coaxialGap(a, b) {
       const A = roundOf(a)
@@ -12531,15 +12629,15 @@ window.__ModuleLoader__.load({
       const slack = Math.max(0.6, Math.min(A.radius, B.radius) * 0.12)
       return { perp, along, parallel, slack, ok: perp <= slack }
     }
-    
+
     /**
      * 过轴线的件：只有这些能「转起来」，其余（机架、肋板、锥齿盘…）当静止件。
      * bevel 虽然转，但它是相交轴，不在这套平行轴/垂直轴的计算里，单独排除。
      */
     const SPIN_SHAPES = ['gear', 'helical', 'herringbone', 'sprocket', 'pulley', 'ratchet', 'geneva', 'cam', 'worm', 'screw']
-    
+
     /**
-    
+
      * 「会转」但**不进传动比推断**的形状。
      *
      * 上面的 SPIN_SHAPES 兼着两个身份：① 判定「这件转不转」（动画要不要让它转）
@@ -12555,7 +12653,7 @@ window.__ModuleLoader__.load({
      * 转速就照传。声明是用户的判断，不该被「我推断不出来」连坐。
      */
     const SPIN_DECLARED_SHAPES = [...SPIN_SHAPES, 'bevel']
-    
+
     /**
      * 固定在机架上、**永远不是回转件**的形状。
      *
@@ -12578,7 +12676,7 @@ window.__ModuleLoader__.load({
      * 但留着它当代导点更稳妥，将来要做「轴承内外圈分别有转速」时也有地方挂。
      */
     const SUPPORT_SHAPES = ['bearing']
-    
+
     /**
      * 从几何推断传动拓扑。返回边表，每条边说清楚「谁带谁、什么关系、比是多少、凭什么这么认」。
      *
@@ -12591,14 +12689,14 @@ window.__ModuleLoader__.load({
       const declared = new Set()
       const key = (a, b) => [a, b].sort().join('|')
       for (const mech of mechs) declared.add(key(mech.a, mech.b))
-    
+
       const edges = []
       const suspects = { wormBest: new Map(), list: [] }
       const add = (from, to, kind, ratio, axis, extra) => {
         if (from === to) return
         edges.push(Object.assign({ from, to, kind, ratio, axis }, extra || {}))
       }
-    
+
       // ---- 1. 声明的传动副：人的意图，最高优先级 ---------------------------
       for (const mech of mechs) {
         const a = parts.find((part) => part.id === mech.a)
@@ -12634,7 +12732,7 @@ window.__ModuleLoader__.load({
           why: authored ? 'links 里声明过' : '两件挨得正好，按几何认出来的',
         })
       }
-    
+
       // ---- 2. 同轴串联：任何件都可以（联轴器、轴、带轮、刀盘都串在一根轴上）----
       // 这一条不限形状：电机是 cylinder、联轴器也是 cylinder，它们和带轮同轴就是一根轴。
       //
@@ -12697,7 +12795,7 @@ window.__ModuleLoader__.load({
           }
         }
       }
-    
+
       // ---- 3. 啮合 / 蜗杆副：只在回转件之间认 -------------------------------
       const spinners = parts.filter((part) => SPIN_SHAPES.includes(part.shape) && Array.isArray(part.at))
       for (let i = 0; i < spinners.length; i += 1) {
@@ -12711,7 +12809,7 @@ window.__ModuleLoader__.load({
           const parallel = Math.abs(dot3(A.axis, B.axis))
           const want = A.pitch + B.pitch
           if (!(want > 0)) continue
-    
+
           // —— 平行轴外啮合：中心距 ≈ 两分度圆半径和。
           if (parallel > 0.995) {
             const gap = centerGap(a, b, A.axis)
@@ -12730,7 +12828,7 @@ window.__ModuleLoader__.load({
             }
             continue
           }
-    
+
           // —— 蜗杆副：两轴垂直，公垂线距离 ≈ 半径和。
           if (parallel < 0.08) {
             const worm = a.shape === 'worm' || a.shape === 'screw' ? a : b.shape === 'worm' || b.shape === 'screw' ? b : null
@@ -12792,7 +12890,7 @@ window.__ModuleLoader__.load({
       Object.defineProperty(edges, 'suspects', { value: suspects.list, enumerable: false })
       return edges
     }
-    
+
     // ---------------------------------------------------------------------------
     // 动力学仿真：一个够用的简化模型
     // ---------------------------------------------------------------------------
@@ -12811,7 +12909,7 @@ window.__ModuleLoader__.load({
     //   自锁 —— 蜗杆副导程角小于摩擦角时反向传不动，到位后可以停住不动。
     //
     // 欧拉积分：J_eq·dω/dt = T_motor(ω) − T_load(ω) − b·ω。稳态就是导数为零的那个点。
-    
+
     /**
      * 常用材质的密度（g/cm³），用来按体积估质量和重量。
      *
@@ -12865,7 +12963,7 @@ window.__ModuleLoader__.load({
       glass: { label: '玻璃', density: 2.5, color: '#c8dce8', aliases: ['glass', '钢化玻璃'] },
       rubber: { label: '橡胶', density: 1.1, color: '#4a4a52', aliases: ['rubber', 'nbr', '丁腈', '硅胶', '聚氨酯', 'pu', 'epdm'] },
     }
-    
+
     /**
      * 纯数字牌号的兜底识别。工程上最常见的就是「只写一个数字」：
      *   304 / 316        → 不锈钢（3 位、3 开头）
@@ -12881,7 +12979,7 @@ window.__ModuleLoader__.load({
       if (digits.length <= 2) return 'steel'
       return 'steel'
     }
-    
+
     /**
      * 材质字符串 → { id, label, density, color }；认不出返回 null。
      *
@@ -12905,12 +13003,12 @@ window.__ModuleLoader__.load({
       if (grade && MATERIALS[grade]) return { id: grade, ...MATERIALS[grade] }
       return null
     }
-    
+
     /** 这个材质名认不认得。认不出**不等于**没有——massOf 会按钢算，但调用方该提示。 */
     function isKnownMaterial(material) {
       return materialOf(material) !== null
     }
-    
+
     /**
      * 从件名推材质。**只推明确的，推不出就不推**。
      *
@@ -12949,7 +13047,7 @@ window.__ModuleLoader__.load({
         }
       }
       words.sort((a, b) => b[0].length - a[0].length)
-    
+
       // 已命中的字用占位符遮掉，防止短词在长词里面再命中一次。
       let working = text
       const found = new Set()
@@ -12963,7 +13061,7 @@ window.__ModuleLoader__.load({
       if (found.size !== 1) return ''
       return [...found][0]
     }
-    
+
     /**
      * 在 text 里找 word 的**独立出现**，返回命中的原样子串（没命中返回空串）。
      *
@@ -12987,13 +13085,13 @@ window.__ModuleLoader__.load({
         from = at + 1
       }
     }
-    
+
     /** 材质密度；认不出就用钢（调用方应当先用 isKnownMaterial 提示）。 */
     function densityOf(material) {
       const found = materialOf(material)
       return found ? found.density : MATERIALS.steel.density
     }
-    
+
     /**
      * 回转体轮廓 → 体积（mm³）。轮廓是 [[半径, z], …] 的闭合环，和 lathe() 吃的是同一种东西。
      *
@@ -13013,7 +13111,7 @@ window.__ModuleLoader__.load({
       }
       return Math.abs((Math.PI / 3) * sum)
     }
-    
+
     /**
      * 平面轮廓 → 拉伸体体积（mm³）。轮廓按多边形算，holes 逐个挖掉。
      *
@@ -13034,14 +13132,14 @@ window.__ModuleLoader__.load({
       for (const hole of holes || []) net -= area(hole)
       return Math.max(0, net) * Math.abs(thickness)
     }
-    
+
     /** 环形件的体积：外圆面积减内圆面积，再乘厚度。 */
     function ringVolume(outer, inner, thickness) {
       const ro = Math.max(0, outer / 2)
       const ri = Math.max(0, (inner || 0) / 2)
       return Math.max(0, Math.PI * (ro * ro - ri * ri)) * Math.abs(thickness)
     }
-    
+
     /**
      * 按外形估体积（mm³）。够估惯量和重量，不适合当加工图纸。
      *
@@ -13260,12 +13358,12 @@ window.__ModuleLoader__.load({
           return d[0] * (d[1] || d[0]) * (d[2] || d[1])
       }
     }
-    
+
     /** 质量 kg：体积 mm³ → cm³ 再乘密度。 */
     function massOf(part) {
       return (volumeOf(part) / 1000) * densityOf(part.material) / 1000
     }
-    
+
     /**
      * 绕自身轴的回转惯量 kg·m²。
      *
@@ -13315,7 +13413,7 @@ window.__ModuleLoader__.load({
       }
       return k * mass * radius * radius
     }
-    
+
     /**
      * 蜗杆副会不会自锁。
      *
@@ -13335,7 +13433,7 @@ window.__ModuleLoader__.load({
       const rho = Math.atan(mu)
       return { locking: gamma < rho, gamma: gamma * (180 / Math.PI), rho: rho * (180 / Math.PI), lead }
     }
-    
+
     /**
      * 这块板的动力源是哪一件。
      *
@@ -13378,7 +13476,7 @@ window.__ModuleLoader__.load({
       )
       return cylindrical.sort((a, b) => (b.dims[0] || 0) - (a.dims[0] || 0))[0] || null
     }
-    
+
     /**
      * 跑一次仿真。
      *
@@ -13398,26 +13496,26 @@ window.__ModuleLoader__.load({
       const parts = Array.isArray(board && board.parts) ? board.parts : []
       const byId = new Map(parts.map((part) => [part.id, part]))
       const edges = inferDrive(board)
-    
+
       // ---- 挑动力源 -----------------------------------------------------------
       let motor = null
       if (opts.motor && byId.has(opts.motor)) motor = byId.get(opts.motor)
       if (!motor) motor = motorOf(parts)
-    
+
       const motorRpm = finiteNumber(opts.rpm)
         ? opts.rpm
         : finiteNumber(motor && motor.spin)
           ? motor.spin
           : 3000
       const omega0 = (motorRpm * Math.PI * 2) / 60
-    
+
       // ---- 电机：功率 → 堵转转矩 ---------------------------------------------
       // 默认按 400 W 估：T = 9550·P(kW)/n(rpm)，再乘 2（伺服一般有 2–3 倍过载）。
       const power = finiteNumber(opts.power) ? opts.power : 400
       const stallTorque = finiteNumber(opts.torque)
         ? opts.torque
         : Math.max(0.01, ((9550 * (power / 1000)) / Math.max(1, motorRpm)) * 2)
-    
+
       // ---- 折算到电机轴 -------------------------------------------------------
       // 每个件到电机的传动路径：用边表做广度优先，累积传动比和转向。
       const ratioTo = new Map()
@@ -13485,7 +13583,7 @@ window.__ModuleLoader__.load({
           })),
         }
       }
-    
+
       // ---- 等效惯量与阻力矩 ---------------------------------------------------
       let inertia = 0
       const unreached = []
@@ -13502,10 +13600,10 @@ window.__ModuleLoader__.load({
       // 电机转子自身的惯量：400W 伺服大约 1e-4 kg·m²。
       inertia += finiteNumber(opts.rotorInertia) ? opts.rotorInertia : 1e-4
       if (!(inertia > 0)) inertia = 1e-3
-    
+
       // 执行机构阻力：默认 0.6 N·m（刀片切竹子的量级），可调。
       const loadTorque = finiteNumber(opts.load) ? opts.load : 0.6
-    
+
       // ---- 负载挂在哪个件上，以及它折算到电机轴是多少 -------------------------
       //
       // 这一段以前是**直接拿负载当电机轴上的阻力**，等于假设负载就装在电机轴上。
@@ -13542,9 +13640,9 @@ window.__ModuleLoader__.load({
       }
       // 折算后的阻力矩。用绝对值：负载总是「反抗运动」，方向和转向无关。
       const reflectedLoad = Math.abs(loadTorque * loadRatio)
-    
+
       const friction = finiteNumber(opts.friction) ? opts.friction : bottleneckTorque(ratioTo, byId) || 0.05
-    
+
       // ---- 欧拉积分 -----------------------------------------------------------
       const duration = finiteNumber(opts.duration) && opts.duration > 0 ? opts.duration : 3
       const dt = finiteNumber(opts.dt) && opts.dt > 0 ? opts.dt : 0.001
@@ -13569,7 +13667,7 @@ window.__ModuleLoader__.load({
       }
       const finalOmega = omega
       const targetOmega = steadyOmega(stallTorque, omega0, reflectedLoad, friction)
-    
+
       // ---- 现算每一件的转速 / 线速度 ------------------------------------------
       // 齿条不转，它沿轴向平移：v = π·d·n / 60（d 是配对齿轮的分度圆直径）。
       // 之前它既不在 speeds 里也不在 omega 里，于是动画中「齿轮飞快、齿条纹丝不动」——
@@ -13634,12 +13732,12 @@ window.__ModuleLoader__.load({
       }
       speeds.sort((a, b) => a.stage - b.stage || a.id.localeCompare(b.id))
       slides.sort((a, b) => a.stage - b.stage || a.id.localeCompare(b.id))
-    
+
       // ---- 自锁 ---------------------------------------------------------------
       const lockers = parts
         .filter((part) => part.shape === 'worm' && ratioTo.has(part.id))
         .map((part) => ({ id: part.id, label: labelOf(part), ...wormSelfLocking(part) }))
-    
+
       return {
         ok: true,
         motor: motor
@@ -13683,7 +13781,7 @@ window.__ModuleLoader__.load({
         trace: trace.slice(0, 120),
       }
     }
-    
+
     /** 稳态角速度：电机外特性与阻力线的交点，闭式解出来，不必等积分收敛。 */
     function steadyOmega(stallTorque, omega0, loadTorque, friction) {
       if (!(omega0 > 0)) return 0
@@ -13695,7 +13793,7 @@ window.__ModuleLoader__.load({
       const x = numerator / (stallTorque + loadTorque)
       return Math.max(0, x) * omega0
     }
-    
+
     /** 各轴承/滑动处的常数摩擦，按整机规模估一个：越大越难启，但稳态几乎不受影响。 */
     function bottleneckTorque(ratioTo, byId) {
       let sum = 0
@@ -13707,7 +13805,7 @@ window.__ModuleLoader__.load({
       }
       return round2(sum)
     }
-    
+
     /**
      * 把仿真结果写成一句话，摘要和检查共用。
      */
@@ -13740,11 +13838,11 @@ window.__ModuleLoader__.load({
       }
       return bits.join(' · ')
     }
-    
+
     // ---------------------------------------------------------------------------
     // 动画：把「每一件的转速」变成「这一帧每一件转了多少」
     // ---------------------------------------------------------------------------
-    
+
     /**
      * 动画状态机。仿真是慢的（要积分几秒钟），动画是快的（每帧 16ms），
      * 两者分开：simulate() 只在参数变了之后跑一次，advance() 每帧只做乘加。
@@ -13829,7 +13927,7 @@ window.__ModuleLoader__.load({
       if (finiteNumber(opts.speed)) state.speed = opts.speed
       return state
     }
-    
+
     /**
      * 一眼能看清的转速窗口（每帧转多少度）。
      *
@@ -13842,7 +13940,7 @@ window.__ModuleLoader__.load({
     const FRAME_FLOOR = 2
     const FRAME_CEIL = 30
     const FPS = 60
-    
+
     /**
      * 让最快件刚好 30°/帧的倍率。
      *
@@ -13870,7 +13968,7 @@ window.__ModuleLoader__.load({
       }
       const moving = perFrame.filter((deg) => deg > 0)
       if (!moving.length) return 1
-    
+
       // **不按最快件算，按「尽量多件落在窗口里」算。**
       //
       // 第一版按最快件定倍率，结果 24 件里只有 1 件可读：蜗杆舒服了，
@@ -13918,7 +14016,7 @@ window.__ModuleLoader__.load({
       if (countAt(best) <= baseline) return 1
       return tidySpeed(best)
     }
-    
+
     /** 把倍率贴到好读的档位上：0.02 / 0.05 / 0.1 / 0.21 这类。 */
     function tidySpeed(value) {
       if (!(value > 0)) return 1
@@ -13927,7 +14025,7 @@ window.__ModuleLoader__.load({
       if (value >= 0.01) return Math.round(value * 1000) / 1000
       return Math.max(0.001, Math.round(value * 10000) / 10000)
     }
-    
+
     /**
      * 这一版的转速跨度有多宽，以及每个倍率下分别有几件能看清。
      *
@@ -13953,7 +14051,7 @@ window.__ModuleLoader__.load({
         total: values.length,
       }
     }
-    
+
     /** 某个倍率下，有几件的每帧转角落在可读窗口里。 */
     function readableCount(animation, speed) {
       let count = 0
@@ -13963,14 +14061,14 @@ window.__ModuleLoader__.load({
       }
       return count
     }
-    
+
     /** 推进 dt 秒（仿真时间），返回当前时刻 t。 */
     function advance(animation, dt) {
       if (!animation || !animation.playing) return animation ? animation.t : 0
       animation.t += Math.max(0, dt) * (animation.speed || 1)
       return animation.t
     }
-    
+
     /**
      * 这一帧每一件绕自身轴转了多少弧度。
      *
@@ -14001,7 +14099,7 @@ window.__ModuleLoader__.load({
       }
       return out
     }
-    
+
     /**
      * 这一帧每一件沿自身轴平移了多少毫米（齿条用）。
      *
@@ -14016,7 +14114,7 @@ window.__ModuleLoader__.load({
       }
       return out
     }
-    
+
     /**
      * 一帧的完整描述，交给渲染层。
      *
@@ -14038,8 +14136,7 @@ window.__ModuleLoader__.load({
         still: animation.sim.unreached.slice(),
       }
     }
-    
-    
+
     /** 带/链的中心线：两段包角 + 两条切线，闭合。交叉带用内公切线。 */
     function beltPath3D(a, b, crossed) {
       const A = roundOf(a)
@@ -14114,7 +14211,7 @@ window.__ModuleLoader__.load({
       const arcB = arc(centerB, pB2, pB1, 0)
       return { axis, points: arcA.concat(arcB), width: Math.max(5, Math.min(ra, rb) * 0.5), ra, rb }
     }
-    
+
     /** 沿闭环扫出一个矩形截面的「带」。 */
     function ribbonMesh(points, width, thickness, axis) {
       const verts = []
@@ -14158,7 +14255,7 @@ window.__ModuleLoader__.load({
       }
       return { verts, faces }
     }
-    
+
     function shadeFaces(color, verts, faces) {
       return faces.map((face) => {
         const normal = faceNormal(verts, face.v)
@@ -14173,9 +14270,9 @@ window.__ModuleLoader__.load({
         }
       })
     }
-    
+
     const MECH_COLOR = { belt: '#4c5563', chain: '#5b6472', mesh: '#8b5cf6', rack: '#d97706', worm: '#0ea5e9', idler: '#4c5563' }
-    
+
     /**
      * 传动副的世界空间几何：带/链是实体带，啮合是分度圆虚线圈。
      * 这些不进 parts（不占零件位），只作为叠加层画在零件之间。
@@ -14294,7 +14391,7 @@ window.__ModuleLoader__.load({
       }
       return { overlays, circles, skipped }
     }
-    
+
     /**
      * 把一块板编译成世界空间的顶点、面与特征边。相机变化时无需重算。
      */
@@ -14343,7 +14440,7 @@ window.__ModuleLoader__.load({
           const r = applyMatrix(rotation, point)
           return [r[0] + at[0], r[1] + at[1], r[2] + at[2]]
         })
-    
+
         const faces = mesh.faces.map((face) => {
           const normal = faceNormal(verts, face.v)
           const colors = shadeColor(part.color, normal)
@@ -14356,7 +14453,7 @@ window.__ModuleLoader__.load({
             stroke: colors.stroke,
           }
         })
-    
+
         // 特征边：折痕 > 32° 的共边、单面边界边；轮廓边在投影时按相机再判。
         // 孔环也走同一条路径，所以孔的边缘、内壁和杯口都会自然出现。
         const edges = new Map()
@@ -14379,7 +14476,7 @@ window.__ModuleLoader__.load({
           if (face.holes) for (const hole of face.holes) addEdges(hole, face.normal, faceIndex)
         }
         for (let faceIndex = 0; faceIndex < faces.length; faceIndex += 1) addFaceEdges(faces[faceIndex], faceIndex)
-    
+
         // 折痕是相机无关的：两邻面法线夹角 < 32° 就不画。逐帧只再判轮廓。
         const edgeList = Array.from(edges.values())
         for (const edge of edgeList) {
@@ -14387,7 +14484,7 @@ window.__ModuleLoader__.load({
             ? edge.n1[0] * edge.n2[0] + edge.n1[1] * edge.n2[1] + edge.n1[2] * edge.n2[2] < CREASE_DOT
             : true
         }
-    
+
         const ports = (part.ports || []).map((port) => {
           const world = portWorld(part, port)
           return {
@@ -14398,7 +14495,7 @@ window.__ModuleLoader__.load({
             n: world.n,
           }
         })
-    
+
         parts.push({
           id: part.id,
           label: part.label,
@@ -14441,9 +14538,9 @@ window.__ModuleLoader__.load({
         if (!found) continue
         open.push({ ...port, p: found.p, n: found.n })
       }
-    
+
       const mech = compileMechs(board)
-    
+
       // 覆盖件（带 / 链）的边表与分度圆环同样是相机无关的，编译时算一次。
       const overlays = (mech.overlays || []).map((overlay) => {
         const edgeMap = new Map()
@@ -14480,7 +14577,7 @@ window.__ModuleLoader__.load({
         return { ...overlay, edgeList }
       })
       const circles = (mech.circles || []).map((circle) => ({ ...circle, ring: circleRingPoints(circle) }))
-    
+
       return {
         parts,
         links,
@@ -14490,7 +14587,7 @@ window.__ModuleLoader__.load({
         level: board && Number.isInteger(board.level) ? board.level : 0,
       }
     }
-    
+
     function cameraBasis(camera) {
       const yaw = (camera.yaw || 0) * DEG
       const pitch = clamp(camera.pitch || 0, -89.9, 89.9) * DEG
@@ -14504,7 +14601,7 @@ window.__ModuleLoader__.load({
         w: [sy * cp, -cy * cp, sp],
       }
     }
-    
+
     function projectPoint(point, camera) {
       const basis = cameraBasis(camera)
       return {
@@ -14513,7 +14610,7 @@ window.__ModuleLoader__.load({
         d: point[0] * basis.w[0] + point[1] * basis.w[1] + point[2] * basis.w[2],
       }
     }
-    
+
     function addDashSegments(target, a, b, base, pattern, depths, depth) {
       const dx = b[0] - a[0]
       const dy = b[1] - a[1]
@@ -14540,7 +14637,7 @@ window.__ModuleLoader__.load({
         travelled = end + off
       }
     }
-    
+
     /**
      * 投影成可绘制列表：fills 与 edges 混合后按深度从远到近排序。
      * 每个 drawable：
@@ -14574,12 +14671,12 @@ window.__ModuleLoader__.load({
       const wx = basis.w[0]
       const wy = basis.w[1]
       const wz = basis.w[2]
-    
+
       let minX = Infinity
       let minY = Infinity
       let maxX = -Infinity
       let maxY = -Infinity
-    
+
       const projectInto = (holder) => {
         const verts = holder.verts
         const count = verts.length
@@ -14608,7 +14705,7 @@ window.__ModuleLoader__.load({
           if (py > maxY) maxY = py
         }
       }
-    
+
       const projectPoint = (point) => {
         const x = point[0]
         const y = point[1]
@@ -14622,10 +14719,10 @@ window.__ModuleLoader__.load({
         if (py > maxY) maxY = py
         return { x: px, y: py, d: pd }
       }
-    
+
       for (const part of compiled.parts) projectInto(part)
       for (const overlay of compiled.overlays || []) projectInto(overlay)
-    
+
       // 分度圆：3D 环在 compile 时算好，逐帧只投影。
       const circleRings = []
       for (const circle of compiled.circles || []) {
@@ -14646,7 +14743,7 @@ window.__ModuleLoader__.load({
         }
         circleRings.push(projected)
       }
-    
+
       const viewport = opts.viewport
       const fit =
         viewport && isFinite(minX)
@@ -14656,7 +14753,7 @@ window.__ModuleLoader__.load({
       const minArea = fit && finiteNumber(opts.minArea) && opts.minArea > 0 ? opts.minArea : 0
       const minEdge = fit && finiteNumber(opts.minEdge) && opts.minEdge > 0 ? opts.minEdge : 0
       const scaleSq = scale * scale
-    
+
       const draw = []
       const depths = []
       const pushItem = (item, depth) => {
@@ -14664,7 +14761,7 @@ window.__ModuleLoader__.load({
         draw.push(item)
         depths.push(depth)
       }
-    
+
       for (let partIndex = 0; partIndex < compiled.parts.length; partIndex += 1) {
         const part = compiled.parts[partIndex]
         const faces = part.faces
@@ -14684,9 +14781,9 @@ window.__ModuleLoader__.load({
           facing[index] = value
           front[index] = value > 0 ? 1 : 0
         }
-    
+
         const alphaForCull = part.alpha < 0.12 ? 0.12 : part.alpha
-    
+
         for (let index = 0; index < count; index += 1) {
           const face = faces[index]
           // 孔壁只画正对相机的那半边：通过孔口能看见的永远是远侧内壁，
@@ -14734,7 +14831,7 @@ window.__ModuleLoader__.load({
           }
           pushItem(item, depth)
         }
-    
+
         const edgeAlpha = Math.min(0.95, 0.35 + part.alpha * 0.8)
         const edgeList = part.edges
         for (let index = 0; index < edgeList.length; index += 1) {
@@ -14777,7 +14874,7 @@ window.__ModuleLoader__.load({
           }
         }
       }
-    
+
       // ---- 几何注释：接头（实线轴 + 虚线跨接）与未接端口（十字）----------------
       const annotation = (colorPair, alpha) => ({
         color: colorPair.color,
@@ -14785,7 +14882,7 @@ window.__ModuleLoader__.load({
         alpha,
         width: 1.05,
       })
-    
+
       for (const link of compiled.links || []) {
         const a = projectPoint(link.ap)
         const b = projectPoint(link.bp)
@@ -14810,7 +14907,7 @@ window.__ModuleLoader__.load({
           addDashSegments(draw, [a.x, a.y], [b.x, b.y], base, [4, 3], depths, depth)
         }
       }
-    
+
       for (const port of compiled.open || []) {
         const at = projectPoint(port.p)
         const tick = Math.max(0.9, Math.min(3, (port.dia || 5) * 0.3))
@@ -14822,7 +14919,7 @@ window.__ModuleLoader__.load({
           pushItem({ ...base, a: [at.x - dx, at.y - dy], b: [at.x + dx, at.y + dy] }, at.d + 0.7)
         }
       }
-    
+
       // ---- 传动副：带 / 链（实体）------------------------------------------------
       for (const overlay of compiled.overlays || []) {
         const sx = overlay._sx
@@ -14881,7 +14978,7 @@ window.__ModuleLoader__.load({
           }
           pushItem(item, depth)
         }
-    
+
         const edgeAlpha = Math.min(0.95, 0.3 + overlay.alpha * 0.75)
         const edgeList = overlay.edgeList || []
         for (let index = 0; index < edgeList.length; index += 1) {
@@ -14923,7 +15020,7 @@ window.__ModuleLoader__.load({
           )
         }
       }
-    
+
       // ---- 啮合分度圆（虚线圈）---------------------------------------------------
       for (let index = 0; index < circleRings.length; index += 1) {
         const circle = compiled.circles[index]
@@ -14954,7 +15051,7 @@ window.__ModuleLoader__.load({
           )
         }
       }
-    
+
       const total = draw.length
       if (total > 1) {
         const order = new Array(total)
@@ -14979,7 +15076,7 @@ window.__ModuleLoader__.load({
           height: viewport ? viewport.height : undefined,
         }
       }
-    
+
       if (!isFinite(minX)) {
         minX = 0
         minY = 0
@@ -14996,7 +15093,7 @@ window.__ModuleLoader__.load({
         height: viewport ? viewport.height : undefined,
       }
     }
-    
+
     /** 分度圆环（3D）：与相机无关，compile 时算一次。 */
     function circleRingPoints(circle, steps) {
       const count = Number.isInteger(steps) && steps > 8 ? steps : 48
@@ -15025,7 +15122,7 @@ window.__ModuleLoader__.load({
       }
       return points
     }
-    
+
     /**
      * 把编译好的板转到某个姿态：按 parts 的 id 给出每件绕自身轴转过的角度（弧度）。
      *
@@ -15112,11 +15209,11 @@ window.__ModuleLoader__.load({
       }
       return compiled
     }
-    
+
     function buildScene(board, camera) {
       return projectBoard(compileBoard(board), camera || VIEWS[board.view] || VIEWS.iso)
     }
-    
+
     function fitTransform(bbox, width, height, padding) {
       const pad = typeof padding === 'number' ? padding : 0.1
       const boxWidth = Math.max(bbox.maxX - bbox.minX, 1e-6)
@@ -15126,7 +15223,7 @@ window.__ModuleLoader__.load({
       const centerY = (bbox.minY + bbox.maxY) / 2
       return { scale, offsetX: width / 2 - centerX * scale, offsetY: height / 2 - centerY * scale }
     }
-    
+
     function summarize(board) {
       const parts = Array.isArray(board && board.parts) ? board.parts : []
       const report = linkReport(board)
@@ -15148,17 +15245,17 @@ window.__ModuleLoader__.load({
         sources: spinsOf(board).seeds.length,
       }
     }
-    
+
     function round(value) {
       return Math.round(value * 10) / 10
     }
-    
+
     /** 显示用的名字：没起名就用 id。 */
     function labelOf(part) {
       if (!part) return '?'
       return part.label || part.id || '?'
     }
-    
+
     function dimsText(part) {
       const d = part.dims
       switch (part.shape) {
@@ -15234,7 +15331,7 @@ window.__ModuleLoader__.load({
           return d.map(round).join('×')
       }
     }
-    
+
     /**
      * 一句话描述这个零件是什么（含机构参数）：摘要和画板底部都用它，
      * 这样「齿轮」不只是个圆柱，而是 z20 m6 的直齿轮。
@@ -15253,7 +15350,7 @@ window.__ModuleLoader__.load({
       }
       return `${name} ${dims}${extra}`
     }
-    
+
     /** 特征的一句话说明，摘要里用。 */
     function featuresText(part) {
       const features = part.features || []
@@ -15270,7 +15367,7 @@ window.__ModuleLoader__.load({
       if (count.slot) bits.push(`槽${count.slot}`)
       return bits.join(' ')
     }
-    
+
     /** 螺孔的一句话：M6、M6×2、沉孔。摘要里带上，模型才知道这里拧什么螺丝。 */
     function tapsText(part) {
       const taps = (part.features || []).filter((feature) => feature.kind === 'tap')
@@ -15283,25 +15380,25 @@ window.__ModuleLoader__.load({
         })
         .join(' ')
     }
-    
+
     // ---------------------------------------------------------------------------
     // 渲染内核
     // ---------------------------------------------------------------------------
-    
+
     // 两档画质：拖动时只画「看得出」的图元，松手后补一帧全细节。
     // 阈值是屏幕像素：小于 minArea 的面、短于 minEdge 的线肉眼不可见，直接不投影不建路径。
     const QUALITY = {
       motion: { minArea: 10, minEdge: 7 },
       settle: { minArea: 0.9, minEdge: 1.2 },
     }
-    
+
     const styleCache = new Map()
-    
+
     function renderHexToRgb(hex) {
       const text = typeof hex === 'string' && hex.length >= 7 ? hex : '#888888'
       return [parseInt(text.slice(1, 3), 16), parseInt(text.slice(3, 5), 16), parseInt(text.slice(5, 7), 16)]
     }
-    
+
     function styleOf(hex, alpha) {
       const key = `${hex}|${alpha}`
       const cached = styleCache.get(key)
@@ -15312,15 +15409,15 @@ window.__ModuleLoader__.load({
       styleCache.set(key, value)
       return value
     }
-    
+
     function fillStyleOf(item) {
       return styleOf(item.fill, item.alpha)
     }
-    
+
     function strokeStyleOf(item, dark) {
       return styleOf(dark ? item.light : item.color, item.alpha)
     }
-    
+
     /**
      * 投影 + 生成「图元 + 样式串」。不建 Path2D —— 一万多个对象的光分配和 GC 就是十几毫秒。
      * @param {object} compiled compileBoard 的结果
@@ -15369,7 +15466,7 @@ window.__ModuleLoader__.load({
         draw,
       }
     }
-    
+
     function traceLoop(context, loop, scale, offsetX, offsetY) {
       if (!loop.length) return
       context.moveTo(loop[0][0] * scale + offsetX, loop[0][1] * scale + offsetY)
@@ -15378,7 +15475,7 @@ window.__ModuleLoader__.load({
       }
       context.closePath()
     }
-    
+
     /** 画整块板。ctx 的 canvas 尺寸必须是 width*dpr × height*dpr。 */
     function paintFrame(context, frame) {
       context.setTransform(1, 0, 0, 1, 0, 0)
@@ -15408,7 +15505,7 @@ window.__ModuleLoader__.load({
         }
       }
     }
-    
+
     /** 悬停叠加层：盖一层背景色（别人淡出），再把悬停零件按原样画一遍。 */
     function paintHover(context, frame, hover) {
       const deviceWidth = Math.round(frame.width * frame.dpr)
@@ -15445,7 +15542,7 @@ window.__ModuleLoader__.load({
         }
       }
     }
-    
+
     /** 解析式拾取：屏幕坐标反变换回世界坐标，从最前面往后找。 */
     function hitAt(frame, x, y) {
       const scale = frame.scale
@@ -15468,7 +15565,7 @@ window.__ModuleLoader__.load({
       }
       return best
     }
-    
+
     function pointInLoops(x, y, loop, holes) {
       if (!pointInLoop(x, y, loop)) return false
       if (holes) {
@@ -15478,7 +15575,7 @@ window.__ModuleLoader__.load({
       }
       return true
     }
-    
+
     function pointInLoop(x, y, loop) {
       let inside = false
       for (let i = 0, j = loop.length - 1; i < loop.length; j = i, i += 1) {
@@ -15490,7 +15587,7 @@ window.__ModuleLoader__.load({
       }
       return inside
     }
-    
+
     function nearSegment(x, y, a, b, tol) {
       const dx = b[0] - a[0]
       const dy = b[1] - a[1]
@@ -15501,6 +15598,217 @@ window.__ModuleLoader__.load({
       const px = a[0] + dx * t - x
       const py = a[1] + dy * t - y
       return px * px + py * py <= tol * tol
+    }
+
+    // ---------------------------------------------------------------------------
+    // 右栏计划面板：**面板该说什么话，由这里决定**
+    // ---------------------------------------------------------------------------
+
+    /**
+     * 把一份 `boardState` 投影成计划面板要画的几行。
+     *
+     * 为什么这段逻辑不放在 client.js 里：它做的全是判断，没有一行是画图——
+     * 该不该说「缺东西」、判不出来时印什么、哪一句是「断点」。
+     * 放在浏览器里的话，它只能在真浏览器里被验，而这个插件的大部分测试跑在 Node 下。
+     * 判断写一份、画图写一份，正是 R4 里 `fitsThroughHole` 写两份、一份对一份错的重演。
+     *
+     * 返回结构：
+     *   rows   [{key,label,text?,tone?,hint?,bar?}]  面板从上到下这几行
+     *   empty  没登记意图时那句话（有 rows 时为空串）
+     *   more   {approved,modules,ports,relations}    折叠按钮上的计数
+     *   detail 展开后的条目 [{kind:'head'|'decision'|'item',tag?,tone?,text,note?}]
+     */
+    function planView(state) {
+      const s = state && typeof state === 'object' ? state : {}
+      const design = s.design || null
+      const schedule = s.schedule || null
+
+      // 没登记设计意图：这不是「没问题」，是「没说要做什么」。
+      // 程序只能从「板上已经有什么」猜进度，于是没建出来的机构不会被发现。
+      if (!design) {
+        return {
+          rows: [],
+          empty:
+            '这块板还没登记「要做什么」——程序只能从「板上已经有什么」猜进度，'
+            + '所以一个根本没建出来的机构不会被发现。让 agent 调一次 draft_design 说清：'
+            + '做什么动作、输入是什么、量谁相对谁、交付到哪一档。',
+          more: null,
+          detail: [],
+        }
+      }
+
+      const req = design.requirements || {}
+      const rows = []
+
+      // ---- 1. 这台机器要做什么 -------------------------------------------------
+      const taskLabel = { motion: '运动', locate: '定位夹持', manual: '手动', structure: '承载' }[req.task] || ''
+      const completion = (schedule && schedule.completion) || {}
+      const deliveryLabel = completion.levelLabel && completion.levelLabel !== '未定' ? completion.levelLabel : ''
+      rows.push({
+        key: 'goal',
+        label: '在做',
+        text: (taskLabel ? '做「' + taskLabel + '」' : '没说清是哪一类机构')
+          + (req.purpose ? '：' + req.purpose : '')
+          + (deliveryLabel ? ' · 交付到「' + deliveryLabel + '」' : ' · 还没定交付等级'),
+      })
+
+      // ---- 2. 结清率（分母是当前交付等级要求的义务，不是件数）------------------
+      if (completion.evaluable) {
+        const done = Number(completion.done) || 0
+        const total = Number(completion.total) || 0
+        const ratio = total > 0 ? Math.max(0, Math.min(1, Number(completion.ratio) || 0)) : 0
+        rows.push({ key: 'bar', label: '已结清', bar: { done, total, ratio } })
+      }
+
+      // ---- 3. 为什么失败 / 还欠什么 -------------------------------------------
+      // 「还欠」和「断在」是两件事，面板上要分开说：
+      //   还欠 = 东西没给/没建（下一句是把缺的补上）
+      //   断在 = 给了但关系断了（下一句是去修那条断链）
+      // 混成一个词会让模型以为「补数据」和「修机械」是同一类动作。
+      //
+      // obligation-open 也归「还欠」：它的 message 本来就以「还欠：」开头。
+      const MISSING_CODES = [
+        'no-intent', 'no-task-kind', 'no-delivery', 'observable-missing',
+        'lead-missing', 'no-input', 'no-nut', 'turns-unknown', 'input-missing-part',
+        'obligation-open', 'na-without-reason', 'measure-insufficient',
+      ]
+      const item = schedule && schedule.item
+      if (item) {
+        const missing = MISSING_CODES.includes(item.code)
+        rows.push({
+          key: 'block',
+          label: missing ? '还欠' : '断在',
+          text: item.message,
+          tone: missing ? 'warn' : Number(item.priority) <= 2 ? 'bad' : '',
+        })
+        if (item.hint) rows.push({ key: 'hint', label: '', text: item.hint, hint: true })
+        if (Number(schedule.queued) > 0) {
+          rows.push({ key: 'queued', label: '', text: '（另有 ' + schedule.queued + ' 件排在它后面，先别管）', tone: 'quiet' })
+        }
+      } else if (schedule) {
+        rows.push({ key: 'block', label: '断在', text: '没有未结项的断点了', tone: 'ok' })
+      }
+
+      // ---- 4. 改完差在哪：实测 vs 预期 ---------------------------------------
+      //
+      // 判不出来（insufficient）时**不印数字**：actual 是 null 就是没量出来。
+      // 印 0 会被读成「它一步没走」——那是结论，不是缺证据。
+      const probe = schedule && schedule.probe
+      if (probe && probe.target) {
+        const unit = probe.unit || ''
+        const who = probe.frame ? probe.target + ' 相对 ' + probe.frame : probe.target
+        if (probe.status === 'passed') {
+          rows.push({ key: 'probe', label: '差在哪', text: who + ' 实测 ' + probe.actual + ' ' + unit + '，预期 ' + probe.expected + ' ' + unit + '（符合）', tone: 'ok' })
+        } else if (probe.status === 'failed') {
+          rows.push({ key: 'probe', label: '差在哪', text: who + ' 实测 ' + probe.actual + ' ' + unit + '，预期 ' + probe.expected + ' ' + unit, tone: 'bad' })
+        } else {
+          rows.push({ key: 'probe', label: '差在哪', text: who + ' 没量出来：' + (probe.why || '缺输入'), tone: 'warn' })
+        }
+        // 「该固定的有没有跟着动」比「差多少」更根本：那是机器散架与否的问题。
+        const fixed = Array.isArray(probe.fixedMoves) ? probe.fixedMoves : []
+        if (fixed.length) {
+          rows.push({
+            key: 'fixed',
+            label: '该固定的',
+            text: '跟着动了：' + fixed.map((part) => part.label || part.id).join('、') + '——这机器是散架的',
+            tone: 'bad',
+          })
+        }
+      }
+
+      // ---- 5. 这一轮拿到了哪些证据 --------------------------------------------
+      const doneList = Array.isArray(schedule && schedule.done) ? schedule.done : []
+      if (doneList.length) rows.push({ key: 'done', label: '有了证据', text: doneList.slice(0, 3).join('；') })
+
+      // ---- 展开：谁说的、分了哪些块、接口接了几个 ------------------------------
+      const decisions = Array.isArray(design.decisions) ? design.decisions : []
+      const approved = decisions.filter((entry) => entry && entry.status === 'approved')
+      const proposed = decisions.filter((entry) => entry && entry.status === 'proposed')
+      const modules = Array.isArray(design.modules) ? design.modules : []
+      const ports = Array.isArray(design.ports) ? design.ports : []
+      const relations = Array.isArray(design.relations) ? design.relations : []
+
+      const detail = []
+      if (approved.length) {
+        detail.push({ kind: 'head', text: '已认可（' + approved.length + '）——这些改了要先问' })
+        for (const entry of approved.slice(0, 8)) {
+          // 「哪些是我说的，哪些是它先假设的」要分得开：from 就是这句话的答案。
+          detail.push({
+            kind: 'decision',
+            tag: entry.from === 'user' ? '用户' : '模型',
+            tone: entry.from === 'user' ? 'user' : 'model',
+            text: entry.label,
+            note: entry.invariants && entry.invariants.length ? '锁 ' + entry.invariants.length : '没锁',
+          })
+        }
+      }
+      if (proposed.length) {
+        detail.push({ kind: 'head', text: '模型先假设的（' + proposed.length + '）——用户还没表态' })
+        for (const entry of proposed.slice(0, 8)) {
+          detail.push({ kind: 'decision', tag: '假设', tone: 'model', text: entry.label, note: '' })
+        }
+      }
+      if (modules.length) {
+        detail.push({ kind: 'head', text: '分区（' + modules.length + '）' })
+        for (const entry of modules.slice(0, 10)) {
+          const count = Array.isArray(entry.parts) ? entry.parts.length : 0
+          detail.push({
+            kind: 'item',
+            text: (entry.label || entry.id) + ' · ' + count + ' 件' + (entry.frame ? ' · 基准 ' + entry.frame : ' · 自带基准'),
+          })
+        }
+      }
+      if (ports.length) {
+        const open = ports.filter((entry) => entry && !entry.mate)
+        detail.push({ kind: 'head', text: '接口（' + ports.length + '，未接 ' + open.length + '）' })
+        for (const entry of ports.slice(0, 10)) {
+          detail.push({
+            kind: 'item',
+            tag: entry.mate ? '已接' : '未接',
+            tone: entry.mate ? 'user' : 'model',
+            text: (entry.label || entry.id) + (entry.module ? ' · ' + entry.module : '') + (entry.mate ? ' → ' + entry.mate : ''),
+          })
+        }
+      }
+      if (relations.length) {
+        // 五类关系分开数：几何定位 / 自由度 / 运动转换 / 刚性连接 / 支承。
+        // 混成一个总数会让人以为「关系都登记了」，而实际可能只有定位。
+        // 六类关系**分开数**：几何定位 / 自由度 / 运动转换 / 刚性连接 / 支承 / 允许接触。
+        // 混成一个总数会让人以为「关系都登记了」，而实际可能只有定位——
+        // 而「同轴只证同轴」正是这个插件反复强调的一条：定位不蕴含传扭。
+        const REL_LABEL = {
+          locate: '定位', dof: '自由度', motion: '运动转换',
+          rigid: '刚性', support: '支承', contact: '允许接触',
+        }
+        const tally = {}
+        for (const entry of relations) {
+          const kind = (entry && entry.kind) || ''
+          tally[kind] = (tally[kind] || 0) + 1
+        }
+        detail.push({
+          kind: 'head',
+          text: '关系（' + relations.length + '）：'
+            + Object.keys(tally).map((kind) => (REL_LABEL[kind] || '未分类') + ' ' + tally[kind]).join(' · '),
+        })
+        for (const entry of relations.slice(0, 10)) {
+          detail.push({
+            kind: 'item',
+            text: entry.a + ' — ' + entry.b + ' · ' + (entry.kind || '未分类') + (entry.note ? ' · ' + entry.note : ''),
+          })
+        }
+      }
+
+      return {
+        rows,
+        empty: '',
+        more: {
+          approved: approved.length,
+          modules: modules.length,
+          ports: ports.length,
+          relations: relations.length,
+        },
+        detail,
+      }
     }
     // __CORE_END__
 
@@ -15549,7 +15857,37 @@ window.__ModuleLoader__.load({
 .draftb-fade { position:absolute; inset:0; animation:draftb-in 220ms ease-out; }
 @keyframes draftb-in { from { opacity:0 } to { opacity:1 } }
 .draftb-foot { flex:0 0 auto; border-top:1px solid var(--dsw-alias-border-l1); padding:6px 8px; display:flex; gap:6px; overflow-x:auto; }
-/* 草稿列表：能挑、能删、能跳回对话。收起时只占一行。 */
+/* 计划面板：这块板「应当做到什么」——不是「已经有什么」。
+   放在画布上方、固定高度，因为它答的是「我现在该干什么」，扫一眼就要有。
+   以前右栏只有件数/置信度/接了几个端口，全是「板上已经有什么」，
+   于是量测报了「鞍座没被丝杠带动」，人这边看到的却是一片正常。 */
+.draftb-plan { flex:0 0 auto; display:flex; flex-direction:column; gap:3px; padding:6px 10px; border-bottom:1px solid var(--dsw-alias-border-l1); background:color-mix(in srgb, var(--dsw-alias-bg-layer-2) 55%, transparent); }
+.draftb-planrow { display:flex; align-items:baseline; gap:6px; font-size:11px; line-height:1.45; }
+.draftb-plankey { flex:0 0 auto; font-size:10px; color:var(--dsw-alias-label-secondary); opacity:.8; min-width:4.2em; }
+.draftb-planval { flex:1 1 auto; min-width:0; color:var(--dsw-alias-label-primary); overflow-wrap:anywhere; }
+.draftb-planval[data-tone="bad"] { color:var(--dsw-alias-state-error-primary); }
+.draftb-planval[data-tone="warn"] { color:var(--dsw-alias-brand-primary); }
+.draftb-planval b { font-weight:600; }
+.draftb-planhint { font-size:11px; line-height:1.4; color:var(--dsw-alias-label-secondary); overflow-wrap:anywhere; }
+.draftb-planhint::before { content:'怎么试 · '; opacity:.7; }
+/* 结清率是唯一该被当成完成度的数；分母为 0 时不画条，因为那是「还没登记」，不是「做完了」。 */
+.draftb-bar { flex:0 0 auto; display:flex; align-items:center; gap:6px; }
+.draftb-bartrack { flex:1 1 auto; height:3px; border-radius:2px; background:var(--dsw-alias-border-l1); overflow:hidden; }
+.draftb-barfill { height:100%; background:var(--dsw-alias-brand-primary); }
+.draftb-barfill[data-full="1"] { background:var(--dsw-alias-state-success-primary, #16a34a); }
+.draftb-barnum { flex:0 0 auto; font-size:10px; color:var(--dsw-alias-label-secondary); font-variant-numeric:tabular-nums; }
+/* 还没登记设计意图：明说「缺什么」，而不是画一片空白让人以为没毛病。 */
+.draftb-planempty { font-size:11px; line-height:1.5; color:var(--dsw-alias-label-secondary); overflow-wrap:anywhere; }
+.draftb-planempty b { color:var(--dsw-alias-label-primary); font-weight:600; }
+.draftb-tag { border:1px solid var(--dsw-alias-border-l1); border-radius:999px; padding:0 5px; font-size:10px; color:var(--dsw-alias-label-secondary); white-space:nowrap; }
+.draftb-tag[data-tone="user"] { border-color:var(--dsw-alias-brand-primary); color:var(--dsw-alias-label-primary); }
+.draftb-tag[data-tone="model"] { border-style:dashed; opacity:.8; }
+/* 展开后的设计状态：模块 / 端口 / 关系 / 决定，一次只看一类。 */
+.draftb-planmore { flex:0 0 auto; max-height:26vh; overflow-y:auto; display:flex; flex-direction:column; gap:4px; padding:2px 10px 6px; border-bottom:1px solid var(--dsw-alias-border-l1); }
+.draftb-planmore h6 { margin:4px 0 0; font-size:10px; font-weight:600; color:var(--dsw-alias-label-secondary); text-transform:none; letter-spacing:.02em; }
+.draftb-planitem { display:flex; align-items:baseline; gap:5px; font-size:11px; line-height:1.4; }
+.draftb-planitem span { flex:1 1 auto; min-width:0; overflow-wrap:anywhere; }
+
 .draftb-picker { display:flex; align-items:center; gap:6px; flex:1 1 auto; min-width:0; border:1px solid var(--dsw-alias-border-l1); border-radius:7px; background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-primary); font:inherit; font-size:11px; line-height:18px; padding:2px 6px; cursor:pointer; text-align:left; }
 .draftb-picker:hover { border-color:color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, var(--dsw-alias-border-l1)); }
 .draftb-picker:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:1px; }
@@ -16479,6 +16817,107 @@ window.__ModuleLoader__.load({
       return false
     }
 
+    /**
+     * 计划面板：这块板**应当做到什么**、断在哪、怎么试、改完差在哪。
+     *
+     * 这是 R5 的正题。之前右栏画的全部是「板上已经有什么」——件数、平均置信度、
+     * 接了几个端口。那些数在「一个根本没建出来的机构」上照样漂亮：
+     * 实测三轴铣床板驱动 Y 电机，丝杠转、鞍座不动，摘要那边已经报了断点，
+     * 而右栏一片正常。**两条信息源，一个深一个浅，久了必然互相打脸。**
+     *
+     * 现在两边读的是 Host 侧同一个 `scheduleOf()`：面板显示的就是摘要里那一行。
+     *
+     * 这个组件**只负责画**。说什么话、什么时候说「缺东西」、判不出来时印什么，
+     * 全在 core 的 `planView()` 里——那份判断跑在 Node 测试里，不用开浏览器就能验。
+     * 在这里重写一份判断，就等于又造了第二个信息源。
+     */
+    function PlanPanel(props) {
+      const state = props.state || {}
+      const [more, setMore] = React.useState(false)
+      const view = planView(state)
+
+      // 没登记设计意图：明说「还没说要做什么」，而不是画一片空白让人以为没毛病。
+      if (view.empty) {
+        return h('div', { className: 'draftb-plan' }, h('div', { className: 'draftb-planempty' }, view.empty))
+      }
+
+      const rows = view.rows.map((row) => {
+        // 结清率画成一条细线：分母是交付等级要求的义务，不是件数。
+        if (row.bar) {
+          return h(
+            'div',
+            { className: 'draftb-bar', key: row.key },
+            h('span', { className: 'draftb-plankey' }, row.label),
+            h(
+              'div',
+              { className: 'draftb-bartrack' },
+              h('div', {
+                className: 'draftb-barfill',
+                style: { width: Math.round(row.bar.ratio * 100) + '%' },
+                'data-full': row.bar.ratio >= 1 ? '1' : '0',
+              }),
+            ),
+            h('span', { className: 'draftb-barnum' }, row.bar.done + '/' + row.bar.total),
+          )
+        }
+        if (row.hint) return h('div', { className: 'draftb-planhint', key: row.key }, row.text)
+        return h(
+          'div',
+          { className: 'draftb-planrow', key: row.key },
+          h('span', { className: 'draftb-plankey' }, row.label),
+          h('span', { className: 'draftb-planval', 'data-tone': row.tone || '' }, row.text),
+        )
+      })
+
+      const moreLabel = view.more
+        ? '设计状态（认可 ' + view.more.approved + ' · 分区 ' + view.more.modules + ' · 接口 ' + view.more.ports + ' · 关系 ' + view.more.relations + '）'
+        : ''
+      const detail = []
+      for (let i = 0; i < view.detail.length; i += 1) {
+        const item = view.detail[i]
+        if (item.kind === 'head') {
+          detail.push(h('h6', { key: 'h' + i }, item.text))
+          continue
+        }
+        detail.push(
+          h(
+            'div',
+            { className: 'draftb-planitem', key: 'i' + i },
+            item.tag ? h('span', { className: 'draftb-tag', 'data-tone': item.tone || '' }, item.tag) : null,
+            h('span', null, item.text),
+            item.note ? h('span', { className: 'draftb-tag' }, item.note) : null,
+          ),
+        )
+      }
+
+      return h(
+        'div',
+        { className: 'draftb-plan', key: 'plan' },
+        rows,
+        view.more
+          ? h(
+              'div',
+              { className: 'draftb-planrow', key: 'more' },
+              h('span', { className: 'draftb-plankey' }),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'draftb-toggle',
+                  'data-on': more ? '1' : '0',
+                  style: { fontSize: '10px', padding: '0 6px' },
+                  title: '看设计状态：谁说的、分了哪些块、接口接了几个、关系分哪几类',
+                  onClick: () => setMore((value) => !value),
+                },
+                more ? '收起设计状态' : moreLabel,
+              ),
+            )
+          : null,
+        more && detail.length ? h('div', { className: 'draftb-planmore', key: 'detail' }, detail) : null,
+      )
+    }
+
+
     function BoardPanel(props) {
       const onClose = props && props.onClose ? props.onClose : () => {}
       // 收在右栏 tab 里时没有「放大/缩小」这回事：栏本身就能拖宽、能拆。
@@ -17043,6 +17482,17 @@ window.__ModuleLoader__.load({
             )
           : null,
         state.error ? h('div', { className: 'draftb-err', key: 'err' }, `画板连不上：${state.error}`) : null,
+        // 计划面板放在画布**上方**：它答的是「我这台机器应当做到什么 / 现在断在哪」，
+        // 是开工前要看的东西；件数、置信度那些「已经有什么」在下面。
+        //
+        // 回看历史版本时也照样显示，但用的是**那一版**的状态——
+        // 那一版的调度由 /board 路由一起带回来（见 index.js 的注释）。
+        // 带不回来（旧文件、算不出）就显示「这一版没登记意图」，
+        // 绝不拿最新版的建议顶上去：一块旧板配一条不属于它的建议比空白更坏。
+        h(PlanPanel, {
+          key: 'plan',
+          state: scrub && past ? { schedule: past.schedule || null, design: past.design || null } : state,
+        }),
         h(
           'div',
           {

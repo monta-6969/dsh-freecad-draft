@@ -183,6 +183,23 @@ function listOf(value) {
  */
 export const FROM = { user: 'user', model: 'model', measured: 'measured' }
 
+/**
+ * 「量什么」的合法取值。
+ *
+ * `distance` 和 `displacement` 是同一件事：用户说的是「走了多少毫米」，
+ * 提示词里的示例写的是 `displacement`。只认一个就会让另一个静默降级成默认值，
+ * 而默认值恰好也是位移 —— 于是**看起来没坏，其实「量什么」被换掉了**
+ * （比如写了 `rotation` 打成 `rot`，就变成量位移了）。所以两个都收，统一成 displacement。
+ */
+export const OBSERVABLE_QUANTITIES = ['displacement', 'distance', 'rotation', 'angle', 'clamp', 'load-path']
+
+/** 归一化的量名：distance → displacement，其余原样。 */
+export function observableQuantityOf(value) {
+  const raw = text(value, 20)
+  if (!OBSERVABLE_QUANTITIES.includes(raw)) return 'displacement'
+  return raw === 'distance' ? 'displacement' : raw
+}
+
 function fromOf(value) {
   const raw = text(value, 12).toLowerCase()
   return FROM[raw] ? raw : FROM.model
@@ -221,7 +238,17 @@ export function mergeDesign(previous, patch) {
     for (const [key, value] of Object.entries(patch.requirements)) {
       if (value === undefined) continue
       if (key === 'inputs' || key === 'observables' || key === 'constraints' || key === 'workpieces') {
-        merged[key] = mergeById(listOf(base.requirements[key]), listOf(value))
+        // 和 normalizeDesign 走同一套兜底 id 规则：不写 id 的时候拿 part 认人。
+        // 只在这里写一遍「必须带 id」，模型就会在「第一次登记」时成功、
+        // 「下一轮补一条」时被静默丢掉。
+        merged[key] = mergeList(
+          listOf(base.requirements[key]),
+          listOf(value),
+          `requirements.${key}`,
+          undefined,
+          key === 'inputs' || key === 'observables' ? 'part' : key === 'workpieces' ? 'label' : null,
+          warnings,
+        )
         continue
       }
       if (key === 'delivery') {
@@ -261,16 +288,16 @@ export function mergeDesign(previous, patch) {
 
   // ---- modules（按 id）----------------------------------------------------
   if (patch.modules !== undefined) {
-    base.modules = mergeById(base.modules, listOf(patch.modules), (item) => normalizeModule(item, warnings))
+    base.modules = mergeList(base.modules, listOf(patch.modules), 'modules', (item) => normalizeModule(item, warnings), 'id', warnings)
   }
   if (patch.ports !== undefined) {
-    base.ports = mergeById(base.ports, listOf(patch.ports), (item) => normalizePort(item, warnings))
+    base.ports = mergeList(base.ports, listOf(patch.ports), 'ports', (item) => normalizePort(item, warnings), 'id', warnings)
   }
   if (patch.relations !== undefined) {
-    base.relations = mergeById(base.relations, listOf(patch.relations), (item) => normalizeRelation(item, warnings))
+    base.relations = mergeList(base.relations, listOf(patch.relations), 'relations', (item) => normalizeRelation(item, warnings), 'id', warnings)
   }
   if (patch.obligations !== undefined) {
-    base.obligations = mergeById(base.obligations, listOf(patch.obligations), (item) => normalizeObligation(item, warnings))
+    base.obligations = mergeList(base.obligations, listOf(patch.obligations), 'obligations', (item) => normalizeObligation(item, warnings), 'id', warnings)
   }
 
   // ---- decisions（**不可被模型静默改写**）----------------------------------
@@ -284,7 +311,7 @@ export function mergeDesign(previous, patch) {
 
   // ---- evidence（只能 append 或按 id 覆盖，不能整体清空）------------------
   if (patch.evidence !== undefined) {
-    base.evidence = mergeById(base.evidence, listOf(patch.evidence), (item) => normalizeEvidence(item, warnings))
+    base.evidence = mergeList(base.evidence, listOf(patch.evidence), 'evidence', (item) => normalizeEvidence(item, warnings), 'id', warnings)
   }
 
   // ---- 显式的整体清空：必须写明，且要留一条警告 ---------------------------
@@ -293,7 +320,15 @@ export function mergeDesign(previous, patch) {
     return { ok: true, design: emptyDesign(patch.requirements), warnings }
   }
 
-  return { ok: true, design: normalizeDesign(base, { quiet: true }).design, warnings }
+  // 最后统一走一遍 normalizeDesign 保证形状一致。
+  //
+  // 它的 warnings 必须**并进这一轮的 warnings**，不能丢：mergeDesign 自己那几条
+  // （认可条目不变量、数组丢项…）全在这一层产生，而「丢了哪几条」正是
+  // 「模型以为登记了、程序其实丢了」的唯一出口。以前这里 return 的是
+  // `normalizeDesign(base).design`，警告被静默吞掉 —— 上面 mergeList 报什么都白报。
+  const normalized = normalizeDesign(base, { quiet: true })
+  for (const item of normalized.warnings || []) if (!warnings.includes(item)) warnings.push(item)
+  return { ok: true, design: normalized.design, warnings }
 }
 
 /**
@@ -343,23 +378,77 @@ function mergeDecisions(previous, incoming, warnings) {
   return out.filter(Boolean)
 }
 
-function mergeById(previous, incoming, normalizeItem) {
+/**
+ * 按 id 合并一组数组项。
+ *
+ * `fallbackId`：没写 id 时拿哪个字段当 id。
+ *
+ * 为什么需要它：`requirements.inputs` / `requirements.observables` 这两个数组
+ * 的「主人」是**零件**，不是记录本身。模型（和用户）天然会写
+ * `{part:"滑台", frame:"底座", expect:10}` —— 「量滑台相对底座走 10mm」，
+ * 这里面根本没有「这一条观测叫什么名字」这回事。
+ *
+ * 这里曾经要求必须写 id，没有就 `continue` **静默丢掉**，而且不报警。实测后果：
+ *   · 一份写了 observables + inputs 的设计状态，落盘后**两个数组都是空的**；
+ *   · `nextStep` 于是报「没说要量哪一件」「板上没有任何输入」；
+ *   · 模型照着这个提示去「补」一个它明明已经写过的东西，再写一遍还是不写 id，
+ *     再被丢一次——**死循环，而且每一轮都看不出是程序干的**。
+ * 缺输入不许判成结论为假；**给了输入却丢掉、再报「你没给」，更坏**：它会让人
+ * 以为是自己表达不清楚。
+ *
+ * 所以：能推的 id 推出来（part → obs/in），推不出来也**不静默丢**，报一条 warning
+ * 说明白丢了第几条、为什么。
+ */
+function mergeById(previous, incoming, normalizeItem, fallbackId) {
   const out = listOf(previous).map((item) => ({ ...item }))
-  for (const raw of incoming) {
-    if (!isObject(raw)) continue
-    const id = cleanId(raw.id)
-    if (!id) continue
-    const at = out.findIndex((item) => item.id === id)
+  const dropped = []
+  for (let at0 = 0; at0 < incoming.length; at0 += 1) {
+    const raw = incoming[at0]
+    if (!isObject(raw)) {
+      dropped.push(`第 ${at0 + 1} 条不是对象`)
+      continue
+    }
+    // 没有 id 的时候按 fallbackId 指定的字段兜底：这两类数组的 id 就是那一件零件的 id。
+    const derived = fallbackId ? cleanId(raw[fallbackId]) : ''
+    const id = cleanId(raw.id) || derived
+    // **没有 id 也照样往下走**：normalizer 内部还会用序号兜一层（`obs1` / `in1`）。
+    // 以前这里在 id 空着时就 continue，于是 normalizer 里那些
+    // `cleanId(item.id) || cleanId(item.part) || 'obs'` 的兜底**永远执行不到** ——
+    // 兜底写在了走不到的地方，等于没写。
+    const at = id ? out.findIndex((item) => item.id === id) : -1
     if (raw.remove === true) {
       if (at >= 0) out.splice(at, 1)
       continue
     }
-    const normalized = normalizeItem ? normalizeItem(raw) : { ...raw, id }
-    if (!normalized) continue
-    if (at >= 0) out[at] = { ...out[at], ...normalized, id }
-    else out.push({ ...normalized, id })
+    const normalized = normalizeItem ? normalizeItem(raw, at0) : { ...raw, id }
+    const finalId = id || cleanId(normalized && normalized.id) || ''
+    if (!normalized || !finalId) {
+      dropped.push(`第 ${at0 + 1} 条既没写 id 也没写 ${fallbackId || '能当 id 的字段'}`)
+      continue
+    }
+    // 兜底出来的 id 要写回去：下一轮 mergeDesign 靠它认人，missing 的话又会重来一遍。
+    const patch = { ...normalized }
+    if (!cleanId(raw.id)) patch.from = normalized.from || FROM.model
+    if (at >= 0) out[at] = { ...out[at], ...patch, id: finalId }
+    else out.push({ ...patch, id: finalId })
   }
-  return out
+  return { list: out, dropped }
+}
+
+/**
+ * `mergeById` 的调用外壳：把「丢了哪几条」变成一条 warning。
+ *
+ * 一切「程序把用户/模型给的东西丢掉了」的地方都必须走这里，不许静默 continue。
+ * 见 mergeById 的长注释：静默丢弃 + 回头报「你没给」是最坏的一种组合。
+ */
+function mergeList(previous, incoming, label, normalizeItem, fallbackId, warnings) {
+  const merged = mergeById(previous, incoming, normalizeItem, fallbackId)
+  if (merged.dropped.length && Array.isArray(warnings)) {
+    warnings.push(
+      `design.${label} 里有 ${merged.dropped.length} 条被忽略（${merged.dropped.slice(0, 3).join('；')}）`,
+    )
+  }
+  return merged.list
 }
 
 function normalizeModule(raw, warnings) {
@@ -513,7 +602,12 @@ function normalizeDecision(raw, warnings) {
     id,
     label: text(raw.label, 200) || id,
     // 这一条是谁说的。approved 的 from 才有意义：模型自己批自己不算数。
-    from: fromOf(raw.from),
+    //
+    // `source` 是 `from` 的别名。用户原话是「哪些是我说的，哪些是它先假设的」，
+    // 而提示词/字段名一直是 `from`——两套词指同一件事，模型写哪个都对。
+    // 只认 from 的话，写了 source:'user' 的决定会静默变成 model，
+    // 于是「用户说过的话」在右栏和 mergeDecisions 里都降级成模型假设。
+    from: fromOf(raw.from || raw.source),
     status: ['proposed', 'approved', 'rejected', 'superseded'].includes(status) ? status : 'proposed',
     scope: ['layout', 'module', 'interface', 'detail'].includes(scope) ? scope : 'layout',
     // 认可时是第几版：之后要能说「第 4 版那会儿你认可的布局」。
@@ -548,39 +642,54 @@ export function normalizeDesign(input, options) {
   const requirements = {
     task,
     purpose: text(requirementsRaw.purpose, 300),
-    workpieces: mergeById([], listOf(requirementsRaw.workpieces), (item) =>
+    workpieces: mergeList([], listOf(requirementsRaw.workpieces), 'requirements.workpieces', (item) =>
       isObject(item)
         ? { id: cleanId(item.id) || cleanId(item.label) || 'wp', label: text(item.label || item.id, 60), spec: text(item.spec, 60), from: fromOf(item.from) }
         : { id: cleanId(item) || 'wp', label: text(item, 60), from: 'user' },
-    ),
-    inputs: mergeById([], listOf(requirementsRaw.inputs), (item) => {
+    null, warnings),
+    // inputs / observables 的 id 兜底规则：
+    //   · 有 part 就用 part 名 —— 「量滑台」这件事本来就叫滑台，重复登记同一件是**改那一条**，
+    //     不是加一条新的。这也正好对上 mergeDesign 的 merge 语义。
+    //   · 没有 part 才用 'in'/'obs'，而且要带序号，否则两条无名输入会撞成一个 id 互相覆盖。
+    inputs: mergeList([], listOf(requirementsRaw.inputs), 'requirements.inputs', (item, at) => {
       if (!isObject(item)) return null
-      const id = cleanId(item.id) || cleanId(item.part) || 'in'
+      const part = cleanId(item.part)
+      const id = cleanId(item.id) || part || `in${at + 1}`
       return {
         id,
         // 输入的种类：转动 / 直线 / 力 / 人手。决定 probe 怎么算。
         kind: ['rotation', 'linear', 'force', 'manual'].includes(text(item.kind, 12)) ? text(item.kind, 12) : 'rotation',
         // 输入作用在哪一件上。没有件就没法量——所以这是 probe 的必需项。
-        part: cleanId(item.part),
+        part,
+        // 转速 / 线速度 / 力的大小。
+        //
+        // **`spin` 不许落到 `value` 里**。`spin` 的语义是「转多快」（rpm），
+        // `value` 配合 `unit` 才是「转多少 / 走多远」。两者混在一个字段里，
+        // 下游 `turnsOf` 看到空 unit 就会把 rpm 当成圈数——
+        // 实测差 6 倍，而且量测会报 `failed 实测 0`，看起来像机械问题。
+        // 所以 spin 单独存，`turns` 单独存；真正算圈数的是 `turns`。
         value: num(item.value),
+        spin: num(item.spin),
+        // 「转几圈」——缺它就算不出转角，量测会判 insufficient（不是 0）。
+        turns: num(item.turns),
         unit: text(item.unit, 12),
         from: fromOf(item.from),
       }
-    }),
-    observables: mergeById([], listOf(requirementsRaw.observables), (item) => {
+    }, 'part', warnings),
+    observables: mergeList([], listOf(requirementsRaw.observables), 'requirements.observables', (item, at) => {
       if (!isObject(item)) return null
-      const id = cleanId(item.id) || cleanId(item.part) || 'obs'
+      const part = cleanId(item.part)
+      const id = cleanId(item.id) || part || `obs${at + 1}`
       return {
         id,
         label: text(item.label, 60),
         // 要量谁
-        part: cleanId(item.part),
+        part,
         // 相对谁量。空 = 相对世界，那通常没意义——probe 会要求补。
         frame: cleanId(item.frame),
         // 量什么：位移 / 转角 / 夹紧 / 受力路径
-        quantity: ['displacement', 'rotation', 'angle', 'clamp', 'load-path'].includes(text(item.quantity, 20))
-          ? text(item.quantity, 20)
-          : 'displacement',
+        // `distance` 是用户最直白的说法（「走了多少」），等价于 displacement。
+        quantity: observableQuantityOf(item.quantity),
         axis: ['x', 'y', 'z'].includes(text(item.axis, 4).toLowerCase()) ? text(item.axis, 4).toLowerCase() : '',
         // 预期值：可以给数，也可以给算式（导程×圈数这种由程序展开，见 expectFromDrive）
         expect: num(item.expect) !== undefined ? designRound(item.expect) : text(item.expect, 60) || undefined,
@@ -588,15 +697,15 @@ export function normalizeDesign(input, options) {
         unit: text(item.unit, 12) || 'mm',
         from: fromOf(item.from),
       }
-    }),
-    constraints: mergeById([], listOf(requirementsRaw.constraints), (item) => {
+    }, 'part', warnings),
+    constraints: mergeList([], listOf(requirementsRaw.constraints), 'requirements.constraints', (item, at) => {
       if (!isObject(item)) return null
       return {
-        id: cleanId(item.id) || 'c',
+        id: cleanId(item.id) || `c${at + 1}`,
         statement: text(item.statement || item.label, 200),
         from: fromOf(item.from),
       }
-    }),
+    }, null, warnings),
     delivery,
     // 来源：哪些是用户说的、哪些是模型先假设的。这一条要能一眼看出来。
     source: {

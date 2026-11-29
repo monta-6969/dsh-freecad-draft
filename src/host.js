@@ -281,6 +281,7 @@ import {
   VIEWS,
 } from './core.js'
 import { nextStep, nextStepText } from './workflow.js'
+import { designIsEmpty } from './design.js'
 
 const HISTORY_KEEP = 30
 const RENDER_KEEP = 12
@@ -927,14 +928,17 @@ export function digestText(board, paths, options) {
   // 现在给的是：阶段（视图，没有分母）+ 结清率（分母是当前交付等级要求的义务）
   // + 第一条断点 + 怎么试 + 已经拿到什么证据。
   // `previous` 传进来才查不变量：认可过的构型被改坏要排在最前面。
+  //
+  // 调度本身走 `scheduleOf` —— 右栏面板读的是**同一个函数**。
+  // 以前这里是内联调用，于是面板那边根本没得看；两边各写一遍就一定会分家。
   if (board.design) {
-    try {
-      const step = nextStep(board, { previous: opts0.previous })
+    const step = scheduleOf(board, opts0.previous)
+    if (step) {
       const text = nextStepText(step)
       if (text) lines.push(text)
-    } catch (error) {
+    } else {
       // 调度算崩了不能把整份摘要带走：摘要还要给用户看零件表。
-      lines.push(`阶段：（调度出错了：${error instanceof Error ? error.message : String(error)}）`)
+      lines.push('阶段：（调度出错了：算不出下一步，看右栏面板）')
     }
   }
   // 设计状态里的告警单独一行：它们不是几何问题，混进「注意：」会让人以为形状算错了。
@@ -1018,9 +1022,91 @@ export async function writeDraftFile(file, text) {
 }
 
 
+/**
+ * 调度结果：**摘要文本和右栏面板共用的那一份**。
+ *
+ * 为什么要有这个函数而不是各处自己调 `nextStep`：
+ *   R3 把摘要里的「进度：■■■□□□□」换成了 `nextStep`，但那一步只改了**文字那边**。
+ *   右栏（人在看的那半边）仍然只有「板上有什么」——件数、平均置信度、接了几个端口。
+ *   于是同一块板，模型读到的下一句是「鞍座没被丝杠带动」，用户右栏看到的却是
+ *   一串绿油油的进度条。**两条信息源，一个深一个浅，久了必然互相打脸。**
+ *   这正是 R4 里 `fitsThroughHole` 写两份、一份对一份错的重演，所以这次从源头合并：
+ *   `digestText`（模型看）和 `boardState`（人看）都从这里拿同一个对象。
+ *
+ * 出错返回 `null` 而不是抛：调度算崩不能把整份摘要和整个面板带走——
+ * 零件的几何信息还要给用户看。调用方各自决定怎么显示 `null`。
+ */
+export function scheduleOf(board, previous) {
+  if (!board || !board.design) return null
+  // 「有 design 这个键」不等于「登记了意图」：normalize 总会造一个空壳。
+  // 真正的判据是 designIsEmpty —— 否则一块什么都没说的板会被投影出一个
+  // 空 design，右栏以为它登记过，于是画出一片「没问题」。
+  if (designIsEmpty(board.design)) return null
+  try {
+    const step = nextStep(board, { previous })
+    return {
+      // `ok` 必须带：`nextStepText` 第一行就是 `if (!step || !step.ok) return ''`。
+      //
+      // 这一条踩过一次，症状很难看：为了「只挑面板用得上的字段」而裁出一个
+      // 近似对象，漏掉了 `ok`，于是**摘要里整整一段调度凭空消失**，
+      // 而且不报错——摘要只是变短了，谁也说不出发了什么。
+      // 所以这里不再「凭印象挑字段」，而是**保留 nextStep 的完整契约**：
+      // 同一个对象既喂 `nextStepText`（摘要），也喂右栏面板。
+      ok: true,
+      phase: step.phase,
+      phaseLabel: step.phaseLabel,
+      item: step.item,
+      queued: step.queued,
+      done: step.done,
+      completion: step.completion,
+      // probe 里装着「实测 vs 预期」原文，右栏要显示的就是这一行。
+      // 整个对象塞进 /state 会让响应膨胀（164 件板 85KB 已经不小），
+      // 所以只挑面板真用得上的字段 —— 但 `ok` 之外一个都不许省。
+      probe: step.probe
+        ? {
+            ok: step.probe.ok !== false,
+            status: step.probe.status || '',
+            target: step.probe.target || '',
+            frame: step.probe.frame || '',
+            quantity: step.probe.quantity || '',
+            expected: step.probe.expected === undefined ? null : step.probe.expected,
+            actual: step.probe.actual === undefined ? null : step.probe.actual,
+            tol: step.probe.tol === undefined ? null : step.probe.tol,
+            unit: step.probe.unit || '',
+            why: step.probe.why || '',
+            // `measureText` 读的就是这几个字段——缺了它就静默不印那一行。
+            notes: Array.isArray(step.probe.notes) ? step.probe.notes : [],
+            targetId: step.probe.targetId || step.probe.target || '',
+            measured: step.probe.measured || null,
+            // 「哪些件动了、哪些该动不动」是诊断的核心，但只留名字和数字。
+            moved: (Array.isArray(step.probe.movedParts) ? step.probe.movedParts : []).slice(0, 12).map((part) => ({
+              id: part.id,
+              label: part.label,
+              moved: part.moved,
+              angle: part.angle,
+            })),
+            fixedMoves: (Array.isArray(step.probe.fixedMoves) ? step.probe.fixedMoves : []).slice(0, 12).map((part) => ({
+              id: part.id,
+              label: part.label,
+              moved: part.moved,
+            })),
+          }
+        : null,
+      counts: step.counts || {},
+      parts: step.parts || 0,
+      roles: step.roles || {},
+    }
+  } catch {
+    return null
+  }
+}
+
 /** 画板半边用的状态投影（不含 PNG 字节）。 */
-export function boardState(board, paths, revisions) {
+export function boardState(board, paths, revisions, options) {
   const summary = summarize(board)
+  const opts = options && typeof options === 'object' ? options : {}
+  // 摘要文本和这块面板必须说同一件事 —— 见 scheduleOf 的注释。
+  const schedule = scheduleOf(board, opts.previous)
   return {
     ok: true,
     rev: board.rev,
@@ -1039,6 +1125,55 @@ export function boardState(board, paths, revisions) {
     mechs: summary.mechs,
     links: Array.isArray(board.links) ? board.links : [],
     warnings: Array.isArray(board.warnings) ? board.warnings : [],
+    // ---- 设计状态与调度（R5：右栏要能答「我在做一台什么机器」）--------------
+    //
+    // 只给面板真画得出来的部分。`design` 原样塞进来是危险的：evidence 里装着
+    // 每一轮的预期/实测原文，obligations 按交付等级派生，两块加起来能到几十 KB，
+    // 而面板只显示其中几行。所以这里**按用途裁**，不按结构裁。
+    //
+    // 注意 `design` 本身仍然完整地存在板里（落盘不动），这里只是投影。
+    // 和 scheduleOf 用同一个判据：空壳当「没登记」，否则面板会以为登记过。
+    design: board.design && !designIsEmpty(board.design)
+      ? {
+          requirements: board.design.requirements || {},
+          // 「哪些是用户说的、哪些是模型假设的」—— 侧栏要一眼分得开。
+          modules: (Array.isArray(board.design.modules) ? board.design.modules : []).map((item) => ({
+            id: item.id,
+            label: item.label || '',
+            frame: item.frame || '',
+            parts: Array.isArray(item.parts) ? item.parts : [],
+          })),
+          ports: (Array.isArray(board.design.ports) ? board.design.ports : []).map((item) => ({
+            id: item.id,
+            module: item.module || '',
+            label: item.label || '',
+            mate: item.mate || '',
+          })),
+          relations: (Array.isArray(board.design.relations) ? board.design.relations : []).map((item) => ({
+            a: item.a,
+            b: item.b,
+            kind: item.kind || '',
+            // 几何定位 / 自由度 / 运动转换 / 刚性连接 / 支承 —— 这张分类是 R1 的交付物。
+            freedom: item.freedom || '',
+            note: item.note || '',
+          })),
+          decisions: (Array.isArray(board.design.decisions) ? board.design.decisions : []).map((item) => ({
+            id: item.id,
+            label: item.label || '',
+            status: item.status || '',
+            scope: item.scope || '',
+            // 这一条是**用户说的**还是模型假设的。面板拿它上色：
+            // 「哪些是我说的，哪些是它先假设的」要能一眼分得开。
+            from: item.from || '',
+            invariants: Array.isArray(item.invariants) ? item.invariants : [],
+          })),
+          obligationCount: Array.isArray(board.design.obligations) ? board.design.obligations.length : 0,
+          evidenceCount: Array.isArray(board.design.evidence) ? board.design.evidence.length : 0,
+        }
+      : null,
+    // 调度：阶段 / 断在哪 / 怎么试 / 已拿到什么证据 / 结清率。
+    // 摘要文本读的是同一个对象（见 scheduleOf），所以面板和模型不会各说一套。
+    schedule,
     parts: board.parts.map((part) => ({
       id: part.id,
       label: part.label,

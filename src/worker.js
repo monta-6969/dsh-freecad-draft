@@ -3056,6 +3056,23 @@ function listOf(value) {
  */
 const FROM = { user: 'user', model: 'model', measured: 'measured' }
 
+/**
+ * 「量什么」的合法取值。
+ *
+ * `distance` 和 `displacement` 是同一件事：用户说的是「走了多少毫米」，
+ * 提示词里的示例写的是 `displacement`。只认一个就会让另一个静默降级成默认值，
+ * 而默认值恰好也是位移 —— 于是**看起来没坏，其实「量什么」被换掉了**
+ * （比如写了 `rotation` 打成 `rot`，就变成量位移了）。所以两个都收，统一成 displacement。
+ */
+const OBSERVABLE_QUANTITIES = ['displacement', 'distance', 'rotation', 'angle', 'clamp', 'load-path']
+
+/** 归一化的量名：distance → displacement，其余原样。 */
+function observableQuantityOf(value) {
+  const raw = text(value, 20)
+  if (!OBSERVABLE_QUANTITIES.includes(raw)) return 'displacement'
+  return raw === 'distance' ? 'displacement' : raw
+}
+
 function fromOf(value) {
   const raw = text(value, 12).toLowerCase()
   return FROM[raw] ? raw : FROM.model
@@ -3094,7 +3111,17 @@ function mergeDesign(previous, patch) {
     for (const [key, value] of Object.entries(patch.requirements)) {
       if (value === undefined) continue
       if (key === 'inputs' || key === 'observables' || key === 'constraints' || key === 'workpieces') {
-        merged[key] = mergeById(listOf(base.requirements[key]), listOf(value))
+        // 和 normalizeDesign 走同一套兜底 id 规则：不写 id 的时候拿 part 认人。
+        // 只在这里写一遍「必须带 id」，模型就会在「第一次登记」时成功、
+        // 「下一轮补一条」时被静默丢掉。
+        merged[key] = mergeList(
+          listOf(base.requirements[key]),
+          listOf(value),
+          `requirements.${key}`,
+          undefined,
+          key === 'inputs' || key === 'observables' ? 'part' : key === 'workpieces' ? 'label' : null,
+          warnings,
+        )
         continue
       }
       if (key === 'delivery') {
@@ -3134,16 +3161,16 @@ function mergeDesign(previous, patch) {
 
   // ---- modules（按 id）----------------------------------------------------
   if (patch.modules !== undefined) {
-    base.modules = mergeById(base.modules, listOf(patch.modules), (item) => normalizeModule(item, warnings))
+    base.modules = mergeList(base.modules, listOf(patch.modules), 'modules', (item) => normalizeModule(item, warnings), 'id', warnings)
   }
   if (patch.ports !== undefined) {
-    base.ports = mergeById(base.ports, listOf(patch.ports), (item) => normalizePort(item, warnings))
+    base.ports = mergeList(base.ports, listOf(patch.ports), 'ports', (item) => normalizePort(item, warnings), 'id', warnings)
   }
   if (patch.relations !== undefined) {
-    base.relations = mergeById(base.relations, listOf(patch.relations), (item) => normalizeRelation(item, warnings))
+    base.relations = mergeList(base.relations, listOf(patch.relations), 'relations', (item) => normalizeRelation(item, warnings), 'id', warnings)
   }
   if (patch.obligations !== undefined) {
-    base.obligations = mergeById(base.obligations, listOf(patch.obligations), (item) => normalizeObligation(item, warnings))
+    base.obligations = mergeList(base.obligations, listOf(patch.obligations), 'obligations', (item) => normalizeObligation(item, warnings), 'id', warnings)
   }
 
   // ---- decisions（**不可被模型静默改写**）----------------------------------
@@ -3157,7 +3184,7 @@ function mergeDesign(previous, patch) {
 
   // ---- evidence（只能 append 或按 id 覆盖，不能整体清空）------------------
   if (patch.evidence !== undefined) {
-    base.evidence = mergeById(base.evidence, listOf(patch.evidence), (item) => normalizeEvidence(item, warnings))
+    base.evidence = mergeList(base.evidence, listOf(patch.evidence), 'evidence', (item) => normalizeEvidence(item, warnings), 'id', warnings)
   }
 
   // ---- 显式的整体清空：必须写明，且要留一条警告 ---------------------------
@@ -3166,7 +3193,15 @@ function mergeDesign(previous, patch) {
     return { ok: true, design: emptyDesign(patch.requirements), warnings }
   }
 
-  return { ok: true, design: normalizeDesign(base, { quiet: true }).design, warnings }
+  // 最后统一走一遍 normalizeDesign 保证形状一致。
+  //
+  // 它的 warnings 必须**并进这一轮的 warnings**，不能丢：mergeDesign 自己那几条
+  // （认可条目不变量、数组丢项…）全在这一层产生，而「丢了哪几条」正是
+  // 「模型以为登记了、程序其实丢了」的唯一出口。以前这里 return 的是
+  // `normalizeDesign(base).design`，警告被静默吞掉 —— 上面 mergeList 报什么都白报。
+  const normalized = normalizeDesign(base, { quiet: true })
+  for (const item of normalized.warnings || []) if (!warnings.includes(item)) warnings.push(item)
+  return { ok: true, design: normalized.design, warnings }
 }
 
 /**
@@ -3216,23 +3251,77 @@ function mergeDecisions(previous, incoming, warnings) {
   return out.filter(Boolean)
 }
 
-function mergeById(previous, incoming, normalizeItem) {
+/**
+ * 按 id 合并一组数组项。
+ *
+ * `fallbackId`：没写 id 时拿哪个字段当 id。
+ *
+ * 为什么需要它：`requirements.inputs` / `requirements.observables` 这两个数组
+ * 的「主人」是**零件**，不是记录本身。模型（和用户）天然会写
+ * `{part:"滑台", frame:"底座", expect:10}` —— 「量滑台相对底座走 10mm」，
+ * 这里面根本没有「这一条观测叫什么名字」这回事。
+ *
+ * 这里曾经要求必须写 id，没有就 `continue` **静默丢掉**，而且不报警。实测后果：
+ *   · 一份写了 observables + inputs 的设计状态，落盘后**两个数组都是空的**；
+ *   · `nextStep` 于是报「没说要量哪一件」「板上没有任何输入」；
+ *   · 模型照着这个提示去「补」一个它明明已经写过的东西，再写一遍还是不写 id，
+ *     再被丢一次——**死循环，而且每一轮都看不出是程序干的**。
+ * 缺输入不许判成结论为假；**给了输入却丢掉、再报「你没给」，更坏**：它会让人
+ * 以为是自己表达不清楚。
+ *
+ * 所以：能推的 id 推出来（part → obs/in），推不出来也**不静默丢**，报一条 warning
+ * 说明白丢了第几条、为什么。
+ */
+function mergeById(previous, incoming, normalizeItem, fallbackId) {
   const out = listOf(previous).map((item) => ({ ...item }))
-  for (const raw of incoming) {
-    if (!isObject(raw)) continue
-    const id = cleanId(raw.id)
-    if (!id) continue
-    const at = out.findIndex((item) => item.id === id)
+  const dropped = []
+  for (let at0 = 0; at0 < incoming.length; at0 += 1) {
+    const raw = incoming[at0]
+    if (!isObject(raw)) {
+      dropped.push(`第 ${at0 + 1} 条不是对象`)
+      continue
+    }
+    // 没有 id 的时候按 fallbackId 指定的字段兜底：这两类数组的 id 就是那一件零件的 id。
+    const derived = fallbackId ? cleanId(raw[fallbackId]) : ''
+    const id = cleanId(raw.id) || derived
+    // **没有 id 也照样往下走**：normalizer 内部还会用序号兜一层（`obs1` / `in1`）。
+    // 以前这里在 id 空着时就 continue，于是 normalizer 里那些
+    // `cleanId(item.id) || cleanId(item.part) || 'obs'` 的兜底**永远执行不到** ——
+    // 兜底写在了走不到的地方，等于没写。
+    const at = id ? out.findIndex((item) => item.id === id) : -1
     if (raw.remove === true) {
       if (at >= 0) out.splice(at, 1)
       continue
     }
-    const normalized = normalizeItem ? normalizeItem(raw) : { ...raw, id }
-    if (!normalized) continue
-    if (at >= 0) out[at] = { ...out[at], ...normalized, id }
-    else out.push({ ...normalized, id })
+    const normalized = normalizeItem ? normalizeItem(raw, at0) : { ...raw, id }
+    const finalId = id || cleanId(normalized && normalized.id) || ''
+    if (!normalized || !finalId) {
+      dropped.push(`第 ${at0 + 1} 条既没写 id 也没写 ${fallbackId || '能当 id 的字段'}`)
+      continue
+    }
+    // 兜底出来的 id 要写回去：下一轮 mergeDesign 靠它认人，missing 的话又会重来一遍。
+    const patch = { ...normalized }
+    if (!cleanId(raw.id)) patch.from = normalized.from || FROM.model
+    if (at >= 0) out[at] = { ...out[at], ...patch, id: finalId }
+    else out.push({ ...patch, id: finalId })
   }
-  return out
+  return { list: out, dropped }
+}
+
+/**
+ * `mergeById` 的调用外壳：把「丢了哪几条」变成一条 warning。
+ *
+ * 一切「程序把用户/模型给的东西丢掉了」的地方都必须走这里，不许静默 continue。
+ * 见 mergeById 的长注释：静默丢弃 + 回头报「你没给」是最坏的一种组合。
+ */
+function mergeList(previous, incoming, label, normalizeItem, fallbackId, warnings) {
+  const merged = mergeById(previous, incoming, normalizeItem, fallbackId)
+  if (merged.dropped.length && Array.isArray(warnings)) {
+    warnings.push(
+      `design.${label} 里有 ${merged.dropped.length} 条被忽略（${merged.dropped.slice(0, 3).join('；')}）`,
+    )
+  }
+  return merged.list
 }
 
 function normalizeModule(raw, warnings) {
@@ -3386,7 +3475,12 @@ function normalizeDecision(raw, warnings) {
     id,
     label: text(raw.label, 200) || id,
     // 这一条是谁说的。approved 的 from 才有意义：模型自己批自己不算数。
-    from: fromOf(raw.from),
+    //
+    // `source` 是 `from` 的别名。用户原话是「哪些是我说的，哪些是它先假设的」，
+    // 而提示词/字段名一直是 `from`——两套词指同一件事，模型写哪个都对。
+    // 只认 from 的话，写了 source:'user' 的决定会静默变成 model，
+    // 于是「用户说过的话」在右栏和 mergeDecisions 里都降级成模型假设。
+    from: fromOf(raw.from || raw.source),
     status: ['proposed', 'approved', 'rejected', 'superseded'].includes(status) ? status : 'proposed',
     scope: ['layout', 'module', 'interface', 'detail'].includes(scope) ? scope : 'layout',
     // 认可时是第几版：之后要能说「第 4 版那会儿你认可的布局」。
@@ -3421,39 +3515,54 @@ function normalizeDesign(input, options) {
   const requirements = {
     task,
     purpose: text(requirementsRaw.purpose, 300),
-    workpieces: mergeById([], listOf(requirementsRaw.workpieces), (item) =>
+    workpieces: mergeList([], listOf(requirementsRaw.workpieces), 'requirements.workpieces', (item) =>
       isObject(item)
         ? { id: cleanId(item.id) || cleanId(item.label) || 'wp', label: text(item.label || item.id, 60), spec: text(item.spec, 60), from: fromOf(item.from) }
         : { id: cleanId(item) || 'wp', label: text(item, 60), from: 'user' },
-    ),
-    inputs: mergeById([], listOf(requirementsRaw.inputs), (item) => {
+    null, warnings),
+    // inputs / observables 的 id 兜底规则：
+    //   · 有 part 就用 part 名 —— 「量滑台」这件事本来就叫滑台，重复登记同一件是**改那一条**，
+    //     不是加一条新的。这也正好对上 mergeDesign 的 merge 语义。
+    //   · 没有 part 才用 'in'/'obs'，而且要带序号，否则两条无名输入会撞成一个 id 互相覆盖。
+    inputs: mergeList([], listOf(requirementsRaw.inputs), 'requirements.inputs', (item, at) => {
       if (!isObject(item)) return null
-      const id = cleanId(item.id) || cleanId(item.part) || 'in'
+      const part = cleanId(item.part)
+      const id = cleanId(item.id) || part || `in${at + 1}`
       return {
         id,
         // 输入的种类：转动 / 直线 / 力 / 人手。决定 probe 怎么算。
         kind: ['rotation', 'linear', 'force', 'manual'].includes(text(item.kind, 12)) ? text(item.kind, 12) : 'rotation',
         // 输入作用在哪一件上。没有件就没法量——所以这是 probe 的必需项。
-        part: cleanId(item.part),
+        part,
+        // 转速 / 线速度 / 力的大小。
+        //
+        // **`spin` 不许落到 `value` 里**。`spin` 的语义是「转多快」（rpm），
+        // `value` 配合 `unit` 才是「转多少 / 走多远」。两者混在一个字段里，
+        // 下游 `turnsOf` 看到空 unit 就会把 rpm 当成圈数——
+        // 实测差 6 倍，而且量测会报 `failed 实测 0`，看起来像机械问题。
+        // 所以 spin 单独存，`turns` 单独存；真正算圈数的是 `turns`。
         value: num(item.value),
+        spin: num(item.spin),
+        // 「转几圈」——缺它就算不出转角，量测会判 insufficient（不是 0）。
+        turns: num(item.turns),
         unit: text(item.unit, 12),
         from: fromOf(item.from),
       }
-    }),
-    observables: mergeById([], listOf(requirementsRaw.observables), (item) => {
+    }, 'part', warnings),
+    observables: mergeList([], listOf(requirementsRaw.observables), 'requirements.observables', (item, at) => {
       if (!isObject(item)) return null
-      const id = cleanId(item.id) || cleanId(item.part) || 'obs'
+      const part = cleanId(item.part)
+      const id = cleanId(item.id) || part || `obs${at + 1}`
       return {
         id,
         label: text(item.label, 60),
         // 要量谁
-        part: cleanId(item.part),
+        part,
         // 相对谁量。空 = 相对世界，那通常没意义——probe 会要求补。
         frame: cleanId(item.frame),
         // 量什么：位移 / 转角 / 夹紧 / 受力路径
-        quantity: ['displacement', 'rotation', 'angle', 'clamp', 'load-path'].includes(text(item.quantity, 20))
-          ? text(item.quantity, 20)
-          : 'displacement',
+        // `distance` 是用户最直白的说法（「走了多少」），等价于 displacement。
+        quantity: observableQuantityOf(item.quantity),
         axis: ['x', 'y', 'z'].includes(text(item.axis, 4).toLowerCase()) ? text(item.axis, 4).toLowerCase() : '',
         // 预期值：可以给数，也可以给算式（导程×圈数这种由程序展开，见 expectFromDrive）
         expect: num(item.expect) !== undefined ? designRound(item.expect) : text(item.expect, 60) || undefined,
@@ -3461,15 +3570,15 @@ function normalizeDesign(input, options) {
         unit: text(item.unit, 12) || 'mm',
         from: fromOf(item.from),
       }
-    }),
-    constraints: mergeById([], listOf(requirementsRaw.constraints), (item) => {
+    }, 'part', warnings),
+    constraints: mergeList([], listOf(requirementsRaw.constraints), 'requirements.constraints', (item, at) => {
       if (!isObject(item)) return null
       return {
-        id: cleanId(item.id) || 'c',
+        id: cleanId(item.id) || `c${at + 1}`,
         statement: text(item.statement || item.label, 200),
         from: fromOf(item.from),
       }
-    }),
+    }, null, warnings),
     delivery,
     // 来源：哪些是用户说的、哪些是模型先假设的。这一条要能一眼看出来。
     source: {
@@ -3751,7 +3860,6 @@ function invariantsFor(scope, board, hint) {
  * 而这里的 import 只是让 node 侧（测试、export.js）能把它当 ESM 用。
  * 换句话说：这份 import 在浏览器里会被 build.mjs 剥掉，靠注入的那份顶上。
  */
-
 
 /**
  * 草稿板的几何内核：归一化 → 网格 → 特征边 → 正交投影 → 可绘制列表。
@@ -6211,9 +6319,6 @@ function normalize(input, options) {
     return true
   }
 
-
-
-
   /** 解一条约束。解出来返回 true；宿主还没就位返回 false；确实解不动返回 {field,message}。 */
   const solveOne = (part) => {
     // move / seat 排在最前：它们只改这一件自己的 at，不解别的特征。
@@ -7513,7 +7618,6 @@ function inspectBoard(board, options) {
   }
   for (const mech of mechs) claimOnly.delete(pairKey(mech.a, mech.b))
 
-
   /**
    * 回转件套在轴上：齿轮 / 带轮 / 轴承没写内孔时，几何上确实是「实心盘被轴贯穿」，
    * 但那句台词在装配里几乎必然是「这轮子该有个孔」。所以这种情况不报穿模，
@@ -8251,7 +8355,6 @@ function inspectBoard(board, options) {
     })
   }
 
-
   // ---- 角度 ---------------------------------------------------------------
   for (const part of parts) {
     if (part.hidden || part.oblique === true) continue
@@ -8759,7 +8862,6 @@ function inspectBoard(board, options) {
         : `把 ${suspect.parts[1]} 沿两轴公垂线挪 ${round2(Math.abs(suspect.off))}mm，写到中心距 ${suspect.want}mm；差这一点点，链就是断的`,
     })
   }
-
 
   // ---- 传动链断在这儿 -----------------------------------------------------
   //
@@ -9504,8 +9606,6 @@ function familiesOf(issues, byId) {
   return out
 }
 
-
-
 /**
  * 接头报告：显式接头 + 自动认出来的（同轴且贴得很近）。
  * 未接的端口会带上「最近的那个」，这就是下一版要补的东西。
@@ -9605,7 +9705,6 @@ function linkReport(board) {
     if (taken.has(a.ref) || taken.has(b.ref)) continue
     push(a, b, link.kind || 'bolt', false)
   }
-
 
   // 自动配对：只认「同轴且几乎贴住」，按间隙从小到大贪心。
   const pairs = []
@@ -12345,7 +12444,6 @@ function rotationLinksOf(board) {
   return list
 }
 
-
 function spinsOf(board) {
   const parts = Array.isArray(board && board.parts) ? board.parts : []
   const byId = new Map(parts.map((part) => [part.id, part]))
@@ -14020,7 +14118,6 @@ function frameAt(animation, dt) {
   }
 }
 
-
 /** 带/链的中心线：两段包角 + 两条切线，闭合。交叉带用内公切线。 */
 function beltPath3D(a, b, crossed) {
   const A = roundOf(a)
@@ -15482,6 +15579,217 @@ function nearSegment(x, y, a, b, tol) {
   const px = a[0] + dx * t - x
   const py = a[1] + dy * t - y
   return px * px + py * py <= tol * tol
+}
+
+// ---------------------------------------------------------------------------
+// 右栏计划面板：**面板该说什么话，由这里决定**
+// ---------------------------------------------------------------------------
+
+/**
+ * 把一份 `boardState` 投影成计划面板要画的几行。
+ *
+ * 为什么这段逻辑不放在 client.js 里：它做的全是判断，没有一行是画图——
+ * 该不该说「缺东西」、判不出来时印什么、哪一句是「断点」。
+ * 放在浏览器里的话，它只能在真浏览器里被验，而这个插件的大部分测试跑在 Node 下。
+ * 判断写一份、画图写一份，正是 R4 里 `fitsThroughHole` 写两份、一份对一份错的重演。
+ *
+ * 返回结构：
+ *   rows   [{key,label,text?,tone?,hint?,bar?}]  面板从上到下这几行
+ *   empty  没登记意图时那句话（有 rows 时为空串）
+ *   more   {approved,modules,ports,relations}    折叠按钮上的计数
+ *   detail 展开后的条目 [{kind:'head'|'decision'|'item',tag?,tone?,text,note?}]
+ */
+function planView(state) {
+  const s = state && typeof state === 'object' ? state : {}
+  const design = s.design || null
+  const schedule = s.schedule || null
+
+  // 没登记设计意图：这不是「没问题」，是「没说要做什么」。
+  // 程序只能从「板上已经有什么」猜进度，于是没建出来的机构不会被发现。
+  if (!design) {
+    return {
+      rows: [],
+      empty:
+        '这块板还没登记「要做什么」——程序只能从「板上已经有什么」猜进度，'
+        + '所以一个根本没建出来的机构不会被发现。让 agent 调一次 draft_design 说清：'
+        + '做什么动作、输入是什么、量谁相对谁、交付到哪一档。',
+      more: null,
+      detail: [],
+    }
+  }
+
+  const req = design.requirements || {}
+  const rows = []
+
+  // ---- 1. 这台机器要做什么 -------------------------------------------------
+  const taskLabel = { motion: '运动', locate: '定位夹持', manual: '手动', structure: '承载' }[req.task] || ''
+  const completion = (schedule && schedule.completion) || {}
+  const deliveryLabel = completion.levelLabel && completion.levelLabel !== '未定' ? completion.levelLabel : ''
+  rows.push({
+    key: 'goal',
+    label: '在做',
+    text: (taskLabel ? '做「' + taskLabel + '」' : '没说清是哪一类机构')
+      + (req.purpose ? '：' + req.purpose : '')
+      + (deliveryLabel ? ' · 交付到「' + deliveryLabel + '」' : ' · 还没定交付等级'),
+  })
+
+  // ---- 2. 结清率（分母是当前交付等级要求的义务，不是件数）------------------
+  if (completion.evaluable) {
+    const done = Number(completion.done) || 0
+    const total = Number(completion.total) || 0
+    const ratio = total > 0 ? Math.max(0, Math.min(1, Number(completion.ratio) || 0)) : 0
+    rows.push({ key: 'bar', label: '已结清', bar: { done, total, ratio } })
+  }
+
+  // ---- 3. 为什么失败 / 还欠什么 -------------------------------------------
+  // 「还欠」和「断在」是两件事，面板上要分开说：
+  //   还欠 = 东西没给/没建（下一句是把缺的补上）
+  //   断在 = 给了但关系断了（下一句是去修那条断链）
+  // 混成一个词会让模型以为「补数据」和「修机械」是同一类动作。
+  //
+  // obligation-open 也归「还欠」：它的 message 本来就以「还欠：」开头。
+  const MISSING_CODES = [
+    'no-intent', 'no-task-kind', 'no-delivery', 'observable-missing',
+    'lead-missing', 'no-input', 'no-nut', 'turns-unknown', 'input-missing-part',
+    'obligation-open', 'na-without-reason', 'measure-insufficient',
+  ]
+  const item = schedule && schedule.item
+  if (item) {
+    const missing = MISSING_CODES.includes(item.code)
+    rows.push({
+      key: 'block',
+      label: missing ? '还欠' : '断在',
+      text: item.message,
+      tone: missing ? 'warn' : Number(item.priority) <= 2 ? 'bad' : '',
+    })
+    if (item.hint) rows.push({ key: 'hint', label: '', text: item.hint, hint: true })
+    if (Number(schedule.queued) > 0) {
+      rows.push({ key: 'queued', label: '', text: '（另有 ' + schedule.queued + ' 件排在它后面，先别管）', tone: 'quiet' })
+    }
+  } else if (schedule) {
+    rows.push({ key: 'block', label: '断在', text: '没有未结项的断点了', tone: 'ok' })
+  }
+
+  // ---- 4. 改完差在哪：实测 vs 预期 ---------------------------------------
+  //
+  // 判不出来（insufficient）时**不印数字**：actual 是 null 就是没量出来。
+  // 印 0 会被读成「它一步没走」——那是结论，不是缺证据。
+  const probe = schedule && schedule.probe
+  if (probe && probe.target) {
+    const unit = probe.unit || ''
+    const who = probe.frame ? probe.target + ' 相对 ' + probe.frame : probe.target
+    if (probe.status === 'passed') {
+      rows.push({ key: 'probe', label: '差在哪', text: who + ' 实测 ' + probe.actual + ' ' + unit + '，预期 ' + probe.expected + ' ' + unit + '（符合）', tone: 'ok' })
+    } else if (probe.status === 'failed') {
+      rows.push({ key: 'probe', label: '差在哪', text: who + ' 实测 ' + probe.actual + ' ' + unit + '，预期 ' + probe.expected + ' ' + unit, tone: 'bad' })
+    } else {
+      rows.push({ key: 'probe', label: '差在哪', text: who + ' 没量出来：' + (probe.why || '缺输入'), tone: 'warn' })
+    }
+    // 「该固定的有没有跟着动」比「差多少」更根本：那是机器散架与否的问题。
+    const fixed = Array.isArray(probe.fixedMoves) ? probe.fixedMoves : []
+    if (fixed.length) {
+      rows.push({
+        key: 'fixed',
+        label: '该固定的',
+        text: '跟着动了：' + fixed.map((part) => part.label || part.id).join('、') + '——这机器是散架的',
+        tone: 'bad',
+      })
+    }
+  }
+
+  // ---- 5. 这一轮拿到了哪些证据 --------------------------------------------
+  const doneList = Array.isArray(schedule && schedule.done) ? schedule.done : []
+  if (doneList.length) rows.push({ key: 'done', label: '有了证据', text: doneList.slice(0, 3).join('；') })
+
+  // ---- 展开：谁说的、分了哪些块、接口接了几个 ------------------------------
+  const decisions = Array.isArray(design.decisions) ? design.decisions : []
+  const approved = decisions.filter((entry) => entry && entry.status === 'approved')
+  const proposed = decisions.filter((entry) => entry && entry.status === 'proposed')
+  const modules = Array.isArray(design.modules) ? design.modules : []
+  const ports = Array.isArray(design.ports) ? design.ports : []
+  const relations = Array.isArray(design.relations) ? design.relations : []
+
+  const detail = []
+  if (approved.length) {
+    detail.push({ kind: 'head', text: '已认可（' + approved.length + '）——这些改了要先问' })
+    for (const entry of approved.slice(0, 8)) {
+      // 「哪些是我说的，哪些是它先假设的」要分得开：from 就是这句话的答案。
+      detail.push({
+        kind: 'decision',
+        tag: entry.from === 'user' ? '用户' : '模型',
+        tone: entry.from === 'user' ? 'user' : 'model',
+        text: entry.label,
+        note: entry.invariants && entry.invariants.length ? '锁 ' + entry.invariants.length : '没锁',
+      })
+    }
+  }
+  if (proposed.length) {
+    detail.push({ kind: 'head', text: '模型先假设的（' + proposed.length + '）——用户还没表态' })
+    for (const entry of proposed.slice(0, 8)) {
+      detail.push({ kind: 'decision', tag: '假设', tone: 'model', text: entry.label, note: '' })
+    }
+  }
+  if (modules.length) {
+    detail.push({ kind: 'head', text: '分区（' + modules.length + '）' })
+    for (const entry of modules.slice(0, 10)) {
+      const count = Array.isArray(entry.parts) ? entry.parts.length : 0
+      detail.push({
+        kind: 'item',
+        text: (entry.label || entry.id) + ' · ' + count + ' 件' + (entry.frame ? ' · 基准 ' + entry.frame : ' · 自带基准'),
+      })
+    }
+  }
+  if (ports.length) {
+    const open = ports.filter((entry) => entry && !entry.mate)
+    detail.push({ kind: 'head', text: '接口（' + ports.length + '，未接 ' + open.length + '）' })
+    for (const entry of ports.slice(0, 10)) {
+      detail.push({
+        kind: 'item',
+        tag: entry.mate ? '已接' : '未接',
+        tone: entry.mate ? 'user' : 'model',
+        text: (entry.label || entry.id) + (entry.module ? ' · ' + entry.module : '') + (entry.mate ? ' → ' + entry.mate : ''),
+      })
+    }
+  }
+  if (relations.length) {
+    // 五类关系分开数：几何定位 / 自由度 / 运动转换 / 刚性连接 / 支承。
+    // 混成一个总数会让人以为「关系都登记了」，而实际可能只有定位。
+    // 六类关系**分开数**：几何定位 / 自由度 / 运动转换 / 刚性连接 / 支承 / 允许接触。
+    // 混成一个总数会让人以为「关系都登记了」，而实际可能只有定位——
+    // 而「同轴只证同轴」正是这个插件反复强调的一条：定位不蕴含传扭。
+    const REL_LABEL = {
+      locate: '定位', dof: '自由度', motion: '运动转换',
+      rigid: '刚性', support: '支承', contact: '允许接触',
+    }
+    const tally = {}
+    for (const entry of relations) {
+      const kind = (entry && entry.kind) || ''
+      tally[kind] = (tally[kind] || 0) + 1
+    }
+    detail.push({
+      kind: 'head',
+      text: '关系（' + relations.length + '）：'
+        + Object.keys(tally).map((kind) => (REL_LABEL[kind] || '未分类') + ' ' + tally[kind]).join(' · '),
+    })
+    for (const entry of relations.slice(0, 10)) {
+      detail.push({
+        kind: 'item',
+        text: entry.a + ' — ' + entry.b + ' · ' + (entry.kind || '未分类') + (entry.note ? ' · ' + entry.note : ''),
+      })
+    }
+  }
+
+  return {
+    rows,
+    empty: '',
+    more: {
+      approved: approved.length,
+      modules: modules.length,
+      ports: ports.length,
+      relations: relations.length,
+    },
+    detail,
+  }
 }
 
 // 渲染 Worker：投影和绘制都在这里跑，主线程只发消息、不碰像素。

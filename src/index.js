@@ -17,6 +17,7 @@ import {
   readBoard,
   readRevision,
   resolveBoardDir,
+  scheduleOf,
 } from './host.js'
 
 export const name = 'freecad-draft'
@@ -386,7 +387,16 @@ export function apply(ctx, rawConfig) {
           if (!key) return writeJson(response, 400, { ok: false, message: '没有指定是哪一块板' })
           const board = Number.isInteger(requested) && requested > 0 ? await readRevision(dirOf(key), requested) : null
           if (!board) return writeJson(response, 404, { ok: false, message: '没有这一版' })
-          return writeJson(response, 200, board)
+          // 回看某一版时**要把那一版的调度一起带上**。
+          //
+          // 否则翻到 rev 3 却在看 rev 12 的断点：画面是旧的、读数是最新的，
+          // 两者不属于同一修订。用户要的是「画面/读数/交付物属同一修订」，
+          // 而那不只是「画得对」——读数也得是那一版算出来的。
+          //
+          // 算不出来就**不带**（`schedule: null`），不要拿最新版的顶上去：
+          // 一块回看用的旧板和一条不属于它的建议放在一起，比空白更坏。
+          const schedule = scheduleOf(board, null)
+          return writeJson(response, 200, { ...board, schedule: schedule || null })
         },
       }),
     'freecad-draft: board route',

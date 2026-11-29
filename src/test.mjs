@@ -6,15 +6,15 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, metricSizeOf, metricDimsOf, hideRoles, partClasses, shapeLabel, holesOf, decodeMeshFile, axisOfPart, LINK_KINDS, MECH_KINDS, jointKind, patternFor } from './core.js'
-import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText, boardPaths } from './host.js'
+import { applyEdits, planView, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, metricSizeOf, metricDimsOf, hideRoles, partClasses, shapeLabel, holesOf, decodeMeshFile, axisOfPart, LINK_KINDS, MECH_KINDS, jointKind, patternFor } from './core.js'
+import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText, boardPaths, scheduleOf } from './host.js'
 import { boardToStep, boardToStepDetailed, boardToStl, exportBoard, tessellatePart, triangulateFace, volumeOfTriangles } from './export.js'
 import { brepProbe, brepSolid } from './brep.js'
 import { assess, assessText, stageOf, STAGES } from './assess.js'
 import { firstBreak, probeMotion, measureText } from './measure.js'
 import * as envelope from './envelope.js'
 import { completionOf, nextStep, nextStepText } from './workflow.js'
-import { invariantViolations, mergeDesign } from './design.js'
+import { invariantViolations, mergeDesign, normalizeDesign } from './design.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -11311,5 +11311,333 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     assert.equal(tools.taps, 1, `应当找到 1 个螺孔，实际 ${tools.taps}`)
     assert.ok(tools.blocked.length > 0, `工具空间被压盖占了却没报：${JSON.stringify(tools)}`)
     assert.ok(tools.blocked.some((item) => item.id === 'cap'), `没指名压盖：${JSON.stringify(tools.blocked)}`)
+  })
+}
+
+// ---- R5：侧栏与摘要必须说同一件事 -------------------------------------------
+{
+  /** 一块「有意图但还差输入」的板：agent 说过要量鞍座走 10mm，但只给了转速。 */
+  function planBoard(extra) {
+    return build({
+      title: '侧栏样本',
+      parts: [
+        { id: 'base', shape: 'plate', dims: [200, 120], role: 'fix', at: [0, 0, 10] },
+        { id: 'saddle', shape: 'box', dims: [120, 90], role: 'act', at: [100, 0, 60] },
+      ],
+      links: [],
+      design: {
+        requirements: {
+          task: 'motion',
+          delivery: 'concept',
+          purpose: '鞍座沿 Y 向走 10mm',
+          observables: [{ part: 'saddle', frame: 'base', quantity: 'distance', expect: 10, tol: 0.5, unit: 'mm' }],
+          inputs: [{ part: 'saddle', spin: 60 }],
+        },
+        modules: [{ id: 'frame', label: '机架', parts: ['base'] }],
+        ports: [{ id: 'ob-base', module: 'frame', label: '底座接口' }],
+        decisions: [
+          { id: 'layout-v1', label: '鞍座在机架上方', status: 'approved', source: 'user', invariants: ['part:base@at'] },
+          { id: 'guide', label: '导轨用两根圆光杆', status: 'proposed' },
+        ],
+        ...(extra || {}),
+      },
+    }).board
+  }
+
+  test('侧栏与摘要读同一个调度：面板显示的一句话必须就是摘要里那一句', () => {
+    // 这条是 R5 的核心承诺。上一版的问题是右边两条信息源各算各的：
+    // 摘要（模型看）报了断点，右栏（人看）只有件数和置信度。
+    // 只要两边都调 scheduleOf，这条就成立；谁要再各写一份，这条立刻响。
+    const board = planBoard()
+    const state = boardState(board, null, [])
+    const step = scheduleOf(board, null)
+    assert.ok(step, 'boardState 没给出调度')
+    assert.equal(state.schedule.item.code, step.item.code, '侧栏和摘要的断点不是同一条')
+    assert.equal(state.schedule.item.message, step.item.message, '侧栏和摘要的措辞不一致')
+    // 摘要文本里必须能找到同一句
+    const text = digestText(board, null)
+    assert.ok(text.includes(step.item.message), `摘要里没有这一句：「${step.item.message}」\n实际摘要：\n${text}`)
+  })
+
+  test('侧栏：没登记设计意图时明说「还没说要做什么」，不许显示成「没问题」', () => {
+    // 「一个根本没建出来的机构，往往也不会出现在缺陷清单里」——那它就得在
+    // 侧栏最显眼的地方说「没说要做什么」，而不是件数照常、一片正常。
+    const bare = build({ parts: [{ id: 'p1', shape: 'plate', dims: [80, 60] }], links: [] }).board
+    const state = boardState(bare, null, [])
+    assert.equal(state.design, null, '没登记意图的板不该被投影出 design')
+    assert.equal(state.schedule, null, '没登记意图就没有调度，不许编一个')
+    // 有意图的板则有
+    const withPlan = boardState(planBoard(), null, [])
+    assert.ok(withPlan.design, '登记了意图的板要投影 design')
+    assert.ok(withPlan.schedule, '登记了意图的板要有调度')
+  })
+
+  test('侧栏：判不出来时 actual 不许写成 0（那会被读成「走了 0mm」）', () => {
+    const board = planBoard()
+    const state = boardState(board, null, [])
+    assert.equal(state.schedule.probe.status, 'insufficient')
+    // 这里断言的是**出口**：面板拿到的必须是 null。
+    //
+    // 注意别把这条断言写成「变异 `actual: undefined ? 0 : actual` 能抓到」——
+    // 那个三元在执行不到的分支上（probe.actual 本来就是 null，不是 undefined），
+    // 改它不影响任何输出，属于「测试看着在靶上、其实打空」。
+    // 真正的靶点是 measure.js 里那个 `? null : round(actual, 3)`，
+    // 变异它会有 4 条测试同时响（另两条在 R3 段里）。
+    assert.equal(state.schedule.probe.actual, null, '没量出来就得给 null；给 0 是一个假结论')
+    assert.match(state.schedule.probe.why, /转多久|圈|量/, `没说清缺什么：${state.schedule.probe.why}`)
+  })
+
+  test('侧栏：设计状态里「用户说的」与「模型假设的」要分得开', () => {
+    // 用户原话：「哪些是我说的，哪些是它先假设的，记在板里」。
+    // 右栏是这句话唯一能"一眼看出"的地方。
+    const state = boardState(planBoard(), null, [])
+    const byId = new Map(state.design.decisions.map((item) => [item.id, item]))
+    assert.equal(byId.get('layout-v1').status, 'approved')
+    assert.equal(byId.get('layout-v1').from, 'user', '用户认可的那条丢了来源，面板上会和模型假设混成一类')
+    assert.equal(byId.get('guide').status, 'proposed')
+    assert.ok(byId.get('layout-v1').invariants.length > 0, '认可过的不变量要能在面板上看到锁了几条')
+  })
+
+  test('侧栏：投影不许把整块 design 塞进 /state（evidence/obligations 会撑爆）', () => {
+    const board = planBoard({
+      evidence: Array.from({ length: 60 }, (_, i) => ({ id: `e${i}`, quantity: 'displacement', status: 'passed' })),
+      obligations: Array.from({ length: 60 }, (_, i) => ({ id: `o${i}`, statement: `义务 ${i}` })),
+    })
+    const state = boardState(board, null, [])
+    assert.equal(state.design.evidence, undefined, 'evidence 原样塞进 /state 了')
+    assert.equal(state.design.obligations, undefined, 'obligations 原样塞进 /state 了')
+    assert.equal(state.design.evidenceCount, 60, '至少要报个数')
+    assert.equal(state.design.obligationCount, 60, '至少要报个数')
+  })
+
+  test('侧栏：调度算崩了不许把整份状态带走', () => {
+    // 面板和摘要都要能显示零件，不能因为调度抛错就整块白屏。
+    const board = planBoard()
+    board.design = { requirements: { task: 'motion' }, modules: 'not-an-array', decisions: 42 }
+    const state = boardState(board, null, [])
+    assert.equal(state.ok, true, '调度崩了不该让整个状态接口失败')
+    assert.ok(Array.isArray(state.parts), '零件表要还在')
+  })
+}
+
+// ---- 设计状态：程序丢掉一条输入，就必须说 -------------------------------------------------
+{
+  test('inputs / observables 不写 id 也要留下——按零件名认人', () => {
+    // 实测踩过：模型按用户原话写 `{part:"滑台", frame:"底座", expect:10}`，
+    // 归一化时**静默丢掉**，然后下一轮报「没说要量哪一件」。
+    // 模型照着提示去「补」一个它明明写过的东西，再写一遍又被丢一次——死循环，
+    // 而且每一轮都看不出是程序干的。
+    const res = normalizeDesign({
+      requirements: {
+        task: 'motion',
+        observables: [{ part: 'saddle', frame: 'base', quantity: 'distance', expect: 10, tol: 0.5, unit: 'mm' }],
+        inputs: [{ part: 'motor', spin: 60, turns: 10 }],
+      },
+    })
+    assert.equal(res.design.requirements.observables.length, 1, '不写 id 的观测被丢掉了')
+    assert.equal(res.design.requirements.inputs.length, 1, '不写 id 的输入被丢掉了')
+    assert.equal(res.design.requirements.observables[0].id, 'saddle', 'id 应当落到零件名上')
+    assert.equal(res.design.requirements.observables[0].quantity, 'displacement', 'distance 应当归一成 displacement')
+  })
+
+  test('两条都不写 id 时不许互相覆盖', () => {
+    const res = normalizeDesign({
+      requirements: { observables: [{ frame: 'base', expect: 1 }, { frame: 'base', expect: 2 }] },
+    })
+    assert.equal(res.design.requirements.observables.length, 2, '两条无名观测撞成了一个 id')
+    const ids = res.design.requirements.observables.map((item) => item.id)
+    assert.equal(new Set(ids).size, 2, `id 不唯一：${ids.join(',')}`)
+  })
+
+  test('丢了哪几条要报出来，不许静默 continue', () => {
+    const res = normalizeDesign({
+      requirements: { observables: [{ part: 'a' }, 'nonsense', { expect: 3 }] },
+    })
+    assert.equal(res.design.requirements.observables.length, 2, '能救的应当救回来')
+    assert.ok(res.warnings.length > 0, '丢掉了一条却一个字都不说')
+    assert.match(res.warnings.join('\n'), /被忽略|条/, `没说清丢了什么：${JSON.stringify(res.warnings)}`)
+  })
+
+  test('mergeDesign 也必须把「丢了」的警告传出来', () => {
+    // mergeDesign 最后会再跑一遍 normalizeDesign；以前那一次的 warnings 被
+    // 直接吞掉，于是上面那些「丢了几条」的警告在真正的调用路径上一次都看不见。
+    const res = mergeDesign(
+      { requirements: { task: 'motion', observables: [{ id: 'o1', part: 'saddle', expect: 5 }] } },
+      { requirements: { observables: [{ id: 'o1', part: 'saddle', expect: 8 }, 12345] } },
+    )
+    assert.equal(res.ok, true)
+    assert.equal(res.design.requirements.observables.length, 1)
+    assert.equal(res.design.requirements.observables[0].expect, 8, '同 id 应当是改那一条')
+    assert.ok(res.warnings.length > 0, '丢了一条却没有任何警告')
+  })
+
+  test('spin 是转速，turns 是圈数——两者不许混进同一个字段', () => {
+    // 「电机 60 转、转 10 圈」这句话里有两个数，语义完全不同。
+    // 混进一个字段的后果：量出来差 6 倍，界面报「实测 0mm」，看着像装错了。
+    const res = normalizeDesign({ requirements: { inputs: [{ part: 'motor', spin: 60, turns: 10 }] } })
+    const input = res.design.requirements.inputs[0]
+    assert.equal(input.spin, 60)
+    assert.equal(input.turns, 10)
+    assert.equal(input.value, undefined, 'spin 不许落到 value 里')
+  })
+
+  test('只有转速、没写转多久 → 量测必须判「判不了」，不许拿 rpm 当圈数', () => {
+    const board = build({
+      parts: [
+        { id: 'base', shape: 'plate', dims: [200, 120], role: 'fix', at: [0, 0, 10] },
+        { id: 'saddle', shape: 'box', dims: [120, 90], role: 'act', at: [100, 0, 60] },
+      ],
+      links: [],
+      design: {
+        requirements: {
+          task: 'motion',
+          delivery: 'concept',
+          observables: [{ part: 'saddle', frame: 'base', quantity: 'distance', expect: 10, unit: 'mm' }],
+          inputs: [{ part: 'saddle', spin: 60 }],
+        },
+      },
+    }).board
+    const step = nextStep(board)
+    assert.equal(step.probe.status, 'insufficient', `把转速当圈数算出了结论：${step.probe.why}`)
+    assert.equal(step.probe.actual, null)
+    assert.equal(step.item.code, 'turns-unknown')
+  })
+
+  test('写了 turns 之后就要真的按它算，不许回头再挑一个数顶上', () => {
+    const board = build({
+      parts: [
+        { id: 'base', shape: 'plate', dims: [200, 120], role: 'fix', at: [0, 0, 10] },
+        { id: 'saddle', shape: 'box', dims: [120, 90], role: 'act', at: [100, 0, 60] },
+      ],
+      links: [],
+      design: {
+        requirements: {
+          task: 'motion',
+          delivery: 'concept',
+          observables: [{ part: 'saddle', frame: 'base', quantity: 'distance', expect: 10, unit: 'mm' }],
+          inputs: [{ part: 'saddle', value: 2, unit: 'rev' }],
+        },
+      },
+    }).board
+    const step = nextStep(board)
+    assert.notEqual(step.probe.status, 'insufficient', '写了圈数却还判判不了')
+    assert.match(String(step.probe.why), /实测/, `没进入实测：${step.probe.why}`)
+  })
+}
+
+// ---- R5 计划面板：说什么话由程序决定，不由画图代码决定 -----------------------
+{
+  function planFixture() {
+    return build({
+      title: 'R5 面板',
+      parts: [
+        { id: 'base', shape: 'plate', dims: [200, 120], role: 'fix', at: [0, 0, 10] },
+        { id: 'shaft', shape: 'rod', dims: [20, 260], role: 'act', at: [100, 0, 110], rot: [0, 90, 0] },
+      ],
+      links: [],
+      design: {
+        requirements: {
+          task: 'motion',
+          delivery: 'concept',
+          purpose: '轴绕自己轴线转 90°',
+          observables: [{ part: 'shaft', frame: 'base', quantity: 'rotation', expect: 90, tol: 2, unit: 'deg' }],
+          inputs: [{ part: 'shaft', value: 0.25, unit: 'rev' }],
+        },
+        modules: [{ id: 'frame', label: '机架', parts: ['base'] }],
+        ports: [{ id: 'ob-base', module: 'frame', label: '底座接口' }],
+        decisions: [
+          { id: 'layout-v1', label: '两根立柱对称', status: 'approved', from: 'user', invariants: ['part:base@at'] },
+          { id: 'guide', label: '导轨用圆光杆', status: 'proposed' },
+        ],
+        relations: [
+          { a: 'base', b: 'shaft', kind: 'locate' },
+          { a: 'shaft', b: 'base', kind: 'dof' },
+          { a: 'shaft', b: 'base', kind: 'dof' },
+        ],
+      },
+    }).board
+  }
+
+  test('面板：第一行是「这台机器要做什么」，不是「板上有几件」', () => {
+    const board = planFixture()
+    const view = planView(boardState(board, null, []))
+    const goal = view.rows.find((row) => row.key === 'goal')
+    assert.ok(goal, '面板没有「在做」那一行')
+    assert.match(goal.text, /运动|转 90/, `第一行没说要做什么：${goal.text}`)
+    // 件数不该出现在这些行里：它是「已经有什么」，不是「应当做到什么」。
+    assert.doesNotMatch(goal.text, /\d+ 件/, '第一行混进了件数')
+  })
+
+  test('面板：判不出来时印「没量出来」，绝不印 0', () => {
+    const board = build({
+      parts: [
+        { id: 'base', shape: 'plate', dims: [200, 120], role: 'fix', at: [0, 0, 10] },
+        { id: 'shaft', shape: 'rod', dims: [20, 260], role: 'act', at: [100, 0, 110], rot: [0, 90, 0] },
+      ],
+      links: [],
+      design: {
+        requirements: {
+          task: 'motion',
+          delivery: 'concept',
+          observables: [{ part: 'shaft', frame: 'base', quantity: 'rotation', expect: 90, unit: 'deg' }],
+          inputs: [{ part: 'shaft', spin: 60 }],
+        },
+      },
+    }).board
+    const view = planView(boardState(board, null, []))
+    const probe = view.rows.find((row) => row.key === 'probe')
+    assert.ok(probe, '面板没报「差在哪」')
+    assert.match(probe.text, /没量出来/, `判不出来却没说：${probe.text}`)
+    // 「0 mm」会被读成一个结论（它一步没走）。缺证据不是结论。
+    assert.doesNotMatch(probe.text, /实测 0\s/, `把没量出来的印成了 0：${probe.text}`)
+    assert.equal(probe.tone, 'warn', '判不出来不该用错误色也不该用通过色')
+  })
+
+  test('面板：「还欠」和「断在」要分开说', () => {
+    // 两者下一句的动作完全不同：一个去补数据，一个去修机械。
+    // 混成一个词，模型会把两件事当同一类。
+    const board = build({
+      parts: [
+        { id: 'base', shape: 'plate', dims: [200, 120], role: 'fix', at: [0, 0, 10] },
+        { id: 'shaft', shape: 'rod', dims: [20, 260], role: 'act', at: [100, 0, 110] },
+      ],
+      links: [],
+      design: {
+        requirements: {
+          task: 'motion',
+          delivery: 'concept',
+          observables: [{ part: 'shaft', frame: 'base', quantity: 'displacement', expect: 10, unit: 'mm' }],
+          inputs: [{ part: 'shaft', spin: 60 }],
+        },
+      },
+    }).board
+    const view = planView(boardState(board, null, []))
+    const block = view.rows.find((row) => row.key === 'block')
+    assert.equal(block.label, '还欠', `缺输入却报成了「${block.label}」`)
+    assert.equal(block.tone, 'warn', '缺输入用了「真失败」的颜色')
+  })
+
+  test('面板：设计状态展开后「用户说的」与「模型假设的」标得出来', () => {
+    const view = planView(boardState(planFixture(), null, []))
+    const tags = view.detail.filter((item) => item.kind === 'decision').map((item) => `${item.text}:${item.tag}`)
+    assert.ok(tags.includes('两根立柱对称:用户'), `用户认可的那条没标成「用户」：${tags.join(', ')}`)
+    assert.ok(tags.includes('导轨用圆光杆:假设'), `模型假设的那条没标成「假设」：${tags.join(', ')}`)
+  })
+
+  test('面板：同类关系分开数，不许合并成一个总数', () => {
+    // 「同轴只证同轴」：定位不蕴含传扭。混成一个总数会让人以为关系都登记齐了。
+    const view = planView(boardState(planFixture(), null, []))
+    const head = view.detail.find((item) => item.kind === 'head' && /关系/.test(item.text))
+    assert.ok(head, '没有关系那一行')
+    assert.match(head.text, /定位 1/, `没数出定位：${head.text}`)
+    assert.match(head.text, /自由度 2/, `没数出自由度：${head.text}`)
+  })
+
+  test('面板：没登记意图时明说，不画成「没问题」', () => {
+    const bare = build({ parts: [{ id: 'p1', shape: 'plate', dims: [80, 60] }], links: [] }).board
+    const view = planView(boardState(bare, null, []))
+    assert.equal(view.rows.length, 0, '没登记意图却画出了行')
+    assert.match(view.empty, /还没登记/, `没说清缺什么：${view.empty}`)
+    assert.match(view.empty, /draft_design/, '没告诉用户下一步调什么')
   })
 }

@@ -331,7 +331,37 @@ function collectInputs(board, byId) {
   for (const item of Array.isArray(requirements.inputs) ? requirements.inputs : []) {
     if (!isObj(item) || !item.part) continue
     const kind = item.kind === 'linear' ? 'linear' : 'rotation'
-    const value = finite(item.value) ? item.value : NaN
+    // 圈数从哪里来，三条路，按语义强弱排：
+    //   1. `turns`  —— 「转几圈」，最直白、无歧义，优先。
+    //   2. `value` + `unit` —— 老写法（value:2 unit:'rev'）。
+    //   3. `spin`  —— **只有转速，没有时长**，算不出圈数：必须报 turns-unknown，
+    //      绝不能拿 60 rpm 当「转 60 圈」。
+    //
+    // 第 3 条踩过：`{part:"motor", spin:60}` 曾经被写进 value、unit 留空，
+    // `turnsOf` 见到空 unit 就把 60 当圈数，量出来差 6 倍，
+    // 界面报的是「实测 0 mm，预期 10 mm」——**看起来是机械装错了**。
+    const declared = finite(item.turns) ? item.turns : NaN
+    const hasValue = finite(item.value)
+    const spinOnly = !isFinite(declared) && !hasValue && finite(item.spin)
+    const value = isFinite(declared)
+      ? declared
+      : hasValue
+        ? item.value
+        : NaN
+    const unit = isFinite(declared) ? 'rev' : typeof item.unit === 'string' ? item.unit : ''
+    // 只有转速的，交给 turnsOf 走 spin 那条分支（它按设计返回 NaN → turns-unknown）。
+    if (spinOnly) {
+      seen.add(`${item.part}:${kind}`)
+      out.push({
+        source: 'spin',
+        id: item.id,
+        part: item.part,
+        kind: 'rotation',
+        value: item.spin,
+        unit: 'rpm',
+      })
+      continue
+    }
     if (!isFinite(value) || value === 0) continue
     seen.add(`${item.part}:${kind}`)
     out.push({
@@ -341,7 +371,7 @@ function collectInputs(board, byId) {
       kind,
       // rotation：圈数（value 单元由 unit 说）；linear：毫米
       value,
-      unit: typeof item.unit === 'string' ? item.unit : '',
+      unit,
     })
   }
   for (const part of byId.values()) {

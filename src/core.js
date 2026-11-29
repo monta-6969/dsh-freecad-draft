@@ -11747,3 +11747,214 @@ export function nearSegment(x, y, a, b, tol) {
   const py = a[1] + dy * t - y
   return px * px + py * py <= tol * tol
 }
+
+// ---------------------------------------------------------------------------
+// 右栏计划面板：**面板该说什么话，由这里决定**
+// ---------------------------------------------------------------------------
+
+/**
+ * 把一份 `boardState` 投影成计划面板要画的几行。
+ *
+ * 为什么这段逻辑不放在 client.js 里：它做的全是判断，没有一行是画图——
+ * 该不该说「缺东西」、判不出来时印什么、哪一句是「断点」。
+ * 放在浏览器里的话，它只能在真浏览器里被验，而这个插件的大部分测试跑在 Node 下。
+ * 判断写一份、画图写一份，正是 R4 里 `fitsThroughHole` 写两份、一份对一份错的重演。
+ *
+ * 返回结构：
+ *   rows   [{key,label,text?,tone?,hint?,bar?}]  面板从上到下这几行
+ *   empty  没登记意图时那句话（有 rows 时为空串）
+ *   more   {approved,modules,ports,relations}    折叠按钮上的计数
+ *   detail 展开后的条目 [{kind:'head'|'decision'|'item',tag?,tone?,text,note?}]
+ */
+export function planView(state) {
+  const s = state && typeof state === 'object' ? state : {}
+  const design = s.design || null
+  const schedule = s.schedule || null
+
+  // 没登记设计意图：这不是「没问题」，是「没说要做什么」。
+  // 程序只能从「板上已经有什么」猜进度，于是没建出来的机构不会被发现。
+  if (!design) {
+    return {
+      rows: [],
+      empty:
+        '这块板还没登记「要做什么」——程序只能从「板上已经有什么」猜进度，'
+        + '所以一个根本没建出来的机构不会被发现。让 agent 调一次 draft_design 说清：'
+        + '做什么动作、输入是什么、量谁相对谁、交付到哪一档。',
+      more: null,
+      detail: [],
+    }
+  }
+
+  const req = design.requirements || {}
+  const rows = []
+
+  // ---- 1. 这台机器要做什么 -------------------------------------------------
+  const taskLabel = { motion: '运动', locate: '定位夹持', manual: '手动', structure: '承载' }[req.task] || ''
+  const completion = (schedule && schedule.completion) || {}
+  const deliveryLabel = completion.levelLabel && completion.levelLabel !== '未定' ? completion.levelLabel : ''
+  rows.push({
+    key: 'goal',
+    label: '在做',
+    text: (taskLabel ? '做「' + taskLabel + '」' : '没说清是哪一类机构')
+      + (req.purpose ? '：' + req.purpose : '')
+      + (deliveryLabel ? ' · 交付到「' + deliveryLabel + '」' : ' · 还没定交付等级'),
+  })
+
+  // ---- 2. 结清率（分母是当前交付等级要求的义务，不是件数）------------------
+  if (completion.evaluable) {
+    const done = Number(completion.done) || 0
+    const total = Number(completion.total) || 0
+    const ratio = total > 0 ? Math.max(0, Math.min(1, Number(completion.ratio) || 0)) : 0
+    rows.push({ key: 'bar', label: '已结清', bar: { done, total, ratio } })
+  }
+
+  // ---- 3. 为什么失败 / 还欠什么 -------------------------------------------
+  // 「还欠」和「断在」是两件事，面板上要分开说：
+  //   还欠 = 东西没给/没建（下一句是把缺的补上）
+  //   断在 = 给了但关系断了（下一句是去修那条断链）
+  // 混成一个词会让模型以为「补数据」和「修机械」是同一类动作。
+  //
+  // obligation-open 也归「还欠」：它的 message 本来就以「还欠：」开头。
+  const MISSING_CODES = [
+    'no-intent', 'no-task-kind', 'no-delivery', 'observable-missing',
+    'lead-missing', 'no-input', 'no-nut', 'turns-unknown', 'input-missing-part',
+    'obligation-open', 'na-without-reason', 'measure-insufficient',
+  ]
+  const item = schedule && schedule.item
+  if (item) {
+    const missing = MISSING_CODES.includes(item.code)
+    rows.push({
+      key: 'block',
+      label: missing ? '还欠' : '断在',
+      text: item.message,
+      tone: missing ? 'warn' : Number(item.priority) <= 2 ? 'bad' : '',
+    })
+    if (item.hint) rows.push({ key: 'hint', label: '', text: item.hint, hint: true })
+    if (Number(schedule.queued) > 0) {
+      rows.push({ key: 'queued', label: '', text: '（另有 ' + schedule.queued + ' 件排在它后面，先别管）', tone: 'quiet' })
+    }
+  } else if (schedule) {
+    rows.push({ key: 'block', label: '断在', text: '没有未结项的断点了', tone: 'ok' })
+  }
+
+  // ---- 4. 改完差在哪：实测 vs 预期 ---------------------------------------
+  //
+  // 判不出来（insufficient）时**不印数字**：actual 是 null 就是没量出来。
+  // 印 0 会被读成「它一步没走」——那是结论，不是缺证据。
+  const probe = schedule && schedule.probe
+  if (probe && probe.target) {
+    const unit = probe.unit || ''
+    const who = probe.frame ? probe.target + ' 相对 ' + probe.frame : probe.target
+    if (probe.status === 'passed') {
+      rows.push({ key: 'probe', label: '差在哪', text: who + ' 实测 ' + probe.actual + ' ' + unit + '，预期 ' + probe.expected + ' ' + unit + '（符合）', tone: 'ok' })
+    } else if (probe.status === 'failed') {
+      rows.push({ key: 'probe', label: '差在哪', text: who + ' 实测 ' + probe.actual + ' ' + unit + '，预期 ' + probe.expected + ' ' + unit, tone: 'bad' })
+    } else {
+      rows.push({ key: 'probe', label: '差在哪', text: who + ' 没量出来：' + (probe.why || '缺输入'), tone: 'warn' })
+    }
+    // 「该固定的有没有跟着动」比「差多少」更根本：那是机器散架与否的问题。
+    const fixed = Array.isArray(probe.fixedMoves) ? probe.fixedMoves : []
+    if (fixed.length) {
+      rows.push({
+        key: 'fixed',
+        label: '该固定的',
+        text: '跟着动了：' + fixed.map((part) => part.label || part.id).join('、') + '——这机器是散架的',
+        tone: 'bad',
+      })
+    }
+  }
+
+  // ---- 5. 这一轮拿到了哪些证据 --------------------------------------------
+  const doneList = Array.isArray(schedule && schedule.done) ? schedule.done : []
+  if (doneList.length) rows.push({ key: 'done', label: '有了证据', text: doneList.slice(0, 3).join('；') })
+
+  // ---- 展开：谁说的、分了哪些块、接口接了几个 ------------------------------
+  const decisions = Array.isArray(design.decisions) ? design.decisions : []
+  const approved = decisions.filter((entry) => entry && entry.status === 'approved')
+  const proposed = decisions.filter((entry) => entry && entry.status === 'proposed')
+  const modules = Array.isArray(design.modules) ? design.modules : []
+  const ports = Array.isArray(design.ports) ? design.ports : []
+  const relations = Array.isArray(design.relations) ? design.relations : []
+
+  const detail = []
+  if (approved.length) {
+    detail.push({ kind: 'head', text: '已认可（' + approved.length + '）——这些改了要先问' })
+    for (const entry of approved.slice(0, 8)) {
+      // 「哪些是我说的，哪些是它先假设的」要分得开：from 就是这句话的答案。
+      detail.push({
+        kind: 'decision',
+        tag: entry.from === 'user' ? '用户' : '模型',
+        tone: entry.from === 'user' ? 'user' : 'model',
+        text: entry.label,
+        note: entry.invariants && entry.invariants.length ? '锁 ' + entry.invariants.length : '没锁',
+      })
+    }
+  }
+  if (proposed.length) {
+    detail.push({ kind: 'head', text: '模型先假设的（' + proposed.length + '）——用户还没表态' })
+    for (const entry of proposed.slice(0, 8)) {
+      detail.push({ kind: 'decision', tag: '假设', tone: 'model', text: entry.label, note: '' })
+    }
+  }
+  if (modules.length) {
+    detail.push({ kind: 'head', text: '分区（' + modules.length + '）' })
+    for (const entry of modules.slice(0, 10)) {
+      const count = Array.isArray(entry.parts) ? entry.parts.length : 0
+      detail.push({
+        kind: 'item',
+        text: (entry.label || entry.id) + ' · ' + count + ' 件' + (entry.frame ? ' · 基准 ' + entry.frame : ' · 自带基准'),
+      })
+    }
+  }
+  if (ports.length) {
+    const open = ports.filter((entry) => entry && !entry.mate)
+    detail.push({ kind: 'head', text: '接口（' + ports.length + '，未接 ' + open.length + '）' })
+    for (const entry of ports.slice(0, 10)) {
+      detail.push({
+        kind: 'item',
+        tag: entry.mate ? '已接' : '未接',
+        tone: entry.mate ? 'user' : 'model',
+        text: (entry.label || entry.id) + (entry.module ? ' · ' + entry.module : '') + (entry.mate ? ' → ' + entry.mate : ''),
+      })
+    }
+  }
+  if (relations.length) {
+    // 五类关系分开数：几何定位 / 自由度 / 运动转换 / 刚性连接 / 支承。
+    // 混成一个总数会让人以为「关系都登记了」，而实际可能只有定位。
+    // 六类关系**分开数**：几何定位 / 自由度 / 运动转换 / 刚性连接 / 支承 / 允许接触。
+    // 混成一个总数会让人以为「关系都登记了」，而实际可能只有定位——
+    // 而「同轴只证同轴」正是这个插件反复强调的一条：定位不蕴含传扭。
+    const REL_LABEL = {
+      locate: '定位', dof: '自由度', motion: '运动转换',
+      rigid: '刚性', support: '支承', contact: '允许接触',
+    }
+    const tally = {}
+    for (const entry of relations) {
+      const kind = (entry && entry.kind) || ''
+      tally[kind] = (tally[kind] || 0) + 1
+    }
+    detail.push({
+      kind: 'head',
+      text: '关系（' + relations.length + '）：'
+        + Object.keys(tally).map((kind) => (REL_LABEL[kind] || '未分类') + ' ' + tally[kind]).join(' · '),
+    })
+    for (const entry of relations.slice(0, 10)) {
+      detail.push({
+        kind: 'item',
+        text: entry.a + ' — ' + entry.b + ' · ' + (entry.kind || '未分类') + (entry.note ? ' · ' + entry.note : ''),
+      })
+    }
+  }
+
+  return {
+    rows,
+    empty: '',
+    more: {
+      approved: approved.length,
+      modules: modules.length,
+      ports: ports.length,
+      relations: relations.length,
+    },
+    detail,
+  }
+}

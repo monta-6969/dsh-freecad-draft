@@ -56,7 +56,8 @@
 
                 - `task`：motion 运动 / locate 定位夹持 / manual 手动 / structure 承载
                 - `delivery`：concept 原理通即可 / assembly 要能装 / manufacturing 要能造
-                - `inputs`：谁被驱动、转几圈 —— `{kind:"rotation", part:"丝杠", value:2, unit:"rev"}`
+                - `inputs`：谁被驱动、转几圈 —— `{part:"丝杠", turns:2}`
+                  （只写 `spin` 是转速，得再补转多久；`id` 不写就取 `part`）
                 - `observables`：**量谁、相对谁、量什么、预期多少** ——
                   `{part:"滑台", frame:"底座", quantity:"displacement", expect:10, tol:0.5}`
 
