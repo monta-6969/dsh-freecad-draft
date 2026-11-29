@@ -12,6 +12,7 @@ import { boardToStep, boardToStepDetailed, boardToStl, exportBoard, tessellatePa
 import { brepProbe, brepSolid } from './brep.js'
 import { assess, assessText, stageOf, STAGES } from './assess.js'
 import { firstBreak, probeMotion, measureText } from './measure.js'
+import * as envelope from './envelope.js'
 import { completionOf, nextStep, nextStepText } from './workflow.js'
 import { invariantViolations, mergeDesign } from './design.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
@@ -8269,6 +8270,22 @@ test('提示词：量测与认可都写清楚了', () => {
   assert.match(persona, /draft_patch/, '提示词没提 draft_patch')
 })
 
+test('提示词：装得进去这件事说清楚了，而且两种答案要分开', () => {
+  // R4 加的。`draft_probe` 现在能回答「装得进去吗」，但模型必须知道
+  // **「没声明装在哪」和「真卡住」该做的动作完全不同**——
+  // 前者是去补 place/mount，后者才是去挪零件。
+  // 只说「装不进去要修」，中等能力的模型会一律去挪零件。
+  const persona = personaText()
+  assert.match(persona, /realize/, '提示词没告诉模型可以问装配（task:"realize"）')
+  assert.match(persona, /装得进去/, '提示词没把「装得进去」当成一条要验的事')
+  // 两种归因都要出现，否则模型分不清该补声明还是该挪零件
+  assert.match(persona, /没声明装在哪/, '提示词没说「没声明装在哪」这一类该怎么处理')
+  assert.match(persona, /place/, '提示词没说补哪几种声明')
+  assert.match(persona, /mount/, '提示词没说补哪几种声明')
+  // 不许把「装配序列」退化成「逐件检查」——那是已经翻过车的判据
+  assert.match(persona, /装配序列|一件件拆/, '提示词没提「按序列判」而不是「逐件判」')
+})
+
 test('提示词：长度控制在预算内', () => {
   // 每轮对话都要付这份 token。超预算时宁可删例子，也不要让它悄悄涨回去。
   //
@@ -8675,6 +8692,100 @@ test('提示词：焊死/一体的两件说得出怎么声明，而且别拿 ins
     const probe = probeMotion(board.board)
     assert.deepEqual(probe.conflicts, [], `不该有过约束，实际：${JSON.stringify(probe.conflicts.map((c) => c.message))}`)
     assert.ok(Math.abs(probe.actual - 10) < 0.01, `落在底座上的鞍座应当能走 10mm，实际 ${probe.actual}`)
+  })
+}
+
+// ---- 「转多快」≠「转了多少」：缺时长不许算出 NaN -------------------------
+//
+// 真实板实测抓出来的：一块只写了 spin:300（rpm）、没有 design.requirements.inputs
+// 时长的板子，姿态表里 3/4 件是 NaN，摘要印出「实测 NaN mm / 预期 10 mm，差 NaN」。
+//
+// 危害不是「错」，是**看起来对**：NaN > 容差 和 Math.abs(NaN - x) <= tol 都是 false，
+// 于是它同时走了「没动」和「差了」两个互斥分支，报出一条板上并不存在的断链——
+// 照着修会给一台本来没问题的机器加一条多余的连接。
+{
+  const spinOnly = (design) => normalize({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [300, 200, 20], at: [0, 0, 0] },
+      { id: 'screw', shape: 'screw', dims: [16, 400], lead: 5, at: [0, 0, 80], rot: [90, 0, 0], spin: 300 },
+      { id: 'nut', shape: 'nut', dims: [24, 12], mount: { on: 'screw' } },
+      { id: 'saddle', shape: 'plate', dims: [120, 120, 30], place: { on: 'nut/top' } },
+    ],
+    links: [{ a: 'nut', b: 'saddle', kind: 'bolt' }],
+    design,
+  })
+
+  test('缺「转多久」：姿态表里一件 NaN 都不许有', () => {
+    // 这条钉的是**根因**：NaN 是在 applyInput 里把 turns=NaN 乘进角度的。
+    // 只要姿态表干净，下游所有按位移比的判据都不会进入静默走 false 的状态。
+    const result = spinOnly({ requirements: {
+      task: 'motion', delivery: 'concept',
+      observables: [{ id: 'o1', part: 'saddle', frame: 'base', quantity: 'displacement', expect: 10, tol: 0.5 }],
+    } })
+    assert.equal(result.ok, true, JSON.stringify(result.error))
+    const probe = probeMotion(result.board)
+    for (const [id, key] of Object.entries(probe.keys)) {
+      assert.ok(Number.isFinite(key.pos[0]) && Number.isFinite(key.pos[1]) && Number.isFinite(key.pos[2]),
+        `${id} 的姿态算出 NaN：${JSON.stringify(key.pos)}`)
+      assert.ok(Number.isFinite(key.angle), `${id} 的转角算出 NaN：${key.angle}`)
+    }
+  })
+
+  test('缺「转多久」：报的是证据不足，不是「执行件没动」', () => {
+    // 这是这条 bug 真正伤人的地方。姿态没推进 → 所有件都「没动」，
+    // 下游据此报 target-not-driven「它和螺母之间没有连接」——
+    // 而板上那条连接好好的（nut 和 saddle 写了 bolt）。
+    const result = spinOnly({ requirements: {
+      task: 'motion', delivery: 'concept',
+      observables: [{ id: 'o1', part: 'saddle', frame: 'base', quantity: 'displacement', expect: 10, tol: 0.5 }],
+    } })
+    const probe = probeMotion(result.board)
+    assert.equal(probe.status, 'insufficient', `缺时长应当是证据不足，实际 ${probe.status}：${probe.why}`)
+    assert.equal(probe.actual, null, `没量出来就不许给一个数，实际 actual=${probe.actual}`)
+    const blocker = firstBreak(result.board, probe)
+    assert.equal(blocker.code, 'turns-unknown', `断点应当报缺时长，实际 ${blocker.code}：${blocker.message}`)
+    assert.match(blocker.message, /转多久|多少圈/, `没说清缺什么：${blocker.message}`)
+    // 反证：它绝不该被报成「没连上」
+    assert.ok(!/没有连接|一步都没动/.test(blocker.message), `把缺数据报成了缺连接：${blocker.message}`)
+  })
+
+  test('缺「转多久」：摘要里不许出现 NaN / null，也不许说「没动」', () => {
+    // 用户读到的是这一段。印一个 `NaN mm` 等于把不可质疑的东西给了用户。
+    const result = spinOnly({ requirements: {
+      task: 'motion', delivery: 'concept',
+      observables: [{ id: 'o1', part: 'saddle', frame: 'base', quantity: 'displacement', expect: 10, tol: 0.5 }],
+    } })
+    const probe = probeMotion(result.board)
+    const text = measureText(probe)
+    assert.ok(!/NaN/.test(text), `摘要里印出了 NaN：${text}`)
+    assert.ok(!/null/.test(text), `摘要里印出了 null：${text}`)
+    assert.match(text, /没量出来/, `没说清「没量出来」：${text}`)
+  })
+
+  test('缺「转多久」：调度把它排在「功能还没建起来」，不是「验证失败」', () => {
+    // 归错档会让模型去修一条并不存在的断链。「缺数据」和「量出来不对」
+    // 的下一步完全不同：一个是去补输入，一个是去改几何。
+    const result = spinOnly({ requirements: {
+      task: 'motion', delivery: 'concept',
+      observables: [{ id: 'o1', part: 'saddle', frame: 'base', quantity: 'displacement', expect: 10, tol: 0.5 }],
+    } })
+    const step = nextStep(result.board)
+    assert.ok(step.item, '应当给出下一步')
+    assert.equal(step.item.priority, 1, `缺时长应当归「功能还没建起来」(1)，实际 ${step.item.priority}：${step.item.message}`)
+    assert.match(step.item.message, /转多久|多少圈/, `没说清缺什么：${step.item.message}`)
+  })
+
+  test('补上「转两圈」之后同一块板就量得出来——缺的是数据，不是几何', () => {
+    // 这一条是关键的反证：如果补数据前后都量不出来，那说明问题不在数据上，
+    // 上面几条「归因到缺时长」就都是把症状说错了。
+    const result = spinOnly({ requirements: {
+      task: 'motion', delivery: 'concept',
+      inputs: [{ id: 'in1', kind: 'rotation', part: 'screw', value: 2, unit: 'rev' }],
+      observables: [{ id: 'o1', part: 'saddle', frame: 'base', quantity: 'displacement', expect: 10, tol: 0.5 }],
+    } })
+    const probe = probeMotion(result.board)
+    assert.equal(probe.status, 'passed', `补上时长后应当通过，实际 ${probe.status}：${probe.why}`)
+    assert.ok(Math.abs(probe.actual - 10) < 0.01, `导程 5 × 2 圈应当走 10mm，实际 ${probe.actual}`)
   })
 }
 
@@ -10926,5 +11037,279 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
       `轴够不到第二块板的孔，这才是真问题：${inspectBoard(needReach.board).issues.map((i) => i.code + ':' + i.message).join(' / ')}`,
     )
     assert.match(needReachIssues[0].message, /支板 2/, '要指名是哪个孔够不到')
+  })
+}
+
+// ---------------------------------------------------------------------------
+// R4：现实化检查（装拆序列 / 全行程碰撞 / 工具空间）
+// ---------------------------------------------------------------------------
+//
+// 这一组测试的来源和上面「真实板修正」那三条一样：都是在**真实板**上跑出来的。
+// 而且它经历了一次完整的判据翻车——第一版报 12 处「装不进去」，其中 11 处是假的。
+// 所以这里的用例不只是「正常能过、错误能抓」，还包括
+// 「正常的装配顺序不许被报成装不进去」这一条，它才是这次修复的核心。
+{
+  const { assemblySequence, probeRealization, sweepTravel, sweepToolRoom } = envelope
+
+  // ---- 正常样本：一根轴穿过两块支板 ---------------------------------------
+  //
+  // 这是最普通的装配：轴穿进两个轴承孔。它**必须**能装进去，
+  // 而且装配顺序应当是「先装支板，最后穿轴」。
+  const shaftKit = (over) => normalize({
+    parts: [
+      { id: 'base', label: '底板', shape: 'plate', dims: [200, 120, 12] },
+      {
+        id: 'post1', label: '支板1', shape: 'plate', dims: [60, 60, 10], rot: [0, 90, 0],
+        place: { on: 'base/top', at: [-50, 0], mine: 'right' },
+        features: [{ kind: 'bore', dia: 12 }],
+      },
+      {
+        id: 'post2', label: '支板2', shape: 'plate', dims: [60, 60, 10], rot: [0, 90, 0],
+        place: { on: 'base/top', at: [50, 0], mine: 'right' },
+        features: [{ kind: 'bore', dia: 12 }],
+      },
+      { id: 'shaft', label: '轴', shape: 'rod', dims: [10, 140], rot: [0, 90, 0], at: [100, 0, 42], ...(over || {}) },
+    ],
+  })
+
+  test('现实化：轴穿两块支板，装配序列解得出来（正常样本）', () => {
+    const result = shaftKit()
+    assert.equal(result.ok, true, JSON.stringify(result.error))
+    const seq = assemblySequence(result.board)
+    assert.equal(seq.ok, true, `这么普通的装配居然解不出来：${seq.reason}`)
+    assert.equal(seq.stuck.length, 0)
+    // 轴必须是**最后**装的——它穿在支板里，先装它就装不上支板了。
+    assert.equal(seq.assemblyOrder[seq.assemblyOrder.length - 1], 'shaft',
+      `轴应当最后装，实际顺序：${seq.assemblyOrder.join(' → ')}`)
+    // 底板必须是**最先**装的
+    assert.equal(seq.assemblyOrder[0], 'base', `底板应当最先装，实际：${seq.assemblyOrder.join(' → ')}`)
+  })
+
+  test('现实化：轴穿在孔里不算「挡住」——不许把配合报成装不进去', () => {
+    // 这一条是这次翻车的核心回归。第一版直接用 obbPenetration 判，把
+    // 22 处「轴穿在孔里」全报成「拆出路上撞到」，一台 30 件的机器只解出 5 步。
+    const result = shaftKit()
+    const seq = assemblySequence(result.board)
+    assert.equal(seq.ok, true, `穿孔被当成挡路了：${seq.reason}`)
+  })
+
+  test('现实化：故意做错——支板没开孔，轴就穿不过去，必须被抓出来', () => {
+    // 和上一条只差一个特征：支板没有 bore。这时轴是真的穿不过去。
+    const blocked = normalize({
+      parts: [
+        { id: 'base', label: '底板', shape: 'plate', dims: [200, 120, 12] },
+        // 两块**实心**支板
+        { id: 'post1', label: '支板1', shape: 'plate', dims: [60, 60, 10], rot: [0, 90, 0], place: { on: 'base/top', at: [-50, 0], mine: 'right' } },
+        { id: 'post2', label: '支板2', shape: 'plate', dims: [60, 60, 10], rot: [0, 90, 0], place: { on: 'base/top', at: [50, 0], mine: 'right' } },
+        { id: 'shaft', label: '轴', shape: 'rod', dims: [10, 140], rot: [0, 90, 0], at: [100, 0, 42] },
+      ],
+    })
+    assert.equal(blocked.ok, true, JSON.stringify(blocked.error))
+    const seq = assemblySequence(blocked.board)
+    assert.equal(seq.ok, false, '实心支板挡着轴，序列不该解得出来')
+    assert.ok(seq.stuck.includes('shaft'), `卡住的应当是轴，实际 ${JSON.stringify(seq.stuck)}：${seq.reason}`)
+  })
+
+  test('现实化：穿在孔里的轴不算悬空——「没写 place」不等于「没说装在哪」', () => {
+    // 一根穿过两块支板孔的轴，在板上确实没有 place/mount/insert：
+    // 它不落在哪个面上，它是**穿过去**的。机械上这是正常的装配，
+    // 孔本身就是它的约束。
+    //
+    // 第一版只查「没有宿主 + 不在 links 里」，把这根轴报成了
+    // 「没声明装在哪」——一句话让用户给一根已经装对的轴补 place，
+    // 补完反而会把它从孔里挪出来。
+    const result = normalize({
+      parts: [
+        { id: 'base', shape: 'plate', dims: [200, 120, 12] },
+        { id: 'post1', shape: 'plate', dims: [60, 60, 10], rot: [0, 90, 0], place: { on: 'base/top', at: [-50, 0], mine: 'right' }, features: [{ kind: 'bore', dia: 12 }] },
+        { id: 'post2', shape: 'plate', dims: [60, 60, 10], rot: [0, 90, 0], place: { on: 'base/top', at: [50, 0], mine: 'right' }, features: [{ kind: 'bore', dia: 12 }] },
+        // 轴横跨两个孔心（50 和 150），自身没有 place
+        { id: 'shaft', label: '轴', shape: 'rod', dims: [10, 140], rot: [0, 90, 0], at: [100, 0, 42] },
+      ],
+    })
+    assert.equal(result.ok, true, JSON.stringify(result.error))
+    const report = probeRealization(result.board)
+    const noMount = (report.failures || []).find((item) => item.code === 'no-mount')
+    assert.ok(
+      !noMount || !noMount.parts.includes('shaft'),
+      `穿在孔里的轴被报成悬空了：${JSON.stringify(noMount && noMount.parts)}`,
+    )
+  })
+
+  test('现实化：悬空件不许进入装配顺序', () => {
+    // 一根不知道自己装在哪的管子，谈不上「第几步装」。
+    // 把它留在世界里只会让装配顺序多出一串莫名其妙的步骤。
+    const result = normalize({
+      parts: [
+        { id: 'base', shape: 'plate', dims: [300, 300, 20] },
+        { id: 'post', shape: 'box', dims: [80, 80, 200], place: { on: 'base/top' } },
+        { id: 'ghost', label: '冷却管', shape: 'cylinder', dims: [8, 100], at: [0, 200, 300] },
+      ],
+    })
+    assert.equal(result.ok, true, JSON.stringify(result.error))
+    const report = probeRealization(result.board)
+    const order = (report.sequence && report.sequence.assemblyOrder) || []
+    assert.ok(!order.includes('ghost'), `悬空件进了装配顺序：${order.join(' → ')}`)
+    // 但它仍然要作为缺陷被报出来
+    const noMount = (report.failures || []).find((item) => item.code === 'no-mount')
+    assert.ok(noMount && noMount.parts.includes('ghost'), '悬空件被从缺陷清单里弄丢了')
+  })
+
+  test('现实化：没声明装配层次时判「判不了」，不许判「装不进去」', () => {
+    // 一块 164 件的真实板一件 place/insert/mount 都没写，只有 8 条带传动。
+    // 第一版据此报出 155 条「拆不开」——那一条都不该报：输入没给，
+    // 结论就不该是「假」，而是「没查」。这是这个模块自己开头写着不许做的事。
+    const naked = normalize({
+      parts: [
+        { id: 'a', shape: 'box', dims: [100, 100, 100], at: [0, 0, 0] },
+        { id: 'b', shape: 'box', dims: [100, 100, 100], at: [30, 0, 0] },
+        { id: 'c', shape: 'box', dims: [100, 100, 100], at: [0, 30, 0] },
+        { id: 'd', shape: 'box', dims: [100, 100, 100], at: [0, 0, 30] },
+      ],
+    })
+    assert.equal(naked.ok, true, JSON.stringify(naked.error))
+    const seq = assemblySequence(naked.board)
+    assert.equal(seq.ok, false)
+    assert.equal(seq.insufficient, true, '没声明装配关系应当判 insufficient，实际把它当成了失败')
+    assert.equal(seq.stuck.length, 0, '不许列出一串「拆不开」——它们只是没声明装在哪')
+    assert.match(seq.reason, /还没声明|无从解起/, `没说清是缺声明：${seq.reason}`)
+  })
+
+  test('现实化：悬空件报成「没声明装在哪」，不报成「装不进去」', () => {
+    // 92 件真实板上有 5 件既没宿主也不在任何 link 里。它们是悬空的，
+    // 位置是凭空摆的——但那是「没声明装在哪」，不是「设计错了」。
+    //
+    // 注意夹具：幽灵件必须**真的挡住某件**才会让序列卡住，
+    // 否则序列解得出来、只剩「悬空」这一条要报。两种都要能报，
+    // 这里构造的是「挡住了」的那种（更接近真实板的情形）。
+    const result = normalize({
+      parts: [
+        { id: 'base', label: '底座', shape: 'plate', dims: [300, 300, 20] },
+        { id: 'post', label: '立柱', shape: 'box', dims: [80, 80, 200], place: { on: 'base/top' } },
+        { id: 'lid', label: '盖板', shape: 'plate', dims: [60, 60, 8], place: { on: 'post/top' } },
+        // 幽灵件：凭空摆在立柱正上方，把立柱的拆出方向堵死
+        { id: 'ghost', label: '冷却管', shape: 'cylinder', dims: [10, 120], at: [0, 0, 400] },
+      ],
+    })
+    assert.equal(result.ok, true, JSON.stringify(result.error))
+    const report = probeRealization(result.board)
+    const noMount = (report.failures || []).find((item) => item.code === 'no-mount')
+    assert.ok(noMount, `悬空件应当报 no-mount，实际：${(report.failures || []).map((i) => i.code).join(',')}`)
+    assert.ok(noMount.parts.includes('ghost'), `没指名幽灵件：${JSON.stringify(noMount.parts)}`)
+    assert.match(noMount.hint, /place|insert|mount/, '没说该怎么补声明')
+  })
+
+  test('现实化：悬空件不许被别人「顶」成基准——基准靠谁托着谁认，不靠顺序', () => {
+    // 「底座可以没有宿主」是个真规则——它就是那个基准。
+    // 这条规则有**三种写法**，只有一种对：
+    //   错的：按体积挑最大的悬空件
+    //   错的：按原板顺序挑第一个悬空件
+    //   对的：**托着别人的那个**才是基准
+    //
+    // 第三种错法在这个夹具上会露馅：把散件写在**底座前面**。
+    // 按顺序取第一个，散件就被当成基准放过了——而它明明什么都不托。
+    // 真实板上的顺序恰好是「底座在前」，所以按顺序的写法在那块板上
+    // 侥幸没出错；这不代表它是对的，只代表那块板没暴露它。
+    const result = normalize({
+      parts: [
+        // 散件写在最前面：它没有任何东西装在它身上
+        { id: 'loose', label: '散件', shape: 'box', dims: [50, 50, 50], at: [0, 0, 400] },
+        { id: 'base', label: '底座', shape: 'plate', dims: [400, 400, 30] },
+        { id: 'post', label: '立柱', shape: 'box', dims: [80, 80, 200], place: { on: 'base/top' } },
+        { id: 'block', label: '块', shape: 'plate', dims: [60, 60, 8], place: { on: 'post/top' } },
+      ],
+    })
+    assert.equal(result.ok, true, JSON.stringify(result.error))
+    // 确认夹具真的把散件排在了第一个：否则这条测试钉不住「按顺序」那个错法
+    assert.equal(result.board.parts[0].id, 'loose', '夹具顺序没生效，这条测试钉不住回归')
+
+    const report = probeRealization(result.board)
+    const noMount = (report.failures || []).find((item) => item.code === 'no-mount')
+    assert.ok(noMount, `散件应当报 no-mount，实际：${(report.failures || []).map((i) => i.code).join(',')}`)
+    assert.ok(noMount.parts.includes('loose'), `散件排在第一个就被当成基准放过了：${JSON.stringify(noMount.parts)}`)
+    // 底座托着立柱，它是真的基准，不许被报
+    assert.ok(!noMount.parts.includes('base'), `底座托着立柱，是基准，不该被报：${JSON.stringify(noMount.parts)}`)
+  })
+
+  test('现实化：全行程碰撞——走到末端撞上了，必须报出来', () => {
+    // 静止构型下一切正常：滑台在中间，离两端都有距离。
+    // 走到行程末端时它压到了挡块——这件事 inspectBoard 永远看不见，
+    // 因为它只有一版构型。
+    const result = normalize({
+      parts: [
+        { id: 'base', label: '底座', shape: 'plate', dims: [400, 120, 20] },
+        { id: 'guide', label: '导轨', shape: 'plate', dims: [300, 40, 10], place: { on: 'base/top' } },
+        { id: 'carriage', label: '滑台', shape: 'box', dims: [60, 50, 30], place: { on: 'guide/top' } },
+        // 挡块摆在滑台右侧 80mm 处
+        { id: 'stop', label: '挡块', shape: 'box', dims: [20, 50, 40], place: { on: 'base/top', at: [80, 0] } },
+      ],
+      design: {
+        requirements: {
+          task: 'motion',
+          observables: [{ id: 'o1', part: 'carriage', frame: 'base', quantity: 'displacement', expect: 100, tol: 1 }],
+        },
+      },
+    })
+    assert.equal(result.ok, true, JSON.stringify(result.error))
+    const travel = sweepTravel(result.board, 'carriage')
+    assert.equal(travel.ok, false, `滑台走到 100mm 会撞到 80mm 处的挡块，却没报：${JSON.stringify(travel)}`)
+    assert.ok(travel.hits.some((hit) => hit.id === 'stop'), `没指名挡块：${JSON.stringify(travel.hits)}`)
+  })
+
+  test('现实化：全行程碰撞——行程够短就不报（正常样本）', () => {
+    // 和上一条同一块板，只把行程改成 40mm（够不到 80mm 处的挡块）。
+    const result = normalize({
+      parts: [
+        { id: 'base', label: '底座', shape: 'plate', dims: [400, 120, 20] },
+        { id: 'guide', label: '导轨', shape: 'plate', dims: [300, 40, 10], place: { on: 'base/top' } },
+        { id: 'carriage', label: '滑台', shape: 'box', dims: [60, 50, 30], place: { on: 'guide/top' } },
+        { id: 'stop', label: '挡块', shape: 'box', dims: [20, 50, 40], place: { on: 'base/top', at: [80, 0] } },
+      ],
+      design: {
+        requirements: {
+          task: 'motion',
+          observables: [{ id: 'o1', part: 'carriage', frame: 'base', quantity: 'displacement', expect: 40, tol: 1 }],
+        },
+      },
+    })
+    const travel = sweepTravel(result.board, 'carriage')
+    assert.equal(travel.ok, true, `40mm 行程够不到挡块，不该报：${travel.reason}`)
+  })
+
+  test('现实化：没登记行程时判「判不了」，不许假设一个行程', () => {
+    // 「缺输入保留未知」。编一个 100mm 出来，得到的是「100mm 内不撞」
+    // 这个既不能证明也不能证伪的结论——比不检查更坏。
+    const result = normalize({
+      parts: [
+        { id: 'base', shape: 'plate', dims: [400, 120, 20] },
+        { id: 'carriage', shape: 'box', dims: [60, 50, 30], place: { on: 'base/top' } },
+      ],
+    })
+    const travel = sweepTravel(result.board, 'carriage')
+    assert.equal(travel.ok, false)
+    assert.equal(travel.insufficient, true, '没登记行程应当判 insufficient')
+    assert.match(travel.reason, /没有登记行程|不替你假设/, `没说清缺什么：${travel.reason}`)
+  })
+
+  test('现实化：螺孔贴着隔壁板，工具伸不进去——必须报出来', () => {
+    // 螺孔开在零件内侧、离隔壁的板只有 20mm，M10 的螺栓加套筒根本伸不进去。
+    // 静态几何什么都不撞——**装的时候才发现**。
+    const result = normalize({
+      parts: [
+        { id: 'base', label: '底板', shape: 'plate', dims: [300, 200, 20] },
+        {
+          id: 'block', label: '座', shape: 'box', dims: [100, 100, 40],
+          place: { on: 'base/top' },
+          features: [{ kind: 'tap', spec: 'M10', at: [0, 0] }],
+        },
+        // 紧挨着座顶放一块板，M10 的工具空间被它占掉
+        { id: 'cap', label: '压盖', shape: 'plate', dims: [100, 100, 10], place: { on: 'block/top' } },
+      ],
+    })
+    assert.equal(result.ok, true, JSON.stringify(result.error))
+    const tools = sweepToolRoom(result.board)
+    assert.equal(tools.taps, 1, `应当找到 1 个螺孔，实际 ${tools.taps}`)
+    assert.ok(tools.blocked.length > 0, `工具空间被压盖占了却没报：${JSON.stringify(tools)}`)
+    assert.ok(tools.blocked.some((item) => item.id === 'cap'), `没指名压盖：${JSON.stringify(tools.blocked)}`)
   })
 }

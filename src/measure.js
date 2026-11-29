@@ -381,6 +381,42 @@ function applyInput(context) {
   // value 的单位决定它是什么：rpm 是「转多快」，圈/r/rev 是「转多少」。
   // 量位移要的是**转过的总角度**，所以两者都能用，但要说清是怎么换算的。
   const turns = turnsOf(input, byId.get(input.part))
+
+  // 「转多快」不等于「转了多少」——**没有时长就没有角度**。
+  //
+  // 这一条以前没写，症状是实测抓到的：一块只写了 `spin:300`（rpm）、
+  // 没有 `design.requirements.inputs` 时长的板子，`turnsOf` 按设计返回 NaN
+  // （它是对的：缺时长算不出圈数），可 `applyInput` 没检查，
+  // `NaN * 2π = NaN` 就被当成转角推进了姿态表——
+  // 于是**每一件姿态都成了 NaN**，量出来是「实测 NaN mm，预期 10 mm，差 NaN」。
+  //
+  // 三件坏事同时发生，而且一件都不报：
+  //   1. `NaN > MOVE_TOL` 是 false，所以「动了的件」列表是空的——
+  //      诊断段据此判定「一步都没动」，报出一条**板上并不存在**的断链；
+  //   2. 摘要里直接印出 `NaN`，用户读到的是一句没法质疑的话；
+  //   3. 后面所有按位移比的判据（基准有没有跟着动、量测是否吻合）
+  //      全部静默走 false 分支——一个 NaN 把整条量测链变成了「全部看起来正常」。
+  //
+  // 所以这里必须**在推进姿态之前**停住，并把「缺什么」交回上层：
+  // 这属于 `insufficient`（证据不足），不是 `failed`（量出来不对）。
+  // 用户原话：「没有 spin 就什么都不算」；补上时长之前，它连算都不该算。
+  if (!isFinite(turns)) {
+    return {
+      applied: 0,
+      notes: [{
+        code: 'turns-unknown',
+        part: input.part,
+        text: input.source === 'spin'
+          ? `${input.part} 只写了转速 ${input.value} rpm，没有「转多久」——转多少圈算不出来，位移也就量不出来`
+          : `${input.part} 的输入 ${input.value}${input.unit || ''} 换算不出圈数`,
+        hint: input.source === 'spin'
+          ? `要么在 design.requirements.inputs 里写 {kind:"rotation", part:"${input.part}", value:2, unit:"rev"}（转两圈），`
+            + '要么给这件补 lead 并在观测里写 expect——转速只能算「转多快」，算不出「走了多远」'
+          : '检查 unit：圈写 rev/r，角度写 deg，弧度写 rad',
+      }],
+    }
+  }
+
   const angle = turns * Math.PI * 2
   const axis = worldAxis(driver)
   const center = rest.get(driver.id).pos
@@ -784,9 +820,31 @@ export function probeMotion(board, options) {
 
   let status = 'insufficient'
   let why = ''
-  if (expected.value === null) {
+  if (!isFinite(actual) || (expected.value !== null && !isFinite(expected.value))) {
+    // **最后一道防线**：量出 NaN 时不许把它当成一个数往下走。
+    //
+    // 上面 `turns-unknown` 那一处已经挡住了「缺时长」这一条最常踩的路径，
+    // 但「已解好的姿态里出现 NaN」是整条链的公共失效模式（改归一化、
+    // 改旋转矩阵、加新的传动都可能在别处再引入一次）。NaN 最坏的地方不是错，
+    // 是**看起来对**：`NaN > 容差` 是 false，`Math.abs(NaN - x) <= tol` 也是 false，
+    // 于是它会走「没动」和「差了」两个互斥分支，说出自相矛盾的两句话。
+    // 这里统一按证据不足处理，并且把「缺什么」交给上面的 notes。
+    const note = (solve.notes || []).find((item) => item.code === 'turns-unknown')
+    status = 'insufficient'
+    why = note
+      ? note.text
+      : `这次量测算出了 undefined/NaN（${targetId} 相对 ${frameId || '世界'}）——姿态推演里有件没算出数，不能当成「没动」或「走了多少」`
+  } else if (expected.value === null) {
     status = 'insufficient'
     why = expected.why
+  } else if ((solve.notes || []).some((item) => item.code === 'turns-unknown')) {
+    // 缺「转多久」时姿态根本没推进，所有件都是「没动」。
+    // 这时 `actual === 0` 是个**假数**：它看起来像量到了（真的走了 0mm），
+    // 实际是没量。按 failed 报会让模型去修一条并不存在的断链，
+    // 所以归 evidence 不足，`actual` 也给 null 而不是 0。
+    const note = solve.notes.find((item) => item.code === 'turns-unknown')
+    status = 'insufficient'
+    why = note.text
   } else if (Math.abs(actual - expected.value) <= tol) {
     status = 'passed'
     why = `实测 ${round(actual, 3)} ${unit}，预期 ${round(expected.value, 3)} ±${tol} ${unit}`
@@ -814,9 +872,13 @@ export function probeMotion(board, options) {
     expected: expected.value,
     expectedSource: expected.source,
     expectedWhy: expected.why,
-    actual: round(actual, 3),
+    // 没量出来就报 null，不报 0。0 是一个**结论**（「它一步没走」），
+    // 而这里连姿态都没推进过——报 0 等于替板上一个没量过的东西下结论。
+    actual: status === 'insufficient' && (solve.notes || []).some((item) => item.code === 'turns-unknown')
+      ? null
+      : round(actual, 3),
     tol,
-    delta: expected.value === null ? null : round(actual - expected.value, 3),
+    delta: expected.value === null || !isFinite(actual) ? null : round(actual - expected.value, 3),
     relativeVector: measured.relative.vector.map((value) => round(value, 3)),
     frameMoved,
     fixedMoves,
@@ -1260,6 +1322,22 @@ export function firstBreak(board, probe) {
     }
   }
 
+  // 「转速有了、但不知道转多久」——这是**缺数据**，不是「执行件没动」。
+  //
+  // 顺序很关键：它必须排在「目标没动」前面。缺时长的时候姿态根本没推进，
+  // 所有件都「没动」，于是后面的判据会说是「缺连接」——那是一条**板上并不存在**的
+  // 断链，而且模型会照着它去加一条本来没问题的连接。
+  // 用户要的是「缺输入保留未知」：缺数据时报缺数据，不要报成失败。
+  const turnsUnknown = (probe.notes || []).find((note) => note.code === 'turns-unknown')
+  if (turnsUnknown) {
+    return {
+      code: 'turns-unknown',
+      level: 'error',
+      message: turnsUnknown.text,
+      hint: turnsUnknown.hint,
+    }
+  }
+
   // 3. 过约束
   if (probe.conflicts && probe.conflicts.length) {
     const first = probe.conflicts[0]
@@ -1381,7 +1459,12 @@ export function measureText(probe) {
   const unit = probe.unit || 'mm'
   const head = `动作：${probe.targetLabel || probe.target} 相对 ${probe.frame || '世界'} `
   let line = ''
-  if (probe.expected === null || probe.expected === undefined) {
+  // 「没量出来」要印成「没量出来」，不能印 `null` 或 `NaN`。
+  // 摘要里出现一个 `null mm` 时，模型会把它读成一个数去推理。
+  const noNumber = probe.actual === null || probe.actual === undefined || !isFinite(probe.actual)
+  if (noNumber) {
+    line = `${head}没量出来（${probe.why || '缺数据'}）`
+  } else if (probe.expected === null || probe.expected === undefined) {
     line = `${head}实测 ${probe.actual} ${unit}（没有可算的预期：${probe.expectedWhy || '缺依据'}）`
   } else {
     const mark = probe.status === 'passed' ? '✓' : probe.status === 'failed' ? '✗' : '?'

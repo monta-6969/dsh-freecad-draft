@@ -54,6 +54,7 @@ import {
 import { exportBoard, EXPORT_KEYS, EXPORT_FORMATS } from './export.js'
 import { DELIVERY_KEYS, DELIVERY_LEVELS, TASK_KEYS, TASK_KINDS, RELATION_KEY_LIST, invariantsFor } from './design.js'
 import { measureText, probeLoad, probeLocate, probeMotion } from './measure.js'
+import { probeRealization } from './envelope.js'
 import { nextStep, nextStepText, completionOf } from './workflow.js'
 
 export const name = 'draft-tools'
@@ -1659,6 +1660,11 @@ export function apply(ctx, rawConfig) {
       '',
       '量不出来就说量不出来：缺导程、缺输入、缺基准件都返回证据不足并说清缺什么，',
       '**不会替你编一个数**。',
+      '',
+      'task:"realize" 换一种问法：**装得进去吗、动得开吗、拧得上吗**。',
+      '它会解一条装配序列（把零件一件件拆下来，解得出来就说明装得回去）、',
+      '按登记的行程扫一遍全行程碰撞、再查每个螺孔外有没有扳手的位置。',
+      '报的是「哪一件装不进去、卡在哪」，不是「走了多少 mm」。',
     ].join('\n'),
     parameters: {
       type: 'object',
@@ -1667,7 +1673,7 @@ export function apply(ctx, rawConfig) {
         observable: { type: 'string', description: '量哪一条观测（design.requirements.observables 里的 id 或零件 id）；不给就取第一条位移观测。' },
         target: { type: 'string', description: '直接指定量哪一件（覆盖 observable）。' },
         frame: { type: 'string', description: '相对哪一件量；不给就用观测里登记的 frame。' },
-        task: { type: 'string', enum: TASK_KEYS, description: '强制按哪一类验：motion / locate / structure；不给就用 design.requirements.task。' },
+        task: { type: 'string', enum: [...TASK_KEYS, 'realize'], description: '强制按哪一类验：motion 动作 / locate 定位 / structure 受力 / realize 装拆；不给就用 design.requirements.task。' },
       },
     },
     output: {
@@ -1703,15 +1709,30 @@ export function apply(ctx, rawConfig) {
         let probe
         if (task === 'locate') probe = probeLocate(board, opts)
         else if (task === 'structure') probe = probeLoad(board, opts)
+        else if (task === 'realize') probe = probeRealization(board, opts)
         else probe = probeMotion(board, opts)
 
-        const blocker = probe && probe.ok
+        const blocker = probe && probe.ok && task !== 'realize'
           ? (await import('./measure.js')).firstBreak(board, probe)
           : null
 
         const lines = []
         lines.push(`量测 rev ${board.rev}${task ? ` · ${TASK_KINDS[task] ? TASK_KINDS[task].label : task}` : ''}`)
-        if (!probe || !probe.ok) {
+        if (task === 'realize') {
+          // 现实化：装得进去、动得开、拧得上。
+          // 这一段单独走，因为它的返回结构和运动量测完全不同
+          // （它报的是「哪一件装不进去」，而不是「走了多少 mm」）。
+          lines.push(`现实化：${probe.why}`)
+          for (const item of (probe.failures || []).slice(0, 8)) {
+            lines.push(` · [${item.code === 'no-mount' ? '没声明装在哪' : item.code === 'assembly-blocked' ? '拆不开' : item.code === 'travel-collision' ? '行程撞了' : '工具伸不进'}] ${item.message}`)
+            if (item.hint) lines.push(`   改法：${item.hint}`)
+          }
+          if (probe.sequence && probe.sequence.assemblyOrder && probe.sequence.assemblyOrder.length) {
+            const order = probe.sequence.assemblyOrder
+            const head = order.slice(0, 6).join(' → ')
+            lines.push(` 装配顺序：${head}${order.length > 6 ? ` → …（共 ${order.length} 步）` : ''}`)
+          }
+        } else if (!probe || !probe.ok) {
           lines.push(`量不了：${(probe && probe.why) || '没有可量的观测'}`)
         } else {
           const text = measureText(probe) || ''

@@ -41,6 +41,7 @@
 
 import { DELIVERY_LEVELS, designIsEmpty, invariantViolations } from './design.js'
 import { firstBreak, measureText, probeLoad, probeLocate, probeMotion } from './measure.js'
+import { probeRealization } from './envelope.js'
 import { inspectBoard, labelOf, ROLES, roleCounts } from './core.js'
 
 /**
@@ -72,7 +73,7 @@ export const PRIORITY_LABEL = {
  * 「没有输入」和「量出来不对」是两种完全不同的处境，混在一档会让模型
  * 去修一个根本没建起来的机构的下游。
  */
-const MISSING_CODES = new Set(['no-input', 'no-nut', 'lead-missing', 'input-missing-part'])
+const MISSING_CODES = new Set(['no-input', 'no-nut', 'lead-missing', 'input-missing-part', 'turns-unknown'])
 
 /** 阶段只是侧栏的分组视图，**不是进度**。 */
 export const PHASES = ['frame', 'build', 'verify', 'realize', 'deliver']
@@ -217,22 +218,27 @@ export const CHECKERS = {
     },
   },
   'assembly-room': {
-    label: '装得进去：拧螺钉、压轴承、抽轴都有工具和手的位置',
+    label: '装得进去：拆出来再装回去解得出一条装配序列，拧螺钉有工具空间',
     applies: () => true,
     cost: 'heavy',
     run: (context) => {
-      // 这一条现在只判**最可靠的**那一半：有螺孔的地方，螺钉头上面要有空间拧。
-      // 完整的装拆空间要包络体求交，那是后面的事——判不了就明说，不假装通过。
-      const taps = listOf(context.board.parts).flatMap((part) =>
-        listOf(part.features)
-          .filter((feature) => feature && feature.kind === 'tap')
-          .map((feature) => ({ part, feature })),
-      )
-      if (!taps.length) return { status: 'na', why: '板上没有螺孔，装拆空间这一项不适用' }
-      return {
-        status: 'insufficient',
-        why: `${taps.length} 个螺孔，但装拆空间还没有包络求解——这一项目前只能人工确认`,
+      // 这一条以前只会返回 `insufficient`：「装拆空间还没有包络求解——这一项目前只能人工确认」。
+      // 诚实，但等于永远过不了的验收——用户要的正是「装得进去」。
+      //
+      // 现在真的算了，而且判据是**序列存在性**而不是逐件：
+      // 逐件判在真实台式铣床板上报了 12 处「装不进去」，其中 11 处是假的
+      // （底座是最后拆的那一件，它上面的一切本来就得先走）。
+      // 详见 envelope.js 里 assemblySequence 上面那段。
+      const realization = probeRealization(context.board, { related: context.related })
+      const out = {
+        status: realization.status,
+        why: realization.why,
+        failures: realization.failures || [],
+        sequence: realization.sequence,
+        travels: realization.travels,
+        tools: realization.tools,
       }
+      return out
     },
   },
   'load-path': {
@@ -527,7 +533,13 @@ export function nextStep(board, options) {
   // 有输入但传不出去 / 没输入：这是「功能缺失」里最要紧的一种。
   if (!empty && probe && probe.ok) {
     const blocker = firstBreak(board, probe)
-    if (blocker && (blocker.code === 'no-input' || blocker.code === 'no-nut' || blocker.code === 'lead-missing' || blocker.code === 'input-missing-part')) {
+    // 用 MISSING_CODES 而不是再手抄一遍列表。
+    //
+    // 手抄过，代价很具体：`turns-unknown`（只写了转速、没写转多久）加进
+    // MISSING_CODES 之后，这里仍在用旧的那四个 code，于是它掉进下面的 P2 分支，
+    // 报成「功能验证失败」——而实际上姿态一步都没推进，什么都没验。
+    // 同一份判断在两处各写一遍，就一定会有一处先过时。
+    if (blocker && MISSING_CODES.has(blocker.code)) {
       candidates.push({
         code: blocker.code,
         priority: PRIORITY.missing,

@@ -3554,8 +3554,15 @@ const SHAFT_SHAPES = ['cylinder', 'rod', 'screw', 'worm']
 /**
  * Q 是不是从 P 的某个孔里穿过去的？
  * 要求：两轴平行、Q 的轴心线落在孔口以内、Q 比孔细。
+ *
+ * 导出给 envelope.js 用：全行程扫掠和装拆序列都要判「这两件是撞了还是穿过去了」，
+ * 而 `inspectBoard` 已经在 `fitsThroughHole` 里把这件事判对过（它专门处理了
+ * 「⌀20 的轴穿过 ⌀22 的孔不该报碰撞」「M6 螺钉对 M6 螺孔要按公称直径比」）。
+ * 另写一份的后果是实测过的：envelope 的第一版直接用 `obbPenetration`，
+ * 在真实台式铣床板上把 22 处「轴穿在孔里」全报成了「装拆路上撞到」——
+ * 一整台机器的装配序列因此解得只剩 5 件。
  */
-function fitsThroughHole(Q, P) {
+export function fitsThroughHole(Q, P) {
   // 「穿过去」的件不只有轴：管、套管、卡簧、垫圈这些**环状件**也常常套在
   // 另一根管上（实测真板子上「上进料套管 ⌀30」与「上轴卡簧 ⌀32」同轴套着，
   // 卡簧比套管大一点点、正正好卡在它外面，却因为套管不是 SHAFT_SHAPES
