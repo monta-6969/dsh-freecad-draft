@@ -1,6 +1,6 @@
 {
   "name": "dsh-freecad-draft",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "FreeCAD-style draft board: describe a part in one line and it grows a real outline, previewed live in the right sidebar.",
   "type": "module",
   "license": "MIT",
