@@ -2689,20 +2689,24 @@ test('薄件压进去一点算配合，插深了照样是穿模', () => {
 
   // 压 2mm（和自己的厚度一样）：薄件贴合，算配合
   //
-  // ⚠ 断言要看**整条的 level**，不能只看 clash。
-  // 只断言 clash 的话，一条「把薄件判据整个删掉」的变异会漏过去：
-  // 那时这对会从 fitlike 掉进 buried（「整件埋在实体里」），clash 仍然是 0，
-  // 测试照样绿——而用户会看到一条假的「装不进去」。
+  // ⚠ 断言必须精确到 **code**，只看 clash / 只看 level 都会被绕过。
   //
-  // 判成 fitlike（warn）是对的：它确实「体积重叠 2mm」，只是那是贴合；
-  // 该断言的是**没有 error**。
+  // 这一条踩了三次：
+  //   1. 只断言 clash===0 → 「把第 4 条整个删掉」的变异漏过去
+  //      （那对会从 fitlike 掉进 buried，clash 仍然是 0）
+  //   2. 改成断言「没有 error」→ 还是漏
+  //      （buried 的 level 恰好也是 warn，不是 error）
+  //   3. 只有精确断言 code === 'fitlike' 才真的锁住行为
+  //
+  // 这正是「测试看着覆盖、其实没有」的第 N 次：判据被删掉之后，
+  // 这对零件会换一条**同样听起来合理**的路继续被报出来。
   const light = inspectBoard(mk(2))
-  const errors = light.issues.filter((i) => i.level === 'error')
-  assert.equal(
-    errors.length,
-    0,
-    `厚 2 的板压在铰链上 2mm 是贴合，不该报 error：`
-      + JSON.stringify(errors.map((i) => `${i.code}: ${i.message}`)),
+  const codes = light.issues.map((i) => i.code)
+  assert.deepEqual(
+    codes,
+    ['fitlike'],
+    `厚 2 的板压在铰链上 2mm，该判成「配合」而不是别的：`
+      + JSON.stringify(light.issues.map((i) => `${i.code}: ${i.message}`)),
   )
 
   // 同一个薄件，扫进门架梁 —— 照真板子的真实几何：
