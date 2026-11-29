@@ -2687,12 +2687,22 @@ test('薄件压进去一点算配合，插深了照样是穿模', () => {
     ],
   }).board
 
-  // 压 2mm（比自己的厚度 2 还大一倍）：薄件贴合，算配合
+  // 压 2mm（和自己的厚度一样）：薄件贴合，算配合
+  //
+  // ⚠ 断言要看**整条的 level**，不能只看 clash。
+  // 只断言 clash 的话，一条「把薄件判据整个删掉」的变异会漏过去：
+  // 那时这对会从 fitlike 掉进 buried（「整件埋在实体里」），clash 仍然是 0，
+  // 测试照样绿——而用户会看到一条假的「装不进去」。
+  //
+  // 判成 fitlike（warn）是对的：它确实「体积重叠 2mm」，只是那是贴合；
+  // 该断言的是**没有 error**。
   const light = inspectBoard(mk(2))
+  const errors = light.issues.filter((i) => i.level === 'error')
   assert.equal(
-    light.counts.clash,
+    errors.length,
     0,
-    `厚 2 的板压在铰链上 2mm，不该报穿模：${JSON.stringify(light.issues.map((i) => i.message))}`,
+    `厚 2 的板压在铰链上 2mm 是贴合，不该报 error：`
+      + JSON.stringify(errors.map((i) => `${i.code}: ${i.message}`)),
   )
 
   // 同一个薄件，扫进门架梁 —— 照真板子的真实几何：
