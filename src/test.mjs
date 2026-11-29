@@ -9274,6 +9274,81 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     // 有梁时不限工位；否则这条 batch 一对都配不上，点了「接受」毫无变化
     assert.equal(frameFam.suggest.sameStation, false, '机架族不能加同工位限制')
   })
+
+  // ---- 建议必须**真的生效**：写进 links 之后要改变检查结果 -------------------
+  //
+  // 这一族 bug 的共同形状是「建议看着对，写下去什么都不做」。它比不给建议
+  // 更糟：用户点了「接受」，得到一句「一对都没配上」，问题一动不动，
+  // 然后他会以为检查器坏了。
+  //
+  // stationOf 有两套用法，口径必须一致：
+  //   familiesOf.crossStation   `sa && sb && sa !== sb`  —— '' 表示「不知道」
+  //   batch 展开                sa !== sb               —— 曾经把 '' 当成一个工位
+  // 于是「A 角轴承座 前 × 前蜗杆肋 前」这种一边判得出一边判不出的对子，
+  // 族说「可以声明」，写下去却一对都配不上。
+  test('建议写下去必须真的生效：同工位限制不许把「判不出工位」当成一个工位', () => {
+    // 件名形状照抄真板子：角上的件写「A 角轴承座」（A 和 角 之间有空格），
+    // 于是 stationOf 的 startsWith('A角') 不成立 → 返回 ''（判不出工位）。
+    // 而「前蜗杆肋」以「前」开头 → 返回 '前'（判得出）。
+    //
+    // 一对「判不出」+「判得出」，batch 展开时如果用 `sa !== sb` 直接比，
+    // '' !== '前' 就把这对全过滤掉了 —— 而 familiesOf 那边判跨工位用的是
+    // `sa && sb && sa !== sb`，'' 被当成「不知道」。两处口径必须一致，
+    // 否则就是「建议说能用、写下去不生效」。
+    const board = build({
+      parts: [
+        { id: 'b1', label: 'A 角轴承座', shape: 'bearing', dims: [90, 20, 30], at: [0, 0, 40] },
+        { id: 'b2', label: 'B 角轴承座', shape: 'bearing', dims: [90, 20, 30], at: [0, 200, 40] },
+        { id: 'r1', label: '前蜗杆肋', shape: 'box', dims: [40, 40, 60], at: [0, 0, 0] },
+        { id: 'r2', label: '后蜗杆肋', shape: 'box', dims: [40, 40, 60], at: [0, 200, 0] },
+      ],
+      links: [],
+    }).board
+    const before = inspectBoard(board)
+    const fam = before.families.find((family) => family.suggest)
+    assert.ok(fam, '该给出「轴承座 × 蜗杆肋」那条建议：'
+      + JSON.stringify(before.families.map((f) => [f.a.name, f.b.name, f.why])))
+
+    // 关键断言：把建议写进去，clash 必须真的变少。
+    const applied = normalize({ ...board, links: [{ ...fam.suggest }] })
+    const after = inspectBoard(applied.board)
+    const failed = (applied.warnings || []).filter((text) => /一对都没配上/.test(text))
+    assert.equal(failed.length, 0, `建议不该配不上任何一件：${JSON.stringify(failed)}`)
+    assert.ok(
+      after.counts.clash < before.counts.clash,
+      `写进去就该消掉穿模：${before.counts.clash} → ${after.counts.clash}`,
+    )
+  })
+
+  // ---- 族名是剥出来的，剥完必须还配得上真件名 -------------------------------
+  //
+  // 为了让「A 角肋板 前上」和「D 角肋板 后下」归到一族，归族时会剥方位词。
+  // 剥多了就会造出板上不存在的名字：「A 角肋板」→「肋板」，而板子上
+  // 没有任何一件叫「肋板」。生成的 `*肋板` 一对都配不上。
+  //
+  // 实测：7 条建议，7 条全废，每一条都只换来一句「一对都没配上」。
+  test('族名剥完配不上真件名时，宁可不给建议', () => {
+    const board = build({
+      parts: [
+        { id: 's1', label: '上内支臂', shape: 'box', dims: [40, 40, 60], at: [0, 0, 0] },
+        { id: 'b1', label: '上内轴承座', shape: 'bearing', dims: [90, 20, 30], at: [0, 0, 40] },
+        { id: 's2', label: '下内支臂', shape: 'box', dims: [40, 40, 60], at: [0, 200, 0] },
+        { id: 'b2', label: '下内轴承座', shape: 'bearing', dims: [90, 20, 30], at: [0, 200, 40] },
+      ],
+      links: [],
+    }).board
+    const report = inspectBoard(board)
+    for (const family of report.families.filter((f) => f.suggest)) {
+      // 每条建议都得真的能配到件——这是「给了就能用」的最低保证
+      const applied = normalize({ ...board, links: [{ ...family.suggest }] })
+      const failed = (applied.warnings || []).filter((text) => /一对都没配上/.test(text))
+      assert.equal(
+        failed.length,
+        0,
+        `建议 ${JSON.stringify(family.suggest)} 配不上任何一件：${JSON.stringify(failed)}`,
+      )
+    }
+  })
 }
 
 // ---- 转速该不该算给这一件：三条判据各管一件事 -------------------------------
