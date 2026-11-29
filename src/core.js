@@ -4529,10 +4529,34 @@ export function inspectBoard(board, options) {
   //
   // 判据：某个带孔的件，孔心线**与一根轴共线**、孔径也够，可轴的实体够不到那个孔。
   // 三条同时成立才报，避免把「随手开的一个孔」也当成「本来要穿轴的」。
+  //
+  // ⚠ 「带孔的件」必须**只算需要被轴穿过去的**，不能见到孔就查。
+  //
+  // 这里踩过一个很贵的坑：给板上 28 个轮子补上内孔之后，errors 从 179 跳到 217,
+  // 多出来 38 条全是这条判据报的：
+  //   「上刀轮 的孔 ⌀30 对着 上隔套，但轴只到 13mm 外，没伸进去」
+  //   「上进料盘 A 的孔 ⌀34 对着 上夹盘 内，但轴只到 1.5mm 外，没伸进去」
+  //
+  // 这些「轴」是刀轴、夹盘、隔套——它们**和轮子并排装在刀轴上**，不是要穿过
+  // 轮子去够另一头。轮子的内孔是让**刀轴**穿过去的，不是让一根摆在旁边的
+  // 夹盘伸进去。判据把「同轴的另一个回转件」当成了「本该穿过去的轴」。
+  //
+  // 修法不是放宽容差，是分清两类孔：
+  //   · 被轴穿过去的（支板、轴承座、法兰）—— 孔的两头是**空的**，轴要贯通；
+  //   · 套在轴上的（齿轮、带轮、蜗轮、卡簧）—— 孔是自己的轴线，轴从里面过去，
+  //     但有效长度由轮子外径定，不指望谁「伸进来」。
+  // 判据用形状：盘状回转件（齿轮/带轮/链轮/蜗轮/卡簧/轴承）的孔属于第二类。
+  const MOUNTED_ON_SHAFT = ['gear', 'helical', 'herringbone', 'bevel', 'sprocket', 'pulley', 'ratchet', 'geneva', 'cam', 'torus', 'bearing']
   for (const part of parts) {
     if (part.hidden) continue
     // 只有「轴类」才谈得上伸不伸得到：盘状的、块状的没有这个长度问题。
-    const shaftLike = part.shape === 'cylinder' || part.shape === 'rod' || part.shape === 'screw' || part.shape === 'worm'
+    //
+    // `pin` 也在这里。它以前漏了，而漏得很具体：写 `shape:"cylinder"` +
+    // 名字里带「销」的件，normalize 会把它升格成 `pin`（紧固件词表里的
+    // 该有的行为），于是「销轴穿过两块支板的孔」这个最典型的场景
+    // 在 reach 判据里凭空消失——轴太短、够不到第二个孔，一条都不报。
+    const shaftLike = part.shape === 'cylinder' || part.shape === 'rod' || part.shape === 'screw'
+      || part.shape === 'worm' || part.shape === 'pin'
     if (!shaftLike) continue
     const axis = axisOfPart(part)
     const half = part.extent[2] / 2
@@ -4543,6 +4567,8 @@ export function inspectBoard(board, options) {
     const ownDia = Math.min(part.extent[0], part.extent[1])
     for (const other of parts) {
       if (other === part || other.hidden) continue
+      // 盘状回转件的内孔是「套在轴上」，不是等着谁穿进来。
+      if (MOUNTED_ON_SHAFT.includes(other.shape)) continue
       // 已经声明过套在它上面的件不算——那是套装关系，长度由它自己的 dims 定。
       if (other.mount && other.mount.hostId === part.id) continue
       for (const hole of holesOf(other)) {
@@ -4969,6 +4995,87 @@ export function inspectBoard(board, options) {
     }
     return best
   }
+  // ---- 同一个轮子上的多根同轴件，只报一条 ---------------------------------
+  //
+  // 一根刀轴上串着七八件：刀轴 ⌀15、进料套管 ⌀30、夹盘 ⌀34、隔套 ⌀21……
+  // 一个 ⌀95 的进料盘套在这根轴上，缺孔的提示就**各报一条**：
+  //
+  //   上进料盘 B 套在 上刀轴（⌀15）上，但这件没有内孔
+  //   上进料盘 B 套在 上进料套管（⌀30）上，但这件没有内孔
+  //   上进料盘 B 套在 上夹盘 内（⌀34）上，但这件没有内孔
+  //   上进料盘 B 套在 上隔套（⌀21）上，但这件没有内孔
+  //
+  // 同一件零件、同一个动作，说了四遍。真板子上 28 个缺孔件一共吐出 52 条——
+  // 「这类共 52 处」看着像有 52 个问题，实际只有 28 处。
+  //
+  // 危险的地方在这里：**孔该开多大，不是取最小那根，是取最大那根**。
+  // 四根轴件的直径是 15/30/34/21，孔必须 ≥ ⌀34，否则夹盘还是套不进去。
+  // 逐条报的时候用户照着第一条（⌀15）改，改完还剩三条没解决；
+  // 按最大那根合并成一条，改一次就全对了。
+  //
+  // 合并的键是「缺孔的件 id」。同一个件可以有多个不同的宿主，
+  // 但它们对孔的要求是**取并集**——孔只有一个，得让最粗那根过得去。
+  {
+    const merged = new Map()
+    for (const issue of missingBore) {
+      const discId = issue.parts[0]
+      const shaftId = issue.parts[1]
+      const shaft = parts.find((part) => part.id === shaftId)
+      const shaftDia = shaft ? Math.min(shaft.extent[0], shaft.extent[1]) : 0
+      const prev = merged.get(discId)
+      if (!prev) {
+        merged.set(discId, { issue, shaftIds: [shaftId], shaftDia })
+        continue
+      }
+      prev.shaftIds.push(shaftId)
+      // 取最大那根：孔得让最粗的过得去。
+      if (shaftDia > prev.shaftDia) {
+        prev.shaftDia = shaftDia
+        // 换掉代表，但保留已经攒下的 shafts —— 下面统一重写提示。
+        prev.issue = issue
+      }
+    }
+    const next = []
+    for (const entry of merged.values()) {
+      const { issue, shaftIds, shaftDia } = entry
+      if (shaftIds.length <= 1) {
+        next.push(issue)
+        continue
+      }
+      // 偏心那一类的提示必须原样保留——它说的是位置，不是孔。
+      // 两个原因不同（一个偏了、一个缺孔），不能糊成一条。
+      if (/轴心差了/.test(issue.message)) {
+        next.push(issue)
+        continue
+      }
+      const disc = parts.find((part) => part.id === issue.parts[0])
+      const gauges = shaftIds.map((id) => {
+        const shaft = parts.find((part) => part.id === id)
+        return { id, label: shaft ? labelOf(shaft) : id, dia: shaft ? Math.min(shaft.extent[0], shaft.extent[1]) : 0 }
+      })
+      const names = gauges.map((g) => `${g.label}（⌀${round2(g.dia)}）`)
+      const thinnest = Math.min(...gauges.map((g) => g.dia))
+      // 「照最细的改还是套不进去」这句话只在**确实有更细的**时候才有意义。
+      // 一开始写死了「四根里最细」，可合并进来的常常只有两根——同一段文字
+      // 换个件就自相矛盾。数字全部现算。
+      const warning = thinnest < shaftDia - 0.01
+        ? `（现在这几根里最细的只有 ⌀${round2(thinnest)}，照它开还是套不进去）`
+        : ''
+      next.push({
+        code: 'bore',
+        level: 'warn',
+        // parts[0] 仍然是缺孔的那件，宿主只留最粗那根——下游按 parts 找件时不会落空。
+        parts: [issue.parts[0], issue.parts[1]],
+        message: `${labelOf(disc)} 套在 ${shaftIds.length} 件同轴件上（${names.join('、')}），但这件没有内孔`,
+        hint: `给 ${disc.id} 加 features:[{kind:"bore", dia:轴径}]，孔径取**最粗那根** ⌀${round2(shaftDia)}${warning}`,
+        // 这几条本来是同一次「补特征」，标出来让摘要能把它们算成一处。
+        mergedShades: shaftIds.slice(),
+      })
+    }
+    missingBore.length = 0
+    missingBore.push(...next)
+  }
+
   const all = missingBore.concat(buried, fits, issues)
   all.sort((x, y) => {
     const rank = rankOf(x) - rankOf(y)

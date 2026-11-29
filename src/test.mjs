@@ -9557,3 +9557,91 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     assert.equal((compileMechs(plain).overlays || []).length, 0, '没声明关系就不该有 overlay')
   })
 }
+
+// ---- 同一件零件上的重复提示要合并，而且取最大那根 ---------------------------
+{
+  test('轮子套在多根同轴件上：一条提示，孔径取最粗那根', () => {
+    // 一根刀轴上串着七八件：刀轴 ⌀15、进料套管 ⌀30、夹盘 ⌀34、隔套 ⌀21……
+    // 一个 ⌀95 的进料盘套在这根轴上，缺孔的提示就**各报一条**：
+    //   「上进料盘 B 套在 上刀轴 ⌀15 上，但这件没有内孔」
+    //   「上进料盘 B 套在 上进料套管 ⌀30 上，…」
+    //   「上进料盘 B 套在 上夹盘 内 ⌀34 上，…」
+    //   「上进料盘 B 套在 上隔套 ⌀21 上，…」
+    // 同一件零件、同一个动作，说了四遍。真板子上 28 个缺孔件吐出 52 条。
+    //
+    // 危险的地方不在啰嗦，在**孔该开多大**：四根里取最小（⌀15）的话，
+    // 用户照着改完，夹盘 ⌀34 还是套不进去——一条提示修不好，还让人以为修好了。
+    const board = normalize({
+      parts: [
+        // 一根轴上四件，直径递增。全部**穿过**那个 ⌀95 的盘，
+        // 否则某个件离得太远就不会进 candidates（第一版夹具里夹盘摆在 y=−10
+        // 而盘在 y=15，中间的盘把夹盘挡住了 → 只报 3 根，漏掉最粗的那根）。
+        { id: 'shaft', label: '刀轴', shape: 'cylinder', dims: [15, 200], at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'tube', label: '进料套管', shape: 'sleeve', dims: [30, 90], at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'chuck', label: '夹盘', shape: 'cylinder', dims: [34, 7], at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'spacer', label: '隔套', shape: 'cylinder', dims: [21, 6], at: [0, 0, 0], rot: [90, 0, 0] },
+        // 缺孔的盘，套在整根轴上
+        { id: 'disc', label: '进料盘', shape: 'gear', dims: [95, 10], teeth: 50, at: [0, 0, 0], rot: [90, 0, 0] },
+      ],
+    }).board
+    const bores = inspectBoard(board).issues.filter((i) => i.code === 'bore')
+    assert.equal(bores.length, 1, `同一个轮子只该有一条缺孔提示，得到 ${bores.length}：${bores.map((b) => b.message).join(' / ')}`)
+    const issue = bores[0]
+    // 取最大那根 ⌀34，不是最小那根 ⌀15
+    assert.match(issue.hint, /最粗那根\*\* ⌀34/, `孔径要取最粗那根 ⌀34：${issue.hint}`)
+    // 「最粗那根 ⌀X」后面不该紧跟 ⌀15 —— 那才是真的建议错了孔。
+    // （注意提示里另有一句「现在这几根里最细的只有 ⌀15」，那是在解释
+    //  「照最细的改为什么不行」，不是建议值。断言要钉准位置。）
+    assert.doesNotMatch(issue.hint, /最粗那根\*\* ⌀15/, '不能建议 ⌀15 —— 照它开夹盘还是套不进去')
+    // 要把「几件同轴」说清楚，否则读者不知道这个 ⌀34 是从哪来的
+    assert.match(issue.message, /4 件同轴件/, `该说明套在几件上：${issue.message}`)
+    assert.match(issue.message, /夹盘/, '要点名最粗的那一件')
+  })
+
+  test('补孔之后不许冒出「轴没伸进去」——轮子的孔是给自己那根轴的', () => {
+    // 这一条来自一个真实事故：给板上 28 个轮子补上内孔之后，
+    // errors 从 179 跳到 **217**，多出来的 38 条全是「轴没伸到孔里」：
+    //   「上刀轮 的孔 ⌀30 对着 上隔套，但轴只到 13mm 外，没伸进去」
+    //   「上进料盘 A 的孔 ⌀34 对着 上夹盘 内，但轴只到 1.5mm 外，没伸进去」
+    //
+    // 那些「轴」是刀轴、夹盘、隔套——它们**和轮子并排装在刀轴上**，
+    // 不是要穿过轮子去够另一头。轮子的内孔是让刀轴穿过去的，
+    // 不是让一根摆在旁边的夹盘伸进来。判据把「同轴的另一个回转件」
+    // 当成了「本该穿过去的轴」。
+    const board = normalize({
+      parts: [
+        { id: 'shaft', label: '刀轴', shape: 'cylinder', dims: [30, 200], at: [0, 0, 0], rot: [90, 0, 0] },
+        // 轮子开好孔，正常套在轴上
+        { id: 'disc', label: '刀轮', shape: 'gear', dims: [106, 10], teeth: 24, hole: 30, at: [0, 0, 0], rot: [90, 0, 0] },
+        // 旁边一个比轮子薄的夹盘，同轴但离得远
+        { id: 'chuck', label: '夹盘', shape: 'cylinder', dims: [34, 7], at: [0, 120, 0], rot: [90, 0, 0] },
+      ],
+    }).board
+    const reach = inspectBoard(board).issues.filter((i) => i.code === 'reach')
+    assert.equal(reach.length, 0, `轮子的孔不是让夹盘伸进来的，不许报 reach：${reach.map((i) => i.message).join(' / ')}`)
+
+    // ⚠ 但真该报的还得报：两块支板的孔、轴太短没穿到第二块。
+    // 少了这一组，一个「永远不报 reach」的实现照样通过上面。
+    //
+    // 注意这里用 features 写孔，不是 hole：box 的 hole 字段被 normalize 丢掉了
+    // （box 不是轴向件），只有 features:[{kind:'bore'}] 会变成真孔。
+    //
+    // 还有一处：`shape:'cylinder'` + 名字带「销」会被升格成 `pin`（那是正确的
+    // 紧固件识别）。所以轴类判据必须包含 pin —— 否则「销轴穿过两块支板的孔」
+    // 这个最典型的场景在 reach 里凭空消失。
+    const needReach = normalize({
+      parts: [
+        { id: 'plate1', label: '支板 1', shape: 'box', dims: [60, 60, 10], at: [0, 0, 0], features: [{ kind: 'bore', dia: 10 }] },
+        { id: 'plate2', label: '支板 2', shape: 'box', dims: [60, 60, 10], at: [0, 0, 120], features: [{ kind: 'bore', dia: 10 }] },
+        // 轴从 z=−30 到 z=+30，够不到 z=120 那块板
+        { id: 'shaft', label: '销轴', shape: 'cylinder', dims: [10, 60], at: [0, 0, 0] },
+      ],
+    })
+    const needReachIssues = inspectBoard(needReach.board).issues.filter((i) => i.code === 'reach')
+    assert.ok(
+      needReachIssues.length >= 1,
+      `轴够不到第二块板的孔，这才是真问题：${inspectBoard(needReach.board).issues.map((i) => i.code + ':' + i.message).join(' / ')}`,
+    )
+    assert.match(needReachIssues[0].message, /支板 2/, '要指名是哪个孔够不到')
+  })
+}
