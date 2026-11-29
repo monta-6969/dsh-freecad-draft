@@ -36,6 +36,7 @@
   },
   "files": [
     "src",
+    "tools/swimport.cs",
     "README.md"
   ],
   "dsh": {

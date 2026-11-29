@@ -368,7 +368,7 @@ export function assess(board) {
       next = '堵转：负载超过了电机能给的最大转矩，减小负载或换大电机（simulate 的 load 参数）'
       reasons.push(`仿真：堵转，稳态 0 rpm`)
     } else {
-      next = '这版可以导出：draft_export 出 STEP，交给 CAD'
+      next = '这版可以导出：draft_export 出 STEP 交给 CAD；要 SW 装配体就开着 SolidWorks 加 solidworks:true'
       reasons.push(`仿真：${sim.result.rpm} rpm 稳态，全部回转件都被带动`)
     }
   } else if (stage.key === 'place') {

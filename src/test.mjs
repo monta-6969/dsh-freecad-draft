@@ -12,6 +12,7 @@ import { boardToStep, boardToStepDetailed, boardToStl, exportBoard, tessellatePa
 import { brepProbe, brepSolid } from './brep.js'
 import { assess, assessText, stageOf, STAGES } from './assess.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 
@@ -3208,7 +3209,7 @@ process.env.DSH_HOME = home
 // 交付文件写在会话工作区里，测试里给它一个临时目录。
 const workspace = mkdtempSync(path.join(tmpdir(), 'draft-board-ws-'))
 
-const { apply } = await import('./tools.js')
+const { apply, findCsc, ensureSwimport, parseSwimport, solidWorksText } = await import('./tools.js')
 // 一个对话一块板：这段测试都假装自己在会话 sess-1 里。
 const boardDir = path.join(home, 'draft', 'boards', 'sess-1')
 
@@ -3305,6 +3306,61 @@ test('links.kind 的枚举必须盖住 core 认的每一种（否则模型写不
   const known = [...LINK_KINDS.filter((k) => k !== 'auto'), ...MECH_KINDS]
   const missing = known.filter((k) => !kind.enum.includes(k))
   assert.deepEqual(missing, [], `core 认、schema 枚举里没有：${missing.join(' ')}`)
+})
+
+const exportTool = tools.get('draft_export')
+
+// ---- SolidWorks 那一公里 ------------------------------------------------------
+// 这些用例**只**走不会碰到用户 SolidWorks 的路径：解析、文案、schema、以及 --list（只枚举 ROT）。
+// 真往 SW 里导入的路径不在测试里跑——那会往用户开着的 SolidWorks 里塞文档。
+// 会写板/写文件的两条放在这一段的最末尾（cleanup 之前），免得搅了前面按顺序排的板。
+test('draft_export：solidworks 选项进了 schema 和说明', () => {
+  assert.ok(exportTool, '没有 draft_export')
+  assert.ok(exportTool.parameters.properties.solidworks, 'schema 里没有 solidworks，模型写了也是白写')
+  assert.match(exportTool.description, /solidworks:true/)
+  assert.match(exportTool.description, /SolidWorks 没开着时不报错/)
+})
+
+test('swimport 的输出读成结构：SUMMARY 给机器、RESULT 给人，路径带空格也不切坏', () => {
+  const sw = parseSwimport(
+    '已连上 SOLIDWORKS pid 21388\nSUMMARY: components=4 withBodies=3 bodies=3 method=load saved=1 sldasm=C:\\a b\\r41.SLDASM\nRESULT: 有几何 —— 3 个实体 / 3 个构件（共 4 件）\n',
+    0,
+  )
+  assert.equal(sw.ok, true)
+  assert.equal(sw.code, 'OK')
+  assert.equal(sw.components, 4)
+  assert.equal(sw.withBodies, 3)
+  assert.equal(sw.bodies, 3)
+  assert.equal(sw.method, 'load')
+  assert.equal(sw.sldasm, 'C:\\a b\\r41.SLDASM')
+  assert.match(sw.text, /有几何/)
+  const off = parseSwimport('没有正在运行的 SOLIDWORKS。\nRESULT: 没有正在运行的 SOLIDWORKS\n', 2)
+  assert.equal(off.ok, false)
+  assert.equal(off.code, 'SW_NOT_RUNNING')
+  assert.equal(off.sldasm, '')
+  // 存盘没成：saved=0，sldasm 必须是空的——不能把「想存的路径」当成「存成了」。
+  const unsaved = parseSwimport('SUMMARY: components=4 withBodies=3 bodies=3 method=load saved=0 sldasm=C:\\x.SLDASM\nRESULT: 几何读对了\n', 5)
+  assert.equal(unsaved.code, 'SW_SAVE_FAILED')
+  assert.equal(unsaved.sldasm, '')
+})
+
+test('solidworks 那一句话按「成到哪一步」说，不说「失败了」', () => {
+  assert.match(solidWorksText({ ok: true, code: 'OK', sldasm: 'X.SLDASM', withBodies: 3, bodies: 3 }), /^ SW 装配体：X\.SLDASM（SolidWorks 读回 3 件带实体 \/ 共 3 个实体）$/)
+  assert.match(solidWorksText({ ok: false, code: 'SW_NOT_RUNNING' }), /^ SW 装配体没做：SolidWorks 没开着。/)
+  assert.match(solidWorksText({ ok: false, code: 'SW_SAVE_FAILED', withBodies: 3, bodies: 3, text: '几何读对了，但没存成' }), /读回几何是对的.*没存成/)
+  assert.match(solidWorksText({ ok: false, code: 'SW_EMPTY_SHELL', text: '空壳' }), /空壳/)
+  assert.match(solidWorksText({ ok: false, code: 'SW_NO_CSC', text: '没有 csc' }), /SW_NO_CSC.*没有 csc/)
+  assert.equal(solidWorksText(null), '')
+})
+
+test('swimport.cs 能用 .NET Framework 自带的 csc 编出来，--list 按 UTF-8 回话', { skip: process.platform !== 'win32' || !findCsc() }, async () => {
+  const exe = await ensureSwimport()
+  assert.ok(existsSync(exe), `没编出 ${exe}`)
+  // --list 只枚举 ROT，绝不 attach：开着 SolidWorks 也不会被碰。
+  const { stdout } = await new Promise((resolve, reject) =>
+    execFile(exe, ['--list'], { windowsHide: true }, (error, out) => (error ? reject(error) : resolve({ stdout: out }))),
+  )
+  assert.match(stdout, /ROT 里的 SOLIDWORKS 实例：\d+/, `中文乱码说明 OutputEncoding 没生效：${stdout}`)
 })
 
 test('first draft writes the board, digest and render', async () => {
@@ -4006,6 +4062,19 @@ test('旧布局迁移：根下 current.json 搬进 boards/<会话键>/', async (
   assert.ok(!existsSync(path.join(legacy, 'current.json')), '旧文件搬走')
   assert.equal(await adoptLegacyBoard(legacy), null, '搬完再调就是空操作')
   rmSync(legacy, { recursive: true, force: true })
+})
+
+test('draft_export：solidworks 只跟 step 一起用；不给它就完全不碰 SolidWorks', async () => {
+  await draft.execute({ reset: true, title: '导出测试', parts: [{ id: 'b', label: '底板', shape: 'box', dims: [20, 20, 8], at: [0, 0, 4] }] }, exec)
+  const bad = await exportTool.execute({ format: 'obj', solidworks: true }, exec)
+  assert.equal(bad.ok, false)
+  assert.equal(bad.error.code, 'DRAFT_EXPORT')
+  assert.match(bad.error.message, /只跟 step/)
+  const value = await exportTool.execute({ format: 'step', name: 'no-sw' }, exec)
+  assert.equal(value.ok, true)
+  assert.equal(value.solidworks, undefined, '没给 solidworks 却去碰了 SolidWorks')
+  assert.ok(existsSync(value.file), `没写出 STEP：${value.file}`)
+  assert.doesNotMatch(value.text, /SolidWorks 读回|没开着/)
 })
 
 test('cleanup', () => {

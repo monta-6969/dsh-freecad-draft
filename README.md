@@ -859,111 +859,91 @@ NONE（无曲面）                0     ← 之前是 56832
 
 ### SolidWorks 那边：到哪一步了，说清楚
 
-**已经做到的**
+**一句话（2026-11-29）**：STEP 能被 SolidWorks 以**装配体**静默导入并读回真实体——这一步已经用
+`tools/swimport.cs` 从零复现，不再依赖「用户先手动打开」；原生 `.sldasm` 的存盘路径写好了，
+但**还没在 SW 里验到**（下面说清楚验到哪一步）。
 
-- STL 在 SolidWorks 2026 SP3.2 里**打开了，看得见几何**：
-  标题变成 `s955`，特征树显示 `图形实体(374)`，视口里是那块机器。
-  374 > 164 是因为装配里的销/轴各自成体，同轴的件合起来数得更多。
-- STEP 在修好模板之后**8 秒就打开**，且被认成**装配体**（特征树出现
-  「装配体」标签、`(固定) s955.step<1>`、`配合` 文件夹、装配体工具栏）。
+#### 已经做到的
 
-**2026-11-28 打通了「视口是空的」那一关** —— 根因是面片没有曲面（见上一节）。
-
-之前这里记的是「结构写错了」和「复合型关系会崩」两个结论，**两个都是错的**：
-
-- 「165 个顶层形状、零件双注册」——那是**数错了**：数的是 XCAF 的标签树，
-  不是自由形状。按 `XCAFDoc_ShapeTool::GetFreeShapes` 重数是 **1** 个装配根。
-  我们写出来的结构本来就是「一个装配根 + N 个子件」，没有问题。
-- 「复合型关系会让 OCCT 段错误」——真正的凶手是 `AXIS2_PLACEMENT_3D` 里塞了
-  裸三元组。当时两处错一起改，把账算到了关系写法头上。
-
-真正的墙是：`BRep_Tool.Surface_s(face)` 对**全部 194 个面**都返回 `None`。
-面片只有三角化、没有几何曲面，SolidWorks 缝不出来，于是留一个空壳。
-
-现在写的是真 BREP，OCP 读回来的面几何类型统计：
+- STL 在 SolidWorks 2026 SP3.2 里打开了，看得见几何（以「图形实体」进来）。
+- STEP（精确 BREP）被 SolidWorks 认成**装配体**，每一件都是真实体：
 
 ```
-GeomAbs_Plane            38672
-GeomAbs_BSplineSurface    7440
-NONE（无曲面）                0      ← 修之前是 56832
+已连上 SOLIDWORKS pid 21388  rev 34.3.2
+LoadFile4(load) errors=0x0 doc=ok        耗时 2329 ms
+title: r41-small   type : 2  (装配)
+components: 4   带实体的: 3   实体总数: 3
+前几件: r41-small.step-1/p1 底板.step-1 (1) | r41-small.step-1/p2 柱.step-1 (1) | r41-small.step-1/p3 轴.step-1 (1)
+RESULT: 有几何 —— 3 个实体 / 3 个构件（共 4 件）
 ```
 
-`BRepCheck_Analyzer` 逐个校验 **384 个实体，0 个无效**；164 件、164 个装配子件。
+  4 = 1 个 3D Interconnect 根 + 3 个零件。关键是 **`bodies=1` 而不是 0**：面片文件读进来是
+  「图形实体」，`GetBodies2(swSolidBody)` 数不到东西；现在每一件都是真实体。中文零件名完整保留。
+  导入前 SW 里 0 个文档，导完关掉后还是 0 个——没在用户的 SW 里留东西。
 
-**2026-11-28 晚：用 SolidWorks 自己验了一遍，装配树和几何都对。**
+#### 为什么以前「静默模式下任何 STEP 都打不开」——用错了 API
 
-用 C# 走 COM（`Marshal.GetActiveObject` + `InvokeMember`）读到正在运行的 SW 实例：
+`OpenDoc6` 把 STEP 当 **SOLIDWORKS 文档**去解析，静默模式下立刻回 `doc=null + 0x200000`
+（`swFileRequiresRepairError`，「非关键自定义属性数据损坏」），连 226 ms 都不到——它根本没在导入。
+这跟文件内容一点关系都没有，拿对照文件比也只是再拿到同一个码。正确的入口是
+`ISldWorks::LoadFile4(step, "", GetImportFileData(step), ref errors)`，也就是 3D Interconnect 的路。
+`swimport.exe` 默认走它，`--method open` 留着做对照。
 
-```
-component count: 4
-  brep-small.step-1                 bodies=0     ← 装配根，正常
-  brep-small.step-1/p1 底板.step-1   bodies=1     ← 3 个实体
-  brep-small.step-1/p3 轴.step-1     bodies=1
-  brep-small.step-1/p2 柱.step-1     bodies=1
-total bodies across components: 3
-scale2: 2.94                                     ← 视图有内容，不是空视口
-```
+#### 为什么以前「PowerShell 连不上 SW」——不是 .NET Core 的事
 
-关键是 **`bodies=1` 而不是 `bodies=0`**：面片文件读进来是「图形实体」，
-`GetBodies2(swSolidBody, visibleOnly)` 数不到东西；现在每一件都是真实体。
-而且 SW 把导入结果落成了原生文件——`brep-small.step.SLDASM` 加三个
-`p1 底板.step.sldprt` / `p2 柱.step.sldprt` / `p3 轴.step.sldprt`，
-中文零件名完整保留。**这就是「导入成 SW 装配体」的定义**，不是图形实体。
+Windows PowerShell **5.1** 的 `Marshal.GetActiveObject` 一样报 `TYPE_E_ELEMENTNOTFOUND`，
+而 C#（csc 编出来的 swcheck.exe）用同一个 `Marshal.GetActiveObject` 就连得上。
+差别在宿主拿到 RCW 之后**问不问 ITypeInfo**：PowerShell 的适配器要枚举成员，向 SW 要类型信息，
+本机 SW 回 `TYPE_E_ELEMENTNOTFOUND`；纯 `IDispatch`（`InvokeMember` / `GetIDsOfNames`）
+不碰类型信息，所以没事。VBScript 能连上是同一个道理。
+所以规矩只有一条：**连接只走 IDispatch，别让宿主去要类型信息。**
 
-#### 这一路踩的通信坑（不是文件的问题，但会让人误判成文件的问题）
+#### 还没做完的一步：原生 `.sldasm` 的存盘
 
-1. **PowerShell 7 连不上 SW。** `Marshal.GetActiveObject` 在 .NET Core 里被移除了，
-   拿到的 RCW 一调用就报 `TYPE_E_ELEMENTNOTFOUND (0x8002802B)`。
-   这个错看起来像「SW 不支持 COM」，其实只是宿主不对。
-   换 VBScript 或 .NET Framework 的 C# 都能连上。
+| 存盘路 | 本机结果 |
+|---|---|
+| `IModelDocExtension::SaveAs / SaveAs2 / SaveAs3`（官方正路，带 `IAdvancedSaveAsOptions`） | 一律 `DISP_E_TYPEMISMATCH`；故意写成 5 个参数也回同一个码——跟类型信息是同一类问题，不是参数的事 |
+| `IModelDoc2::SaveAs3(name, 0, 1)`（最老的三参） | 能写，但**只写装配体不写零件**（260 KB 一个 `.sldasm`，一个 `.sldprt` 都没有）——坏文件 |
+| `IModelDoc2::SaveAs4(name, 0, Silent\|SaveReferenced, ref e, ref w)`；或每个零件先 `SaveAs3` 再存装配体 | 已写进 `swimport.cs`（策略 A / C），**还没验**：写完 SW 被关了 |
 
-2. **VBScript 调 `OpenDoc6` 必然报错。** 它的 `Errors` / `Warnings` 是
-   `Int32*` 的 byref 出参，VBS 晚绑定塞不进去，一律 `类型不匹配`。
-   要么用 C# 的 `ParameterModifier` 显式标记这两个参数，
-   要么别用 `OpenDoc6`。
+所以 `swimport.exe <file.step> --saveas <dir>` 按 A → B → C 顺序试，**判据是
+「零件文件数 ≥ 带实体的构件数」**——哪条真把零件写出来了才算成；都不成就退出码 5，
+一句话「几何读对了，但没存成」。不拿「装配体文件写出去了」当成功。
 
-3. **`options=0`（非静默）会让 SW 崩溃。** 实测两次
-   `RPC 服务器不可用 (0x800706BA)`。非静默导入要弹对话框，
-   没有可交互的桌面时它就直接死了。要用 `options=1`。
+164 件那份真板子（59.5 MB，164/164 精确 BREP，OCP 读回全对）**还没在 SW 里走过这一遍**——
+它比 3 件那份重两个数量级。要等 SW 开着时跑一次 `draft_export {solidworks:true}` 或
+`swimport.exe <那份>.step --saveas <目录>`，把数读回来记在这里。
 
-4. **`errors=0x200000 doc=null` 与文件无关，别拿它判断文件好坏。**
-   它是 [`swFileLoadError_e`](https://help.solidworks.com/2026/English/api/swconst/SolidWorks.Interop.swconst~SolidWorks.Interop.swconst.swFileLoadError_e.html)
-   里的「文档有非关键的自定义属性数据损坏」，属**非致命**。
-   实测三个完全不同的文件结果一模一样：
-
-   | 文件 | 来源 | OpenDoc6 结果 |
-   |---|---|---|
-   | `tiny.step` | 早先手动打开成功过的 | `0x200000`, `null` |
-   | `ocp-ref2.step` | OCP 自己导出的 | `0x200000`, `null` |
-   | `ab-brep.step` | 我们的 BREP | `0x200000`, `null` |
-
-   也就是说，**在本机的 COM 静默模式下，任何 STEP 都打不开**，
-   这跟文件内容一点关系都没有。曾经差点把这句读成「我们的文件被 SW 拒绝了」，
-   是拿对照文件一比才发现不对——**没有对照实验的"验证"就是在给自己的猜想找证据**。
-
-**还没做完的一步**：本机没能在一台「干净的、可交互的」SW 会话里从头重现一次导入。
-静默模式（`options=1`）对所有 STEP 都返回 `doc=null`、文件不进内存；
-非静默模式（`options=0`）直接崩。上面那份证据是在用户已经手动打开文件的会话里读到的，
-**可信**（它读的是 SW 自己的对象模型），但不是从零开始的可复现脚本。
-
-下次人工验的时候：**双击 `brep-big.step`（164 件那份）**，
-看装配树里是不是 164 个构件、每件带实体、视口里有那块机器。
-不要再用旧的面片文件验。
-
-仓库里留了 `tools/swcheck.cs`，下次不用再摸索这一遍：
+#### 用法与规矩（`tools/swimport.cs`，随插件一起发布）
 
 ```
-csc /nologo /target:exe /out:swcheck.exe tools\swcheck.cs
-swcheck.exe                    # 读当前打开的文档
-swcheck.exe <step>             # 顺带静默打开
+csc /nologo /target:exe /out:swimport.exe tools\swimport.cs
+swimport.exe --list                 # ROT 里有哪几个 SW 实例，不连
+swimport.exe --docs                 # 顺带列出它开着的文档
+swimport.exe <file.step>            # 导入 → 读回 → 关掉不保存
+swimport.exe <file.step> --saveas <dir>   # 存成原生 .sldasm（零件落同目录）
+swimport.exe --cleanup <标题片段>    # 收拾残留：只关标题含片段的文档
 ```
 
-判据是 `GetBodies2(swSolidBody, visibleOnly)`，不是「看起来对」：
-面片读进来是图形实体，这里数到 0；真 BREP 数到 1。
+插件侧 `draft_export {format:'step', solidworks:true}` 用 .NET Framework 自带的 csc 把它编一次
+（按源码哈希缓存在 %TEMP%），跑完把 `SUMMARY:` 行读成 `solidworks:{components, withBodies, bodies, sldasm}`，
+摘要里多一句「SW 装配体：…（SolidWorks 读回 N 件带实体 / 共 M 个实体）」。不给 `solidworks` 时完全不碰 SW。
+
+- **不启动、不关闭 SolidWorks**。没开着就回 `SW_NOT_RUNNING`，STEP 照样导好——它的生命周期归用户。
+- **多个实例不猜**：没给 `--pid` 就拒绝，列出 pid。绝不「跟着前台走」。
+- **只关自己打开的文档**，先关引用者再关被引用者——被开着的装配体引用着的文档，`CloseDoc` 对它无效，
+  文档会留在内存里；`Cleanup` 会自己找那个关得动先关哪个。
+- 同一个 SW 会话里反复导入同一份文件，零件名会带 `_1`、`_2` 后缀——SW 记着关掉的文档标题，
+  重开 SW 就干净了。不是导出的问题。
+- `OpenDoc6` 的 `options=0`（非静默）实测两次让 SW 直接崩（RPC 服务器不可用），永远只用静默。
+
+`tools/swcheck.cs` 留着做快速只读检查（读当前打开的文档、数实体），`swimport.exe --docs` 能替代它大半。
 
 **这一段刻意写得不好看**，因为它曾经是真的没通。之前那版把「165 个顶层形状」
 当成结论写进 README，还配了「下一步该改结构」的行动建议——
-错的方向比没有方向更费时间。
+错的方向比没有方向更费时间。后来又把「静默模式打不开 STEP」记成了机器的问题，
+其实是用错了 API；把「PowerShell 连不上」记成了 .NET Core 的事，其实是宿主在要类型信息。
+三次都是同一个毛病：**没有对照实验的「验证」就是在给自己的猜想找证据。**
 
 ### 体积：一个「整齐得像是公式错」的坑
 

@@ -8,8 +8,12 @@
  * 会话）一版一版加细，而不用每次重述全部零件。
  */
 import { createHash } from 'node:crypto'
-import { promises as fs } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { existsSync, promises as fs } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import {
   adoptChildBoards,
   adoptLegacyBoard,
@@ -346,6 +350,119 @@ function textValue(value) {
   return [{ type: 'text', text: lines.join('\n') }]
 }
 
+// ---- SolidWorks 那一公里 ------------------------------------------------------
+//
+// STEP 导出去只是「交给 CAD」；用户要的是「导出成 SW 装配体」。这一步必须由 SolidWorks
+// 自己做（.sldasm 是它的私有格式），所以这里是：编一个小 C# 工具（tools/swimport.cs，
+// 纯 IDispatch，连正在运行的 SW），让它导入 STEP、读回构件数/实体数、存成 .sldasm。
+//
+// 几条硬规矩，都是实测撞出来的：
+//   - 不启动、不关闭 SolidWorks：它没开着就如实回「没开着」，STEP 照样导出。
+//   - 编译一次按源码哈希缓存；csc.exe 是 .NET Framework 4 自带的，没有就报清楚。
+//   - 判据是 SolidWorks 读回的 GetBodies2 实体数，不是「文件写出去了」。
+const runFile = promisify(execFile)
+const SWIMPORT_SOURCE = fileURLToPath(new URL('../tools/swimport.cs', import.meta.url))
+const SW_EXIT_CODES = { 2: 'SW_NOT_RUNNING', 3: 'SW_OPEN_FAILED', 4: 'SW_EMPTY_SHELL', 5: 'SW_SAVE_FAILED' }
+
+/** csc.exe 在哪：.NET Framework 4 自带，64 位优先。找不到就是没有，别猜路径。 */
+export function findCsc(env = process.env) {
+  const windir = env.WINDIR || env.SystemRoot || 'C:\\Windows'
+  const candidates = [
+    path.join(windir, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+    path.join(windir, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'),
+  ]
+  return candidates.find((file) => existsSync(file)) || ''
+}
+
+/** 编一次，按源码内容哈希缓存：源码改了自然重编，没改就不重复花那一两秒。 */
+export async function ensureSwimport(source = SWIMPORT_SOURCE) {
+  const csc = findCsc()
+  if (!csc) throw new Error('没有 csc.exe（.NET Framework 4）：编译不了 SolidWorks 导入工具')
+  const text = await fs.readFile(source)
+  const hash = createHash('sha1').update(text).digest('hex').slice(0, 12)
+  const exe = path.join(os.tmpdir(), 'dsh-freecad-swimport', hash, 'swimport.exe')
+  await fs.mkdir(path.dirname(exe), { recursive: true })
+  if (!existsSync(exe)) {
+    await runFile(csc, ['/nologo', '/target:exe', `/out:${exe}`, source], { windowsHide: true, timeout: 60000 })
+  }
+  return exe
+}
+
+/** 把 swimport 的输出读成结构：SUMMARY 行是给机器的，RESULT 行是给人看的。 */
+export function parseSwimport(stdout, exitCode = 0) {
+  const summary = {}
+  const m = /SUMMARY: (.*)/.exec(stdout || '')
+  if (m) {
+    const rest = /\bsldasm=(.*)$/.exec(m[1])
+    for (const pair of (rest ? m[1].slice(0, rest.index) : m[1]).trim().split(/\s+/)) {
+      const i = pair.indexOf('=')
+      if (i > 0) summary[pair.slice(0, i)] = pair.slice(i + 1)
+    }
+    if (rest) summary.sldasm = rest[1].trim()
+  }
+  const result = /RESULT: (.*)/.exec(stdout || '')
+  const saved = summary.saved === '1'
+  return {
+    ok: exitCode === 0,
+    code: exitCode === 0 ? 'OK' : SW_EXIT_CODES[exitCode] || `SW_EXIT_${exitCode}`,
+    components: Number(summary.components) || 0,
+    withBodies: Number(summary.withBodies) || 0,
+    bodies: Number(summary.bodies) || 0,
+    method: summary.method || '',
+    sldasm: saved ? summary.sldasm || '' : '',
+    text: result ? result[1].trim() : '',
+  }
+}
+
+/**
+ * 导入正在运行的 SolidWorks，读回，存成 .sldasm（零件落在同目录）。
+ * 任何失败都是「一句话说清楚是哪一步」，不抛——STEP 已经导好了，这一步只是加码。
+ */
+export async function importToSolidWorks(stepFile, saveDir) {
+  try {
+    const exe = await ensureSwimport()
+    const { stdout } = await runFile(exe, [stepFile, '--saveas', saveDir], {
+      windowsHide: true,
+      timeout: 240000,
+      maxBuffer: 4 << 20,
+    })
+    return parseSwimport(stdout, 0)
+  } catch (error) {
+    // execFile 把非零退出码当异常抛；stdout 里仍然有 SUMMARY / RESULT 行。
+    const stdout = error && typeof error.stdout === 'string' ? error.stdout : ''
+    if (/SUMMARY:|RESULT:/.test(stdout)) return parseSwimport(stdout, Number(error.code) || 0)
+    const code = typeof error?.code === 'string' ? error.code : ''
+    // 工具自己退出（文件不在、用法错）：它的第一行就是原因，别拿「Command failed」糊上去。
+    const first = stdout.split(/\r?\n/).find((line) => line.trim()) || ''
+    return {
+      ok: false,
+      code: code === 'ENOENT' ? 'SW_NO_CSC' : 'SW_TOOL',
+      components: 0,
+      withBodies: 0,
+      bodies: 0,
+      method: '',
+      sldasm: '',
+      text: first || (error instanceof Error ? error.message : String(error)),
+    }
+  }
+}
+
+/** 一句话：这一步成没成、成到哪。 */
+export function solidWorksText(sw) {
+  if (!sw) return ''
+  if (sw.ok && sw.sldasm) {
+    return ` SW 装配体：${sw.sldasm}（SolidWorks 读回 ${sw.withBodies} 件带实体 / 共 ${sw.bodies} 个实体）`
+  }
+  if (sw.code === 'SW_NOT_RUNNING') {
+    return ' SW 装配体没做：SolidWorks 没开着。开着后重调一次（或手动「打开」这份 STEP）。'
+  }
+  if (sw.code === 'SW_EMPTY_SHELL') return ` SW 导进去是空壳（装配树在、几何没有）：${sw.text}`
+  if (sw.code === 'SW_SAVE_FAILED') {
+    return ` SW 读回几何是对的（${sw.withBodies} 件 / ${sw.bodies} 个实体），但没存成 .sldasm：${sw.text}`
+  }
+  return ` SW 导入没成：${sw.code}${sw.text ? ` ${sw.text}` : ''}`
+}
+
 const DRAFT_DESCRIPTION = [
   '在草稿板上画或改你想象的装配：形状、大致尺寸、颜色、确信度（→不透明度 10–80%）。',
   '**描述即形状**：写 shape:"gear"/"helical"/"herringbone"/"bevel"/"pulley"/"rack"/"cam"/"ratchet"/"geneva"/"worm"/"screw"/"spring"/"bearing"/"sleeve"/"link" 就真的长成直齿轮、斜齿轮、人字齿轮、锥齿轮、带轮、齿条；只在 label 或 desc 里写「斜齿轮」「轴承」「轴套」等词，通用形状也会自动换成对应外形（会回一条提示）。',
@@ -369,15 +486,16 @@ const DRAFT_DESCRIPTION = [
 
 const EXPORT_DESCRIPTION = [
   '把这块草稿导出成别的软件能打开的文件。**格式按用途选**：',
-  'step（默认）= 装配树 + 逐件产品 + 逐件颜色 + AP242 网格实体，SolidWorks / NX / Creo 直接读；',
+  'step（默认）= 装配树 + 逐件产品 + 逐件颜色 + AP242 精确 BREP 实体，SolidWorks / NX / Creo 当实体直接读；',
   'obj = 按件分段 + 材质色（会同时写一个 .mtl，少了它打开就是一片默认灰），网格编辑器和大多数 DCC 都认；',
   '3mf = 打印主流格式，一件一个 object（**不支持颜色**，这是 3MF 核心规范的限制）；',
   'ply = 带顶点色，点云/扫描/研究工具通用；',
   'stl = 三角汤，只有三角面，没有装配没有颜色。',
   '**这是草稿的最后一站**：画到「检查干净了」再导，不要拿它当看图的替代。',
-  '**导出的是什么，说清楚**：草稿本来就是一层面片——齿形是折线挤出来的、螺纹是螺旋带绕上去的。',
-  '所以导出的 STEP 是 AP242 的**网格实体**（TESSELLATED_SOLID），SolidWorks / NX / Creo 都能读成多面体零件，',
-  '但不是能重编特征树的原生实体。要改尺寸回草稿改：草稿才是源，导出的文件是快照。',
+  '**导出的是什么，说清楚**：STEP 写的是精确 BREP（平面分毫不差，蜗杆螺旋面是双线性近似，偏差会报给你），SolidWorks 当真实体读，',
+  '但导入后**没有特征树**（没有「拉伸1」「倒角1」）。要改尺寸回草稿改：草稿才是源，导出的文件是快照。',
+  '**要 SW 装配体就加 solidworks:true**：STEP 导完后顺手导进正在运行的 SolidWorks，读回构件数/实体数，存成原生 .sldasm（零件落在同目录）。',
+  'SolidWorks 没开着时不报错，只回一句「没开着」——它不会替你启动 SolidWorks。',
   '**所有格式共用同一份三角化**：同一次导出，STEP 和 OBJ 的三角面数是一样的，不会各算一套。',
   '位置已经烘进顶点（草稿坐标就是装配坐标），零件之间不会互相错位。',
   '导出是只读的，不改板、不加版本。落地在 drafts/exports/，路径会回在摘要里。',
@@ -1355,6 +1473,12 @@ export function apply(ctx, rawConfig) {
         dir: { type: 'string', description: '导出到哪个目录；不给就落在工作区 drafts/exports/。' },
         name: { type: 'string', description: '文件名（不含扩展名）；不给按板标题起。' },
         colors: { type: 'boolean', description: 'step 是否带零件颜色，默认 true。' },
+        solidworks: {
+          type: 'boolean',
+          description:
+            '只跟 step 一起用。true = 导完后把这份 STEP 导进正在运行的 SolidWorks，读回构件数/实体数，'
+            + '存成原生 .sldasm（零件落在同目录）。SolidWorks 没开着时不报错，只回一句「没开着」。',
+        },
       },
     },
     output: {
@@ -1369,6 +1493,7 @@ export function apply(ctx, rawConfig) {
           skipped: { type: 'number' },
           triangles: { type: 'number' },
           volume: { type: 'number' },
+          solidworks: { type: 'object' },
           text: { type: 'string' },
           error: { type: 'object' },
         },
@@ -1378,7 +1503,8 @@ export function apply(ctx, rawConfig) {
       },
     },
     isConcurrencySafe: () => false,
-    timeoutMs: 60000,
+    // 导进 SolidWorks 要看它吃多大文件（164 件约 60 MB），给足时间；纯导出用不了这么多。
+    timeoutMs: 300000,
     async execute(args, exec) {
       try {
         const target = await boardOf(exec)
@@ -1417,6 +1543,14 @@ export function apply(ctx, rawConfig) {
           await fs.writeFile(extraFile, report.extra.data)
         }
         const bytes = report.data.length || report.data.byteLength || 0
+        // SW 装配体是加码：成了多一个 .sldasm，不成也只是少一步——STEP 已经在盘上了。
+        let sw = null
+        if (args && args.solidworks) {
+          if (format !== 'step') {
+            return errorValue({ code: 'DRAFT_EXPORT', message: 'solidworks:true 只跟 step 一起用：SolidWorks 导的是 STEP。' })
+          }
+          sw = await importToSolidWorks(file, outDir)
+        }
         return {
           ok: true,
           format,
@@ -1427,6 +1561,7 @@ export function apply(ctx, rawConfig) {
           skipped: report.skipped,
           triangles: report.triangles,
           volume: report.volume,
+          solidworks: sw || undefined,
           text: [
             `导出 rev ${board.rev} → ${spec.label}（.${spec.ext}）`,
             ` 文件：${file}（${(bytes / 1024).toFixed(0)} KB）`,
@@ -1447,8 +1582,9 @@ export function apply(ctx, rawConfig) {
             ` ${spec.note}。`,
             spec.colored ? '' : ' 这个格式**没有颜色**：颜色只存在草稿里，导出后统一成默认色——要带颜色用 step / obj / ply。',
             format === 'step'
-              ? ' 读法：SolidWorks「打开」直接选 .step；导入后是**实体/曲面**，但没有特征树——要改尺寸回草稿改。'
+              ? ' 读法：SolidWorks「打开」直接选 .step，或加 solidworks:true 让我导进去并存成 .sldasm；导入后是**实体**，但没有特征树——要改尺寸回草稿改。'
               : '',
+            solidWorksText(sw),
           ]
             .filter(Boolean)
             .join('\n'),
