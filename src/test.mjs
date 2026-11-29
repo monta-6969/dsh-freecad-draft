@@ -8607,6 +8607,136 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     assert.match(result.error.message, /zz/)
   })
 
+  // ---- move 和啮合是两个求解器，说的却是同一件事 ---------------------------
+  //
+  // 真板子上踩到的：4 个蜗轮从 ⌀50 改成 ⌀36 之后，正确中心距从 25+7=32
+  // 变成 18+7=25，可 `move:{to:32}` 还是老的。于是每一版 normalize 都把
+  // 蜗轮从 25 推到 32，检查器再报四条「中心距差 7mm」；用户照着挪回 25，
+  // 下一版又被推走。**两条提示各自都对，合起来是死循环。**
+  //
+  // 判据：move.to 和「两个分度圆半径和」差得超过 mesh 自己的容差，就告警。
+  // 三件事都不能坏：(1) 要告警 (2) move 还得照做（那是用户的意图）
+  // (3) 不冲突时一句废话都不许多说。
+  test('move.to 和分度圆半径和对不上：说一句，但照样照 move 摆', () => {
+    // ⌀36 蜗轮 → 分度半径 18；⌀14 蜗杆 → 7；半径和 25
+    const wheel = (to) => ({
+      parts: [
+        { id: 'w', label: '蜗杆', shape: 'worm', dims: [14, 180], at: [30, 62, 44], rot: [0, 90, 0] },
+        { id: 'g', label: '蜗轮', shape: 'gear', dims: [36, 12], teeth: 50, at: [0, 62, 69], rot: [90, 0, 0], move: { to, from: 'w' } },
+      ],
+      links: [],
+    })
+    // 过期值：位移该被执行（用户要的就是 32），但必须有人告诉他这个 32 是旧的
+    const stale = normalize(wheel(32))
+    assert.equal(stale.ok, true, 'move.to 过期不该让整块板子载不进来')
+    assert.ok(
+      stale.warnings.some((text) => /move\.to/.test(text) && /半径和/.test(text) && /25/.test(text)),
+      `该提示 32 和 25 对不上：${JSON.stringify(stale.warnings)}`,
+    )
+    // 而且真的照做了——不能因为「我觉得你写错了」就阳奉阴违
+    assert.ok(
+      Math.abs(centreDistance(stale.board.parts[0], stale.board.parts[1]) - 32) < 0.01,
+      '照 move.to 摆到位，不能自己改成 25',
+    )
+
+    // 对得上就一句都不说（这条防的是「什么都告警」）
+    const good = normalize(wheel(25))
+    assert.equal(good.ok, true)
+    assert.equal(
+      good.warnings.filter((text) => /move\.to/.test(text)).length,
+      0,
+      `25 正好对得上，不该告警：${JSON.stringify(good.warnings)}`,
+    )
+    assert.ok(Math.abs(centreDistance(good.board.parts[0], good.board.parts[1]) - 25) < 0.01)
+  })
+
+  test('move.to 改对了，啮合检查就该闭嘴——两个求解器不许互相推', () => {
+    // 这条断言的是**整条链**：尺寸改了、move 跟着改、检查器不再报 mesh。
+    // 只看 warnings 是不够的——真板子上那条死循环的表现正是
+    // 「一句 warning 都没有，四条 error 永远在」。
+    const build = (to) => normalize({
+      parts: [
+        { id: 'w', label: '蜗杆', shape: 'worm', dims: [14, 180], at: [30, 62, 44], rot: [0, 90, 0] },
+        { id: 'g', label: '蜗轮', shape: 'gear', dims: [36, 12], teeth: 50, at: [0, 62, 69], rot: [90, 0, 0], move: { to, from: 'w' } },
+      ],
+      links: [],
+    }).board
+    assert.equal(
+      inspectBoard(build(25)).issues.filter((issue) => issue.code === 'mesh').length,
+      0,
+      'move.to=25 摆完，中心距就是 25，啮合不该再报',
+    )
+    assert.ok(
+      inspectBoard(build(32)).issues.filter((issue) => issue.code === 'mesh').length > 0,
+      'move.to=32 摆出来中心距是 32，啮合必须报——否则上面那条是假通过',
+    )
+  })
+
+  // ---- 环（torus）的内孔：写了 hole 就得认，别静默丢掉 -----------------------
+  //
+  // 真板子上两个 `{torus, dims:[32,1.6], hole:30}` 的轴用卡簧，`hole` 被
+  // **静默丢弃**：`part.hole` 是 undefined，而 holesOf 又按「外径 − 2×线径」
+  // 补出 ⌀28.8——同一个孔，写进去的是 ⌀30、判据用的是 ⌀28.8。
+  //
+  // 修的时候第一版「一律按几何算」，结果算成 ⌀28.8，两件卡簧套不上 ⌀30 的
+  // 进料套管，凭空多出两条「孔比轴细」。也就是把一句沉默换成了两条假报。
+  // 所以下面**两个方向都要断言**：写了 hole 要认它，没写 hole 才按几何。
+  test('环的内孔：写了 hole 就以它为准，没写才按「外径 − 2×线径」', () => {
+    const ring = (extra) => normalize({
+      parts: [{ id: 'r', label: '轴用卡簧', shape: 'torus', dims: [32, 1.6], at: [0, 0, 0], ...extra }],
+      links: [],
+    })
+
+    // 写了 ⌀30：必须原样认，不能偷偷换成 ⌀28.8
+    const asked = ring({ hole: 30 })
+    assert.equal(asked.board.parts[0].hole, 30, `写了 hole:30 就得是 30：${JSON.stringify(asked.board.parts[0].hole)}`)
+    // 而且的一圈孔也要真的按 ⌀30 报出去（holesOf 是最下游那个消费者）
+    const holes = holesOf(asked.board.parts[0])
+    assert.equal(holes.length, 1)
+    assert.ok(
+      Math.abs(holes[0].radius * 2 - 30) < 0.01,
+      `holesOf 也该看到 ⌀30，实际 ⌀${(holes[0].radius * 2).toFixed(2)}`,
+    )
+
+    // 没写 hole：按几何，32 − 2×1.6 = 28.8（这条防的是「一律当厚度读」）
+    const derived = ring({})
+    assert.equal(derived.board.parts[0].hole, 28.8, `没写 hole 该按几何算：${derived.board.parts[0].hole}`)
+    // 几何自洽时不许告警
+    assert.equal(
+      derived.warnings.filter((text) => /torus/.test(text)).length,
+      0,
+      `没写 hole 不该唠叨：${JSON.stringify(derived.warnings)}`,
+    )
+  })
+
+  test('环的 hole 和几何对不上：要说出「dims[1] 被重新读成了厚度」', () => {
+    const n = normalize({
+      parts: [{ id: 'r', label: '卡簧', shape: 'torus', dims: [32, 1.6], at: [0, 0, 0], hole: 30 }],
+      links: [],
+    })
+    // 这个告警是必要的：dims[1]=1.6 按线径读是内孔 ⌀28.8，按厚度读才是 ⌀30。
+    // 不解释清楚，用户改了 hole 却发现线径变了，会以为工具自作主张。
+    assert.ok(
+      n.warnings.some((text) => /torus/.test(text) && /厚度/.test(text)),
+      `该解释 dims[1] 的读法变了：${JSON.stringify(n.warnings)}`,
+    )
+  })
+
+  test('环写对了内孔，就不该再报「套不进去」', () => {
+    // 端到端：卡簧（⌀32×1.6，孔 ⌀30）套在 ⌀30 的套管上。
+    // 修之前这里会报「内孔 ⌀28.8 比 ⌀30 细，套不进去」——而那是工具自己
+    // 把 ⌀30 丢掉之后算出来的数，等于拿自己的错去指责用户。
+    const board = normalize({
+      parts: [
+        { id: 'sh', label: '进料套管', shape: 'sleeve', dims: [30, 200], hole: 15, at: [0, 0, 0] },
+        { id: 'r', label: '轴用卡簧', shape: 'torus', dims: [32, 1.6], hole: 30, at: [0, 0, 40] },
+      ],
+      links: [],
+    }).board
+    const bores = inspectBoard(board).issues.filter((issue) => issue.code === 'bore')
+    assert.equal(bores.length, 0, `卡簧孔 ⌀30 配 ⌀30 轴，不该报 bore：${JSON.stringify(bores.map((i) => i.message))}`)
+  })
+
   const seated = (stopAt, shaftLen, gearAt) => normalize({
     parts: [
       { id: 'shaft', label: '角轴', shape: 'rod', dims: [20, shaftLen], at: [0, 0, 0] },

@@ -1467,6 +1467,47 @@ export function normalize(input, options) {
         warnings.push(`${field}.hole ⌀${asked} 不小于外径 ⌀${dims[0]}，已忽略（那不是孔，是壁厚为零）`)
       }
     }
+    // 环（卡簧 / 挡圈 / O 圈）的内孔**不是自由参数**：torus 是个圆环，
+    // 内孔 = 外径 − 2×线径，由几何唯一决定。
+    //
+    // 以前这里对 torus 什么都不做，`raw.hole` 就被静默丢掉了：
+    // 真板子上两个 `{torus, dims:[32,1.6], hole:30}` 的轴用卡簧，
+    // `part.hole` 是 undefined，而 holesOf 又按几何补出 ⌀28.8——
+    // **同一个孔，写进去的是 ⌀30、判据用的是 ⌀28.8**，两套数各说各话。
+    //
+    // 光「按几何算」是不够的：那会算出 ⌀28.8，于是两件卡簧套不上
+    // ⌀30 的进料套管，凭空多出两条「孔比轴细」。也就是把一句沉默
+    // 换成了两条假报——更糟。
+    //
+    // 真正的问题是 **torus 的 dims[1] 有两种读法**：
+    //   当**线径**读 → 内孔 = 外径 − 2×线径（圆环本来就是这么长出来的）
+    //   当**厚度**读 → 内孔由 hole 定，线径 = (外径 − 内孔) / 2
+    // 卡簧、挡圈这类薄片件，用户写 dims:[32,1.6] 指的是**厚度 1.6**，
+    // 再写 `hole:30` 说清内孔——两个数各有各的用，并不矛盾。
+    //
+    // 所以：**写了 hole 就以 hole 为准**（那是装配上真正要紧的数），
+    // 线径按它反推回去。反推出来的线径和原来写的差得多时说出来，
+    // 让人知道 dims[1] 被重新解释过了——但结论照 hole 走，不制造假报。
+    if (shape === 'torus') {
+      const outer = dims[0]
+      const asWire = Math.min(dims[1], outer * 0.95)
+      const innerFromWire = round2(Math.max(0, outer - 2 * asWire))
+      if (finiteNumber(raw.hole) && raw.hole > 0 && raw.hole < outer) {
+        const asked = round2(raw.hole)
+        const wire = round2((outer - asked) / 2)
+        if (Math.abs(asked - innerFromWire) > 0.5) {
+          warnings.push(
+            `${field}：torus 的 dims[1] 平时按**线径**读（${outer} − 2×${asWire} → 内孔 ⌀${innerFromWire}），`
+            + `但你写了 hole:${asked}，所以改按**厚度**读：内孔 ⌀${asked}、线径 ⌀${wire}。`
+            + `不想这样的话，删掉 hole 让内孔由 dims 决定`,
+          )
+        }
+        hole = asked
+        dims[1] = wire
+      } else if (innerFromWire > 0) {
+        hole = innerFromWire
+      }
+    }
     // 轴承的内孔是它**尺寸的一部分**（dims: [外径, 内径, 宽]），不是可选的 features。
     // 不把 dims[1] 记进 hole，下游所有「能不能穿过去」的判断都看不见这圈孔：
     // 轴穿轴承会被判成穿实体、衬套装进轴承会被判成装不进——可轴承天生就该有内孔。
@@ -2222,6 +2263,33 @@ export function normalize(input, options) {
   }
 
   /**
+   * 这条 move 要的中心距，和「两个分度圆半径和」会不会打架？
+   *
+   * move.to 是**人写死的数**，分度圆半径和是**按当前尺寸算出来的**。
+   * 一旦两者不一样，就必有一方是过期的——而它们分属两个求解器
+   * （move 在摆放阶段挪坐标，mesh 在传动阶段按半径和判啮合），
+   * 谁也不知道对方存在。
+   *
+   * 实测就是这么来的：4 个蜗轮从 ⌀50 改成 ⌀36 之后，正确中心距从
+   * 25+7=32 变成 18+7=25，可 `move:{to:32}` 还是老的。于是每一版
+   * normalize 都忠实地把蜗轮从 25 推到 32，检查器再报四条「差 7mm」，
+   * 用户照着挪回 25，下一版又被推走。**两条提示各自都对，合起来是死循环。**
+   *
+   * 所以这里不猜谁对，只把矛盾说出来，并指出该改哪一边。
+   * 容差和 mesh 用同一个式子（max(1, want*0.08)），不另立一套。
+   */
+  const moveConflict = (part, host) => {
+    const A = roundOf(part)
+    const B = roundOf(host)
+    if (!A || !B) return null
+    const want = A.pitch + B.pitch
+    if (!(want > 0)) return null
+    const tol = Math.max(1, want * 0.08)
+    if (Math.abs(part.move.to - want) <= tol) return null
+    return { want: round2(want), written: round2(part.move.to) }
+  }
+
+  /**
    * move：和 from 这件保持指定的中心距。
    *
    * 位移方向是两轴的**公垂线**——那是唯一能改变「两轴最近距离」的方向。
@@ -2262,11 +2330,24 @@ export function normalize(input, options) {
     // ⚠ 要挪的是**差值**，不是目标值本身。
     // 写成 target 会让「已经对了」的件也被推走一个中心距。
     const step = (part.move.to - current) * sign
+    // move 照做——它是**人写的意图**，求解器没有资格怀疑。
+    // 但如果它和「两个分度圆半径和」对不上，那说一句：这句话过期的可能性
+    // 比尺寸错的更大，而下一个看到「中心距差 7mm」的人需要知道
+    // 那个 7mm 是从哪来的，否则会照着 mesh 的提示挪零件，下一版又被 move 推回去。
+    // 放在挪之后：先照做，再解释，绝不因为一句提醒就改掉用户要的几何。
+    const conflict = moveConflict(part, host)
+    if (conflict) {
+      warnings.push(
+        `${labelOf(part)}（${part.id}）的 move.to 写的是 ${conflict.written}mm，`
+        + `可按现在的尺寸这两个分度圆半径和是 ${conflict.want}mm（差 ${round2(Math.abs(conflict.written - conflict.want))}mm）。`
+        + `move 和啮合说的是同一件事的两个数，得对上一个：`
+        + `尺寸改过就把 move.to 改成 ${conflict.want}，或者把 dims 改回让半径和等于 ${conflict.written}`,
+      )
+    }
     if (Math.abs(step) < 1e-6) return true
     part.at = [part.at[0] + n[0] * step, part.at[1] + n[1] * step, part.at[2] + n[2] * step]
     return true
   }
-
   /**
    * seat：沿宿主的轴向推进，直到顶到「该顶的那一面」。
    *
