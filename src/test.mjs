@@ -9491,6 +9491,18 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     assert.equal(bad.length, 1, `轴承座当惰轮要报：${inspectBoard(stuck.board).issues.map((i) => i.code + ':' + i.message).join(' / ')}`)
     assert.match(bad[0].message, /轴承/, '要指名它不能转')
 
+    // ⚠ 反过来一端也要查：带轮当 a、轴承座当 b。
+    // 只查 a 那一端的实现能通过上面那组（轴承座恰好是 b），却漏掉这一组。
+    const stuckOther = normalize({
+      parts: [
+        { id: 'brg', label: '导向座', shape: 'bearing', dims: [30, 14, 10], at: [0, 0, 0], rot: [0, 90, 0] },
+        { id: 'b', label: '带轮', shape: 'pulley', dims: [44, 16], at: [0, 0, -80], rot: [0, 90, 0] },
+      ],
+      links: [{ a: 'brg', b: 'b', kind: 'idler', mech: true }],
+    })
+    const badOther = inspectBoard(stuckOther.board).issues.filter((i) => /绕不上去/.test(i.message))
+    assert.equal(badOther.length, 1, '两端都要查：a 端是轴承座时同样要报')
+
     // 轴不平行：带子要拧着走。
     const skew = normalize({
       parts: [
@@ -9514,5 +9526,34 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     })
     const tightIssues = inspectBoard(tight.board).issues.filter((i) => /套在一起/.test(i.message))
     assert.equal(tightIssues.length, 0, `惰轮贴着带轮是正常的，不该报「套在一起」：${tightIssues.map((i) => i.message).join(' / ')}`)
+  })
+
+  test('惰轮也要把带画出来——否则板上是个孤零零的轮子', () => {
+    // compileMechs 给带/链画实体带（overlay）。惰轮那段带是真的存在的
+    // （带从相邻带轮绕过去、再从惰轮外侧折回来），不画就只剩一个轮子立在那儿，
+    // 看不出它跟传动有什么关系。
+    const board = normalize({
+      parts: [
+        { id: 'a', label: '带轮', shape: 'pulley', dims: [44, 16], at: [0, 0, 0], rot: [0, 90, 0] },
+        { id: 't', label: '张紧轮', shape: 'pulley', dims: [40, 16], at: [0, 0, -90], rot: [0, 90, 0] },
+      ],
+      links: [{ a: 'a', b: 't', kind: 'idler', mech: true }],
+    }).board
+    const mech = compileMechs(board)
+    const idlerOverlay = (mech.overlays || []).filter((o) => o.kind === 'idler')
+    assert.equal(idlerOverlay.length, 1, `惰轮该画出一段带，得到 ${(mech.overlays || []).length} 个 overlay`)
+    assert.ok(idlerOverlay[0].verts.length > 0, '带得有顶点')
+    assert.ok(idlerOverlay[0].faces.length > 0, '带得有面')
+
+    // 对照：没声明关系时一个 overlay 都不该有。
+    // 少了这一组，一个「什么都画一段带」的实现照样通过上面。
+    const plain = normalize({
+      parts: [
+        { id: 'a', label: '带轮', shape: 'pulley', dims: [44, 16], at: [0, 0, 0], rot: [0, 90, 0] },
+        { id: 't', label: '张紧轮', shape: 'pulley', dims: [40, 16], at: [0, 0, -90], rot: [0, 90, 0] },
+      ],
+      links: [],
+    }).board
+    assert.equal((compileMechs(plain).overlays || []).length, 0, '没声明关系就不该有 overlay')
   })
 }
