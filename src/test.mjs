@@ -9631,15 +9631,18 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
         { id: 'shaft', label: '刀轴', shape: 'cylinder', dims: [30, 200], at: [0, 0, 0], rot: [90, 0, 0] },
         // 轮子开好孔，正常套在轴上
         { id: 'disc', label: '刀轮', shape: 'gear', dims: [106, 10], teeth: 24, hole: 30, at: [0, 0, 0], rot: [90, 0, 0] },
-        // 旁边一个比轮子薄的夹盘，同轴但离得远。
-        // ⚠ 这个距离是关键：它必须**超出**刀轴的长度，
-        // 否则「刀轴」自己就够得到它，那条判据根本不会触发。
-        // 刀轴 200mm 长（y 从 −100 到 100），夹盘摆在 y=140 —— 差 40mm。
-        { id: 'chuck', label: '夹盘', shape: 'cylinder', dims: [34, 7], at: [0, 140, 0], rot: [90, 0, 0] },
+        // ⚠ 这个「隔套」的两个数字都是量出来的，缺一不可：
+        //   ① 它必须**比孔细**（⌀21 < ⌀30），否则第一道闸门
+        //      `ownDia > hole.radius*2*1.05` 会把它筛掉，误报根本不会发生；
+        //   ② 它必须摆在刀轴**够不到**的地方（刀轴 y∈[−100,100]，隔套 y=140），
+        //      否则刀轴自己就够得到，`covered` 直接跳过。
+        // 真板子上正是 b9 上隔套 ⌀21 这类件：它和刀轮同轴、比孔细、
+        // 又离得远，于是被判成「本该穿过去却没伸进去」。
+        { id: 'spacer', label: '隔套', shape: 'cylinder', dims: [21, 14], at: [0, 140, 0], rot: [90, 0, 0] },
       ],
     }).board
     const reach = inspectBoard(board).issues.filter((i) => i.code === 'reach')
-    assert.equal(reach.length, 0, `轮子的孔不是让夹盘伸进来的，不许报 reach：${reach.map((i) => i.message).join(' / ')}`)
+    assert.equal(reach.length, 0, `轮子的孔不是让隔套伸进来的，不许报 reach：${reach.map((i) => i.message).join(' / ')}`)
 
     // ⚠ 但真该报的还得报：两块支板的孔、轴太短没穿到第二块。
     // 少了这一组，一个「永远不报 reach」的实现照样通过上面。
