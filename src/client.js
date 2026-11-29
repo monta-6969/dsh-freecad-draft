@@ -6595,7 +6595,22 @@ window.__ModuleLoader__.load({
         //
         // 但「孔够大」那种**必须原样返回 null**：那是标准配合，一条都不该报。
         // 一度把它也塞进返回值里，结果装得好好的齿轮反而开始报警。
-        if (disc.hole) return disc.hole < shaft.extent[0] - 0.05 ? { disc, shaft, boreTooSmall: true } : null
+        //
+        // ⚠ 比的是**对方那根轴有多粗**，不是对方的外径。
+        //
+        // 以前这里一律用 `shaft.extent[0]`（外径），于是「轴承 ⌀40/孔⌀20 套在
+        // 联轴器 ⌀40/孔⌀20 上」被判成「孔 ⌀20 比 ⌀40 细，套不进去」——
+        // 可那根联轴器本身就是个 ⌀20 的套筒，两件孔一样大，装得好好的。
+        // 真板子上 p98×p62 就是这么一条：两个件的 hole 都是 20，
+        // 提示却说「⌀20 比 ⌀40 细」，照它改会把轴承改成 ⌀40 的假尺寸。
+        //
+        // 有内孔的轴类件，能穿进去的是它的**内孔**，不是它的外圆。
+        // 两边都有孔时取小的那个（谁更细谁决定过盈）。
+        if (disc.hole) {
+          const shaftBore = finiteNumber(shaft.hole) && shaft.hole > 0 ? shaft.hole : null
+          const through = shaftBore === null ? shaft.extent[0] : Math.min(shaft.extent[0], shaftBore)
+          return disc.hole < through - 0.05 ? { disc, shaft, boreTooSmall: true } : null
+        }
         return { disc, shaft }
       }
     

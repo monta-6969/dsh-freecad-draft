@@ -8737,6 +8737,39 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     assert.equal(bores.length, 0, `卡簧孔 ⌀30 配 ⌀30 轴，不该报 bore：${JSON.stringify(bores.map((i) => i.message))}`)
   })
 
+  // ---- 「套不进去」比的是对方的**内孔**，不是外径 ---------------------------
+  //
+  // 真板子上 p98（轴承 ⌀40/孔⌀20）套在 p62（联轴器 ⌀40/孔⌀20）上，
+  // 报了「内孔 ⌀20 比 联轴器（⌀40）细，套不进去」。可那两个件的孔一样大，
+  // 装得好好的——联轴器本身就是个 ⌀20 的套筒，能穿过去的是它的内孔。
+  //
+  // 这条特别值得测，因为它**看起来像真的**：⌀20 和 ⌀40 确实差 20mm，
+  // 而照着提示把轴承改成 ⌀40，会把一个好端端的轴承变成一个假尺寸。
+  test('带孔的轴类件：能穿过去的是它的内孔，不是外圆', () => {
+    const pair = (shaft) => normalize({
+      parts: [
+        { id: 'brg', label: '轴承座', shape: 'bearing', dims: [40, 20, 16], at: [0, 0, 0] },
+        shaft,
+      ],
+      links: [],
+    }).board
+
+    // 联轴器 ⌀40/**孔⌀20** —— 两件孔一样大，一条都不该报
+    const ok = pair({ id: 'c', label: '联轴器', shape: 'cylinder', dims: [40, 30], hole: 20, at: [0, 0, 0] })
+    assert.equal(
+      inspectBoard(ok).issues.filter((issue) => issue.code === 'bore').length,
+      0,
+      '孔一样大的两件装得好好的，不该说「套不进去」',
+    )
+
+    // 反向对照：换成一根**实心** ⌀40 的轴，孔 ⌀20 就真的套不进去，必须报。
+    // 没有这一条，上面那句可以被「永远不报」蒙混过去。
+    const bad = pair({ id: 'c', label: '实心轴', shape: 'cylinder', dims: [40, 30], at: [0, 0, 0] })
+    const issues = inspectBoard(bad).issues.filter((issue) => issue.code === 'bore')
+    assert.equal(issues.length, 1, '实心 ⌀40 轴插 ⌀20 轴承孔，必须报一条')
+    assert.match(issues[0].message, /⌀40/, `提示要点明是 ⌀40 的粗轴：${issues[0].message}`)
+  })
+
   const seated = (stopAt, shaftLen, gearAt) => normalize({
     parts: [
       { id: 'shaft', label: '角轴', shape: 'rod', dims: [20, shaftLen], at: [0, 0, 0] },
