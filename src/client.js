@@ -6809,7 +6809,25 @@ window.__ModuleLoader__.load({
         if (thin > 0 && depth < Math.min(thin, 8) * 0.55) return 'fit'
     
         // 4. 一方极薄：卡簧、垫片、挡圈天生压在别人身上。
-        if (thinnestOf(a) <= 3 || thinnestOf(b) <= 3) return 'fit'
+        //
+        // ⚠ 但「薄」不等于「随便插多深都算配合」。
+        //
+        // 这条一开始写的是 `if (thinnestOf(a) <= 3 || thinnestOf(b) <= 3) return 'fit'`
+        // —— 一支厚度判据，没有深度上限。于是**任何**薄件撞进**任何**厚件都放行：
+        //
+        //   上刀轮（厚 2）扫进 前门架 上梁（厚 40）11.96mm   → 静默放过
+        //   前罩板（厚 2）穿进 竹管 Ø40 22mm                → 静默放过
+        //
+        // 刀轮是 ⌀115 的实心盘片，它扫过门架梁 12mm 是**切进去**，不是压在梁上。
+        // 实测真板子上 13 处真实穿模被这一条吞掉，全都不报——比误报危险得多，
+        // 因为「什么都没有」看起来像「检查通过」。
+        //
+        // 判据补上深度：薄件最多可以「压」进去自己厚度的量（卡簧卡进槽里就是
+        // 这个量级），再多就不是贴着了。
+        const thinA = thinnestOf(a)
+        const thinB = thinnestOf(b)
+        const thinOne = Math.min(thinA, thinB)
+        if (thinOne <= 3 && depth <= Math.max(thinOne * 1.5, 3)) return 'fit'
     
         // 5. 相交轴锥齿轮副 —— 这一支**已经不需要**了，原因要写清楚，免得下次有人又加回来。
         //

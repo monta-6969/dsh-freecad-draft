@@ -2664,6 +2664,51 @@ test('真干涉仍然报：两个一样大的方块各插进去一半', () => {
   assert.equal(inspectBoard(board).counts.clash, 1)
 })
 
+// ---- 「薄」不等于「随便插多深都算配合」 -------------------------------------
+//
+// contactOf 里有一条「一方极薄就放过」的判据，本意是让卡簧、垫片、挡圈
+// 压在别人身上不算撞（它们天生就是这个用法）。
+//
+// 但它一开始只有厚度判据，没有深度上限：
+//     if (thinnestOf(a) <= 3 || thinnestOf(b) <= 3) return 'fit'
+// 于是**任何**薄件撞进**任何**厚件都放行。实测真板子上：
+//     上刀轮（厚 2）扫进 前门架 上梁（厚 40）11.96mm  → 静默放过
+//     前罩板（厚 2）穿进 竹管 Ø40 22mm               → 静默放过
+// 13 处真实穿模被这一条吞掉，一条都不报。
+//
+// 这比误报危险得多：「什么都没有」看起来像「检查通过」。
+test('薄件压进去一点算配合，插深了照样是穿模', () => {
+  // 卡簧压在轮毂端面上：重叠 1mm（比自己的厚度 1.6 还小）→ 配合
+  const pressed = build({
+    parts: [
+      { id: 'hub', shape: 'cylinder', dims: [60, 40], at: [0, 0, 0] },
+      { id: 'ring', shape: 'cylinder', dims: [60, 1.6], at: [0, 0, 20.8] },  // 厚 1.6，压进去 1.0
+    ],
+  }).board
+  const fit = inspectBoard(pressed).issues.filter((i) => i.parts.includes('ring'))
+  assert.equal(
+    fit.filter((i) => i.code === 'clash').length,
+    0,
+    `卡簧压在端面上 1mm，不该报穿模：${JSON.stringify(fit.map((i) => i.message))}`,
+  )
+
+  // 同一片「薄件」，扫进门架梁 —— 照真板子的真实几何：
+  // 刀轮 ⌀115 厚 2，rot[90,0,0]（盘面在 Y=0 的 XZ 平面），圆心 (0,0,69)
+  // 梁 40×236×40，中心 (-55,0,118) → X[-75,-35] Y[-118,118] Z[98,138]
+  // 刀轮边缘在 X 到 -57.5、Z 到 126.5，正好扎进梁里
+  const cut = build({
+    parts: [
+      { id: 'blade', label: '上刀轮', shape: 'cylinder', dims: [115, 2], at: [0, 0, 69], rot: [90, 0, 0] },
+      { id: 'beam', label: '前门架 上梁', shape: 'box', dims: [40, 236, 40], at: [-55, 0, 118] },
+    ],
+  }).board
+  const cutIssues = inspectBoard(cut).issues.filter((i) => i.code === 'clash')
+  assert.ok(
+    cutIssues.length > 0,
+    `厚 2 的刀轮扫进 40 厚的梁里，必须报穿模——「薄」不是免检牌：${JSON.stringify(inspectBoard(cut).counts)}`,
+  )
+})
+
 test('一条穿模只报一次，不会因为判据叠加而重复', () => {
   // 曾经的真 bug：contactOf 和后面的分支各 push 一次，同一对零件被报两遍，
   // 240 条里有 120 条是重复的——数字翻倍，用户以为问题比实际严重一倍。
