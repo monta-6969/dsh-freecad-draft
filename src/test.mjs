@@ -9355,28 +9355,56 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
   })
 }
 
-// ---- contactOf 里的锥齿降噪：还有一条路会走到它 -----------------------------
+// ---- 锥齿副的判定只有一处：bevelPairGap --------------------------------------
 {
-  test('锥齿副被认成传动副之后，contactOf 那条降噪仍是第二道防线', () => {
-    // 这一条来自变异测试的一个反直觉结果：把 contactOf 里
-    // `if (bevelPairGap(a, b)) return 'fit'` 整段删掉，全量测试**一条都不失败**。
+  test('锥齿副的判据只有一处，检查器和传动副用的是同一个答案', () => {
+    // 这一条来历有点绕，但很值得记下来。
     //
-    // 一开始以为它是死代码——mechsOf 已经把锥齿对认成传动副，进了 allied，
-    // 根本走不到 contactOf。可随机扫几何证明它**可达**：
-    // 两处判据虽然共用 bevelPairGap，但 mechsOf 只按几何认（不看 rot 是否规整），
-    // 而另一路走的是 obbPenetration → contactOf。当一件的 rot 不是 0/90 整倍数、
-    // 包围盒判定说「重叠」时，就可能出现「mechsOf 没认、但几何上确实重叠」的情形。
+    // contactOf（检查器判定「配合还是干涉」）里曾经**另有一份**锥齿判据：
+    // 「两轴相交就 return 'fit'」。当年是必要的——mechsOf 认不出锥齿副，
+    // 于是 4 对穿深 8.07mm、轴交点距离 0.00 的标准相交轴传动被报成真撞车。
     //
-    // 这一组就是扫出来的那个反例：两件 rot 分别是 [0,45,0] 和 [30,60,90]。
-    // ⚠ 它钉的是「不许报 clash」——删掉那段降噪，这里立刻变 error。
-    const board = normalize({
+    // 后来 mechsOf 自己也按 bevelPairGap 认锥齿副了（同一个函数），
+    // 认出来就进 allied，在更早的分支处理掉，走不到 contactOf。
+    // 而 bevelPairGap 不通过的锥齿对，contactOf 那份判据同样不通过。
+    //
+    // 于是 contactOf 里那段成了**永不可达**的死代码。变异测试发现的方式很朴素：
+    // 把整段删掉，全量测试一条都不失败。第一反应是「缺测试」，于是补了一组
+    // 「rot 不是 0/90 整倍数」的随机反例——它确实 fitlike=1，可那 1 条来自
+    // 「面贴面」判据（重叠才 0.7mm，远小于 5mm 以下且小于薄件厚度），
+    // 跟锥齿毫无关系。**测试看着在测，其实测的是别的东西。**
+    //
+    // 现在死代码已删。这一条钉的是「删对地方」：两处对同一对锥齿必须给同一个答案。
+    const miter = normalize({
       parts: [
-        { id: 'a', shape: 'bevel', dims: [40, 12], teeth: 24, hole: 8, at: [-14.718803309583958, 5.608045372356924, -23.880555542456662], rot: [0, 45, 0] },
-        { id: 'b', shape: 'bevel', dims: [40, 12], teeth: 24, hole: 8, at: [-10.36441670489605, 13.23665762462872, 12.72936716272247], rot: [30, 60, 90] },
+        { id: 'a', label: '刀锥齿盘', shape: 'bevel', dims: [40, 6.4], teeth: 24, hole: 15, at: [0, -52.2, 69], rot: [90, 0, 0] },
+        { id: 'b', label: '角锥齿轮', shape: 'bevel', dims: [40, 6.4], teeth: 24, hole: 20, at: [16.8, -69, 69], rot: [0, 90, 0] },
       ],
     }).board
-    const report = inspectBoard(board)
-    assert.equal(report.counts.clash, 0, `这一对锥齿不该被报成穿模：${report.issues.filter((i) => i.code === 'clash').map((i) => i.message).join(' / ')}`)
+    // 真板子这一对：几何上确实「相交轴锥齿」。
+    assert.equal(mechsOf(miter).filter((m) => m.kind === 'bevel').length, 1, '检查器认的副，mechsOf 也得认')
+    // 既然认成了传动副，就不该再出现在 clash 里——但这是**因为进了 allied**，
+    // 不是因为 contactOf 里还有一份降噪。
+    assert.equal(inspectBoard(miter).counts.clash, 0, '认成传动副之后不该再报穿模')
+
+    // 反面：同一对里塞一个**只有检查器看得见**的假锥齿对是不可能的——
+    // 两处判据同源，这就是「只有一处」的意思。下面证明它：
+    // 一对 rot 不规整、看似「该被第二道防线救」的锥齿，mechsOf 不认，
+    // 检查器也不给 fitlike（它要么真撞、要么被前面「面贴面」那条判掉）。
+    const weird = normalize({
+      parts: [
+        { id: 'a', shape: 'bevel', dims: [40, 12], teeth: 24, hole: 8, at: [-14.7, 5.6, -23.9], rot: [0, 45, 0] },
+        { id: 'b', shape: 'bevel', dims: [40, 12], teeth: 24, hole: 8, at: [-10.4, 13.2, 12.7], rot: [30, 60, 90] },
+      ],
+    }).board
+    assert.equal(mechsOf(weird).filter((m) => m.kind === 'bevel').length, 0, '这一对不是锥齿副')
+    // 它的 fitlike（若出现）只能来自「面贴面」那几条通用判据，不许是某条锥齿专用降噪。
+    const report = inspectBoard(weird)
+    const fitlike = report.issues.filter((i) => i.code === 'fitlike')
+    for (const issue of fitlike) {
+      assert.ok(issue.depth !== undefined, 'fitlike 该带穿深——那是通用判据的产物')
+      assert.ok(issue.depth < 6, `这条 fitlike 的穿深 ${issue.depth} 说明它来自「面贴面」，不是锥齿`)
+    }
   })
 }
 
@@ -9400,5 +9428,91 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     }).board
     const sim = simulate(board, {})
     assert.equal(sim.motor.id, 'm', `desc 里的「伺服电机」该被认出来；兜底会挑到 decoy`)
+  })
+}
+
+// ---- 惰轮：带绕过去把它带转，但它不改任何转速 -------------------------------
+{
+  test('惰轮跟带轮同速，而且不参与传动比', () => {
+    // 张紧轮、导向轮、压带轮都是这个角色。以前只有两种写法，各有各的毛病：
+    //
+    //   写成 belt —— 传动比变成「两轮直径比」。A→惰轮→B 走两跳等于
+    //                d_A/d_惰 × d_惰/d_B，数字上碰巧对，可惰轮直径一写错
+    //                整条链就错，而且错在哪一环看不出来——它本来不该左右任何东西。
+    //   不写 —— 惰轮悬空。真板子上「张紧轮」就是这样：电机转、四个带轮转，
+    //          它一动不动，而物理上它必然在转。
+    //
+    // 真板子上的数字：四个带轮 28.8rpm，张紧轮压在 p58 那侧的带段上。
+    const board = normalize({
+      parts: [
+        { id: 'drive', label: '主动带轮', shape: 'pulley', dims: [44, 16], at: [0, 0, 0], rot: [0, 90, 0], spin: 600 },
+        { id: 'driven', label: '从动带轮', shape: 'pulley', dims: [44, 16], at: [0, 0, -138], rot: [0, 90, 0] },
+        // 张紧轮故意做成**不同直径**：若传动比吃了它，转速立刻偏离
+        { id: 'tension', label: '张紧轮', shape: 'pulley', dims: [28, 16], at: [0, -73, -69], rot: [0, 90, 0] },
+      ],
+      links: [
+        { a: 'drive', b: 'driven', kind: 'belt', mech: true },
+        { a: 'driven', b: 'tension', kind: 'idler', mech: true },
+      ],
+    }).board
+    const { spins } = spinsOf(board)
+    assert.ok(spins.has('tension'), '惰轮必须被带子带起来，不能悬空')
+    assert.equal(spins.get('tension').rpm, spins.get('driven').rpm, '惰轮和它压着的带轮同速')
+    assert.equal(spins.get('tension').rpm, 600, '惰轮不改转速：三个轮子全是 600')
+    // 直径 44 和 28 差 1.57 倍。若惰轮走了带/链兜底，这里会变成 382.5 或 942.9。
+    assert.notEqual(Math.round(Math.abs(spins.get('tension').rpm)), 383, '惰轮不许按直径比再除一次')
+
+    // 反向：写成 belt 就会被传动比影响——证明上面那条不是「怎么算都是 600」。
+    const asBelt = normalize({
+      parts: [
+        { id: 'drive', label: '主动带轮', shape: 'pulley', dims: [44, 16], at: [0, 0, 0], rot: [0, 90, 0], spin: 600 },
+        { id: 'tension', label: '张紧轮', shape: 'pulley', dims: [28, 16], at: [0, -73, -69], rot: [0, 90, 0] },
+      ],
+      links: [{ a: 'drive', b: 'tension', kind: 'belt', mech: true }],
+    }).board
+    // 600 × 44/28 = 942.857…；spinsOf 里存的是原始值，只有 driveText 才 round2。
+    assert.ok(
+      Math.abs(Math.abs(spinsOf(asBelt).spins.get('tension').rpm) - (600 * 44) / 28) < 1e-6,
+      '写成 belt 就按直径比算——这正是惰轮不该走那条路的原因',
+    )
+  })
+
+  test('惰轮自己必须能转，两轴必须平行', () => {
+    // 惰轮靠带的摩擦驱动。它要是个固定在机架上的件（轴承座、支架），
+    // 带子绕过去也带不动它。
+    const stuck = normalize({
+      parts: [
+        { id: 'a', label: '带轮', shape: 'pulley', dims: [44, 16], at: [0, 0, 0], rot: [0, 90, 0], spin: 600 },
+        { id: 'brg', label: '轴承座', shape: 'bearing', dims: [30, 14, 10], at: [0, 0, -80], rot: [0, 90, 0] },
+      ],
+      links: [{ a: 'a', b: 'brg', kind: 'idler', mech: true }],
+    })
+    const bad = inspectBoard(stuck.board).issues.filter((i) => /绕不上去/.test(i.message))
+    assert.equal(bad.length, 1, `轴承座当惰轮要报：${inspectBoard(stuck.board).issues.map((i) => i.code + ':' + i.message).join(' / ')}`)
+    assert.match(bad[0].message, /轴承/, '要指名它不能转')
+
+    // 轴不平行：带子要拧着走。
+    const skew = normalize({
+      parts: [
+        { id: 'a', label: '带轮', shape: 'pulley', dims: [44, 16], at: [0, 0, 0], rot: [0, 90, 0], spin: 600 },
+        { id: 't', label: '张紧轮', shape: 'pulley', dims: [40, 16], at: [0, 0, -80], rot: [0, 0, 0] },
+      ],
+      links: [{ a: 'a', b: 't', kind: 'idler', mech: true }],
+    })
+    const skewBad = inspectBoard(skew.board).issues.filter((i) => i.code === 'axis')
+    assert.equal(skewBad.length, 1, '两轴不平行要报 axis')
+
+    // ⚠ 关键的反面对照：惰轮**贴着**带轮（中心距小于半径和）是正常的，
+    // 不许被「两个轮子套在一起」那条判据误伤。真实张紧轮就是这么压上去的。
+    const tight = normalize({
+      parts: [
+        { id: 'a', label: '带轮', shape: 'pulley', dims: [44, 16], at: [0, 0, 0], rot: [0, 90, 0], spin: 600 },
+        // 中心距 25mm，两半径和 42mm —— 明显小于半径和，但这是惰轮该有的样子
+        { id: 't', label: '张紧轮', shape: 'pulley', dims: [40, 16], at: [0, 0, -25], rot: [0, 90, 0] },
+      ],
+      links: [{ a: 'a', b: 't', kind: 'idler', mech: true }],
+    })
+    const tightIssues = inspectBoard(tight.board).issues.filter((i) => /套在一起/.test(i.message))
+    assert.equal(tightIssues.length, 0, `惰轮贴着带轮是正常的，不该报「套在一起」：${tightIssues.map((i) => i.message).join(' / ')}`)
   })
 }

@@ -414,7 +414,24 @@ const LINK_KINDS = ['bolt', 'press', 'slide', 'pin', 'auto']
  * 而 mesh 要求两个都是齿轮，stepOf 直接返回 null，整条链从源头就断了：
  * 电机转、下游一个都带不起来，而板子上那条 link 明明写得好好的。
  */
-export const MECH_KINDS = ['belt', 'chain', 'mesh', 'rack', 'worm', 'coaxial']
+export const MECH_KINDS = ['belt', 'chain', 'mesh', 'rack', 'worm', 'coaxial', 'idler']
+
+/**
+ * 惰轮：带/链绕过去把转速带给它，但**它不参与传动比**。
+ *
+ * 张紧轮、导向轮、压带轮都是这个角色。它们的存在有两种写法，各有各的问题：
+ *
+ *   写成 belt —— 传动比会变成「两轮直径比」。可惰轮改不了传动比，
+ *                A→惰轮→B 走两跳等于 d_A/d_惰 × d_惰/d_B = d_A/d_B，
+ *                数字上碰巧对，但只要惰轮直径写错，整条链的转速就错，
+ *                而且错了也看不出是哪一环——惰轮本来不该左右任何东西。
+ *
+ *   不写 —— 惰轮就悬空。真板子上「张紧轮」正是这样：它压在带的下边段上，
+ *          电机转、四个带轮转，它一动不动，而物理上它必然在转。
+ *
+ * 所以单独一个 kind：**转速照传（比 1），传动比不吃它**。
+ */
+export const IDLER_KINDS = ['idler']
 
 /**
  * 描述 → 形态：只从「通用形状」升格（cylinder→gear 这种），已经写明机构形状的不动。
@@ -3780,29 +3797,22 @@ export function inspectBoard(board, options) {
     // 4. 一方极薄：卡簧、垫片、挡圈天生压在别人身上。
     if (thinnestOf(a) <= 3 || thinnestOf(b) <= 3) return 'fit'
 
-    // 5. 相交轴锥齿轮副：两轴**相交**，就是锥齿啮合，按配合处理。
+    // 5. 相交轴锥齿轮副 —— 这一支**已经不需要**了，原因要写清楚，免得下次有人又加回来。
     //
-    // 锥齿轮按定义是「节锥相切」：一对 miter（轴交角 90°）的节锥顶点重合、
-    // 锥面贴着锥面。可 OBB 把每件都当成一个**圆柱**，两个半径 21.7 的圆柱
-    // 中心距 23.76 < 43.3，包围盒必然重叠。实测真板子上 4 对
-    // 刀锥齿盘↔角锥齿轮全部命中，穿深 8.07mm，而它们的**轴线交点距离是 0.00**
-    // ——那是教科书式的标准相交轴传动，不是撞车。
+    // 以前锥齿副只在 links 里声明过的才算传动副，mechsOf 一条都认不出来。
+    // 于是 4 对「刀锥齿盘 ↔ 角锥齿轮」（轴线交点距离 0.00、OBB 穿深 8.07mm）
+    // 被当成了真撞车。当年在这里补了一判据：两轴相交就返回 'fit'。
     //
-    // ⚠ 判据**只**用「两轴相交」，不去验证锥距/节锥角，理由要说清楚：
-    // 这个代码库里的 bevel 其实是个**直齿圆柱**（bevelMesh 按 dims[0]/2 的
-    // 半径和 dims[1] 的宽度画），根本没有节锥角这个自由度。真要判「节锥相切」，
-    // 就得先有锥角，而模型里没有——硬凑一个公式只会得到一个看似严谨、
-    // 实则和真几何无关的数字（我先试过 `|√(rA²+rB²) − 中心距| ≤ 齿宽·0.6`，
-    // 真板子上算出 4.525 > 3.840 直接判失败：那个式子假设 OBB 中心在外锥距上，
-    // 而实际中心在齿宽中点，两者差了半个齿宽）。
+    // 现在 mechsOf 自己就按 bevelPairGap 认锥齿副（和这里**同一个函数**），
+    // 认出来就进 allied，在 inspectBoard 更早的分支里处理掉——根本走不到 contactOf。
+    // 而 bevelPairGap 不通过的锥齿对，这里的判据同样不通过。两头都堵死，
+    // 这一支成了真正的死代码。
     //
-    // 所以这里的定位是**降噪**，不是判定：把「相交轴锥齿」从 error 降成
-    // fitlike（warn），让它出现在「按配合处理」那一列里，而不是冒充硬伤。
-    // 真正该拦的错——平行轴、交错轴、离得老远的两个锥齿——都被
-    // 「两轴相交」这一条挡住了：平行时 den→0，交错时 gap 大。
-    if (a.shape === 'bevel' && b.shape === 'bevel') {
-      if (bevelPairGap(a, b)) return 'fit'
-    }
+    // 变异测试证明了这一点：把整段删掉，全量测试一条都不失败；
+    // 原因不是缺测试，是**这段永远不会执行**。留着一段跑不到的判据比删掉更糟：
+    // 读代码的人会以为「锥齿的降噪在这里做」，而实际做降噪的是 mechsOf。
+    //
+    // 所以删掉。要改锥齿的判定，只有 bevelPairGap 一处。
 
     return 'clash'
   }
@@ -4284,6 +4294,8 @@ export function inspectBoard(board, options) {
     }
     const dot = Math.abs(dot3(A.axis, B.axis))
     // 蜗杆/锥齿本来就是交错的，不按平行要求。
+    // 惰轮同理：张紧轮压在带的**边上**，它的轴和带轮的轴平行，但它和带轮
+    // 之间不是「端面对端面」，下面那些按中心距算的判据都不适用。
     const parallelRequired = mech.kind === 'belt' || mech.kind === 'chain' || mech.kind === 'mesh'
     if (parallelRequired && dot < 0.995 && mech.kind !== 'mesh') {
       const off = Math.acos(clamp(dot, -1, 1)) * (180 / Math.PI)
@@ -4296,6 +4308,38 @@ export function inspectBoard(board, options) {
         }→${labelOf(b)} 的两轴不平行，差了 ${round2(off)}°`,
         hint: '带/链/啮合都要求两轴平行；两轴相交的是锥齿（bevel）或蜗杆（worm），用对了 kind 就不会报',
       })
+    }
+    // 惰轮：只查两件事——「它得是个能转的轮」和「两轴得平行」。
+    //
+    // 为什么不套用下面 belt 那一整段：那段要求「中心距 > 两半径之差」（两轮不能
+    // 互相插进去），可惰轮的定义就是**压在带的外侧**，它和相邻带轮的中心距
+    // 常常小于半径和，这是正常的。照抄那段会把每一个张紧轮都报成
+    // 「两个轮子套在一起」。
+    if (mech.kind === 'idler') {
+      const SPINNING_IDLER = ['pulley', 'sprocket', 'gear', 'helical', 'herringbone', 'bevel', 'worm', 'ratchet', 'geneva', 'screw']
+      const idle = []
+      if (!SPINNING_IDLER.includes(a.shape)) idle.push(a)
+      if (!SPINNING_IDLER.includes(b.shape)) idle.push(b)
+      if (idle.length) {
+        issues.push({
+          code: 'fit',
+          level: 'error',
+          parts: [mech.a, mech.b],
+          message: `${idle.map((part) => `${labelOf(part)}（${shapeLabel(part.shape)}）`).join('、')} 不是能转的轮，带绕不上去`,
+          hint: '惰轮/张紧轮本身必须是带轮、链轮或齿轮；它靠带的摩擦驱动，得能转',
+        })
+      }
+      // 轴要平行：惰轮和被它压着的轮子必须平行，否则带子要拧着走。
+      if (dot < 0.995) {
+        const off = Math.acos(clamp(dot, -1, 1)) * (180 / Math.PI)
+        issues.push({
+          code: 'axis',
+          level: 'error',
+          parts: [mech.a, mech.b],
+          message: `惰轮 ${labelOf(a)}→${labelOf(b)} 的两轴不平行，差了 ${round2(off)}°`,
+          hint: '惰轮压在带的外侧，它的轴必须和相邻带轮的轴平行，否则带子要拧着走',
+        })
+      }
     }
     if (mech.kind === 'belt' || mech.kind === 'chain') {
       // 带/链没有固定中心距（想放多远放多远），但两轮**不能互相插进去**：
@@ -7664,6 +7708,11 @@ export function mechText(mech, parts) {
     const value = x.pitch / y.pitch
     return value > 0.01 ? ` i ${Math.round(value * 100) / 100}` : ''
   }
+  if (mech.kind === 'idler') {
+    // 惰轮不写传动比——它不改任何转速，写个「i 1」只会让人以为它是减速级。
+    const gap = A ? centerGap(a, b, A.axis).planar : 0
+    return `惰轮 ${name(a)}→${name(b)} 中心距${Math.round(gap)}（不参与传动比）`
+  }
   if (mech.kind === 'belt' || mech.kind === 'chain') {
     const gap = A ? centerGap(a, b, A.axis).planar : 0
     const word = mech.kind === 'belt' ? '带' : '链'
@@ -7805,6 +7854,13 @@ function stepOf(mech, from, to) {
   // 而它们明明拧在同一根轴上、只能同速。再往下传一级，齿轮又被除一次，
   // 一块板上每个同轴串联点都乘一次错的比例，转速很快就飞到没边的数。
   if (mech.kind === "coaxial") return { ratio: 1, sign: 1 }
+  // 惰轮：带绕过去把它带转，但它**不参与传动比**（比 1、同向）。
+  //
+  // 不能走下面的带/链兜底：那会按两轮分度圆半径比算，于是 A→惰轮→B
+  // 走两跳 = d_A/d_惰 × d_惰/d_B。数字上凑巧等于 d_A/d_B，
+  // 可只要惰轮直径填错，整条链就错，而且错在哪一环看不出来——
+  // 惰轮本来就不该左右任何转速。
+  if (mech.kind === 'idler') return { ratio: 1, sign: 1 }
   // 带 / 链：按分度圆（带轮就是外径）比。
   if (!A || !B || !(A.pitch > 0) || !(B.pitch > 0)) return null
   return { ratio: B.pitch / A.pitch, sign: reversesOf(mech, from, to) ? -1 : 1 }
@@ -9698,7 +9754,7 @@ function shadeFaces(color, verts, faces) {
   })
 }
 
-const MECH_COLOR = { belt: '#4c5563', chain: '#5b6472', mesh: '#8b5cf6', rack: '#d97706', worm: '#0ea5e9' }
+const MECH_COLOR = { belt: '#4c5563', chain: '#5b6472', mesh: '#8b5cf6', rack: '#d97706', worm: '#0ea5e9', idler: '#4c5563' }
 
 /**
  * 传动副的世界空间几何：带/链是实体带，啮合是分度圆虚线圈。
@@ -9714,7 +9770,9 @@ export function compileMechs(board) {
     const a = byId.get(mech.a)
     const b = byId.get(mech.b)
     if (!a || !b) continue
-    if (mech.kind === 'belt' || mech.kind === 'chain') {
+    // 惰轮也画一段带：它和相邻轮之间的那段是真的存在的（就是带绕过去的那一小节）。
+    // 不画的话，板子上会显示一个孤零零的轮子，看不出它是干什么的。
+    if (mech.kind === 'idler' || mech.kind === 'belt' || mech.kind === 'chain') {
       const path = beltPath3D(a, b, mech.crossed === true)
       if (!path) {
         skipped.push(`${mechText(mech, parts)}：两轮不在同一平面或靠得太近，带画不出来`)
