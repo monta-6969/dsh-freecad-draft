@@ -9227,20 +9227,52 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
 
   test('跨工位的重叠族不给声明建议', () => {
     // 上工位的件戳到前工位的件，那是装错位置，不是配合。
+    //
+    // ⚠ 探针件**不能用「横梁」「纵梁」这类名字**。
+    // 机架构件横跨整台机器、不属于任何工位（stationOf 对它们返回 ''），
+    // 所以它们和谁重叠都算「搭接」而不是「跨工位」。这条测的是**工位零件**
+    // 跑到了别的工位上，名字得真的带工位含义。
     const board = build({
       parts: [
         { id: 'a1', label: '上支臂', shape: 'box', dims: [40, 40, 60], at: [0, 0, 0] },
         { id: 'a2', label: '前支臂', shape: 'box', dims: [40, 40, 60], at: [0, 300, 0] },
         { id: 'b1', label: '上轴承座', shape: 'bearing', dims: [90, 20, 30], at: [0, 0, 40] },
         { id: 'b2', label: '前轴承座', shape: 'bearing', dims: [90, 20, 30], at: [0, 300, 40] },
-        // 一个「上」的件横跨到「前」的位置上
-        { id: 'co', label: '上横梁', shape: 'box', dims: [40, 500, 40], at: [0, 150, 40] },
+        // 一个「上」工位的件，被摆到了「前」工位的地盘上（不是机架，是装错了）
+        { id: 'co', label: '上连臂', shape: 'box', dims: [40, 500, 40], at: [0, 150, 40] },
       ],
       links: [],
     }).board
     const report = inspectBoard(board)
     const crossed = report.families.filter((family) => family.suggest === null && family.why.some((x) => x.includes('跨工位')))
     assert.ok(crossed.length >= 1, '跨工位的族该被标出来：' + JSON.stringify(report.families.map((f) => [f.a.name, f.b.name, f.why])))
+  })
+
+  test('机架构件不属于任何工位：梁和梁搭接要能给出声明建议', () => {
+    // 真板子上卡了很久的一条：193 个族里 0 个能给出建议。
+    //
+    // 原因是 stationOf 只看头一个字——「上方纵梁 内」被当成上工位的件、
+    // 「前门架 上梁」被当成前工位的件，于是「纵梁搭在门架梁上」这条
+    // 再正常不过的焊接关系被判成「A 工位的件戳到 B 工位的件 = 装错位置」。
+    // 41 处纯粹的框架搭接就这么全被否了。
+    //
+    // 判据用件名里的结构词：一根梁不管摆在哪，它都是梁。
+    const board = build({
+      parts: [
+        // 两根横跨整机的梁，名字各带一个方向字，但都是结构件
+        { id: 'r1', label: '上方纵梁 内', shape: 'box', dims: [400, 40, 40], at: [0, 0, 0] },
+        { id: 'r2', label: '上方纵梁 外', shape: 'box', dims: [400, 40, 40], at: [0, 200, 0] },
+        { id: 'g1', label: '前门架 上梁', shape: 'box', dims: [40, 400, 40], at: [0, 0, 20] },
+        { id: 'g2', label: '后门架 上梁', shape: 'box', dims: [40, 400, 40], at: [0, 200, 20] },
+      ],
+      links: [],
+    }).board
+    const report = inspectBoard(board)
+    const frameFam = report.families.find((family) => /纵梁/.test(family.a.name) && /门架/.test(family.b.name))
+    assert.ok(frameFam, '该有「纵梁 × 门架梁」这一族：' + JSON.stringify(report.families.map((f) => [f.a.name, f.b.name])))
+    assert.ok(frameFam.suggest, `梁搭在梁上该给建议，实际被拒：${JSON.stringify(frameFam.why)}`)
+    // 有梁时不限工位；否则这条 batch 一对都配不上，点了「接受」毫无变化
+    assert.equal(frameFam.suggest.sameStation, false, '机架族不能加同工位限制')
   })
 }
 

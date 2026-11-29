@@ -4869,7 +4869,21 @@ window.__ModuleLoader__.load({
                 // 自己配自己要在**这里**挡掉。不能指望后面的「a===b 就丢掉」——
                 // 那会让 matchCount 数错，还会刷出一条「需要两个不同的引用」的假警告。
                 if (pa.id === pb.id) continue
-                if (raw.sameStation === true && stationOf(pa.label) !== stationOf(pb.label)) continue
+                // 「同一工位」只在**两边都判得出工位**时才约束。
+                //
+                // stationOf 对判不出的件名返回 ''（机架梁、以及「A 角轴承座 前」
+                // 这种方位写在名字中间的件）。如果拿 '' 直接去比，它和**任何**
+                // 工位都不相等，于是一边判得出、一边判不出的对子会被全部丢掉：
+                // 一条 batch 明明展开了 4 对，却一对都不生效，只留一句
+                // 「一对都没配上」——而调用方（familiesOf 的 crossStation）
+                // 用的是 `sa && sb && sa !== sb`，同样把 '' 当「不知道」。
+                //
+                // 两处口径必须一致，否则就是「建议说能用、写下去不生效」。
+                if (raw.sameStation === true) {
+                  const sa = stationOf(pa.label)
+                  const sb = stationOf(pb.label)
+                  if (sa && sb && sa !== sb) continue
+                }
                 pairs.push([pa.id, pb.id])
               }
             }
@@ -5510,9 +5524,31 @@ window.__ModuleLoader__.load({
      * 件名就是「上内支臂」「前内支臂」这样加前缀。批量声明里
      * sameStation:true 靠它把「同一工位内部」和「跨工位」分开——
      * 「蜗杆肋焊在门架梁上」这种跨工位的关系不该用同工位的规则去套。
+     *
+     * ⚠ 但**机架构件不属于任何工位**，哪怕名字以「上/前/下/后」开头。
+     *
+     * 这是个很贵的教训。机架的料是按**位置**起名的——「上方纵梁」「前门架 上梁」
+     * 说的是「这根梁在上方 / 在前端」，不是「它属于上工位」。可这台函数只看
+     * 头一个字，于是：
+     *
+     *   上方纵梁 内   X[-150,190]   ← 横跨整台机器的一根梁
+     *   前门架 上梁   Y[-118,118]   ← 横跨整个宽度的一根梁
+     *
+     * 两根都判成「上」和「前」，于是「纵梁搭在门架梁上」这条再正常不过的
+     * **焊接关系**，被当成「A 工位的件戳到 B 工位的件」，推导出「装错位置」。
+     * 实测的后果：193 个族里 **0 个**能给出建议，而其中 41 处只是梁和梁的搭接
+     * ——本该一句话说清的结构关系，被一句误判全否了。
+     *
+     * 判据用「件名里的结构词」，不用几何：stationOf 只拿到一个字符串，
+     * 而几何在这个调用点根本不在手上（它还被 matchesPattern 之类的纯名字
+     * 逻辑用着）。结构词是可靠的那一半信息：一根梁不管摆在哪，它都是梁。
      */
+    const FRAME_WORDS = /纵梁|横梁|门架|端框|肋板|机架|机座|底架|立柱|角铁|方管|搭扣|护罩|顶盖|侧板/
+    
     function stationOf(label) {
       const text = typeof label === 'string' ? label : ''
+      // 机架构件横跨多个工位，它跟谁重叠都是「搭接」，不是「同工位内部」。
+      if (FRAME_WORDS.test(text)) return ''
       for (const prefix of ['上', '前', '下', '后']) {
         if (text.startsWith(prefix)) return prefix
       }
@@ -8115,10 +8151,64 @@ window.__ModuleLoader__.load({
      * 能安全消掉的是**少数几类结构性重叠**，其余该由人去挪零件。
      */
     function familiesOf(issues, byId) {
+      // ⚠ 这里**不能**复用 stationOf。
+      //
+      // 两者要的是相反的东西：
+      //   stationOf  判「是不是同一个工位」。机架梁横跨整台机器，它不属于任何工位
+      //              （见上面 FRAME_WORDS 那段），所以它返回 ''。
+      //   strip      判「哪两件是同一类」。机架的料是按位置起名的——「上方纵梁 内」
+      //              和「下方纵梁 内」是同一根梁的上下两份，「前门架 上梁」和
+      //              「后门架 上梁」也一样。**前缀在这里是要去掉的那部分**。
+      //
+      // 一度让 strip 跟着 stationOf 走，结果机架族全散成了单件族：
+      // 「上方纵梁 内 × 前门架 上梁」「上方纵梁 内 × 后门架 上梁」…… 一共 41 处
+      // 搭接，每一处都因为「只出现 1 次，写成一条规则反而更难读」被拒。
+      // 而它们本来是一条 `*方纵梁 内 × *门架 上梁` 就能说清的事。
       const strip = (label) => {
-        const text = typeof label === 'string' ? label : ''
-        const station = stationOf(text)
-        return station ? text.slice(station.length).trim() || text : text
+        const raw = typeof label === 'string' ? label : ''
+        // 剥掉**方位词**：上/前/下/后、A角/B角/C角/D角。
+        //
+        // 方位既可能在前也可能在后：「上内支臂」是前缀，「A 角肋板 前上」是
+        // 「A角 + 前上」。只剥一层的话，「A 角肋板 前上」和「D 角肋板 后下」
+        // 会落进四个不同的族，每族只有 1 处，然后全被「只出现 1 次」拒掉。
+        //
+        // ⚠ 但这里只剥**方位**，不能顺手把「角」也当成方位剥掉。
+        // 「A 角肋板」里的「角」是零件名的一部分（角上的肋板），剥掉就成了
+        // 「肋板」——而板子上根本没有任何一件叫「肋板」，于是生成的
+        // `*肋板` 一对都配不上，点的「接受」换来一句 warning 和零变化。
+        // 实测就是这么来的：7 条建议，7 条全废。
+        //
+        // 所以方位词表里只有真正的方位字，且**逐字带着空白**去匹配原件名。
+        const HEAD = ['A角', 'B角', 'C角', 'D角', '上', '前', '下', '后']
+        const TAIL = ['前上', '前下', '后上', '后下']
+        let text = raw.trim()
+        // 前：A 角 / 上 / 前 …
+        for (let guard = 0; guard < 4; guard += 1) {
+          const packed = text.replace(/\s+/g, '')
+          const head = HEAD.find((p) => packed.startsWith(p) && packed.length > p.length)
+          if (!head) break
+          let i = 0
+          let eaten = 0
+          while (i < text.length && eaten < head.length) {
+            if (!/\s/.test(text[i])) eaten += 1
+            i += 1
+          }
+          text = text.slice(i).trim()
+        }
+        // 后：前上 / 后下 …（整块一起剥，别把「前」和「上」分别剥两次把字吃掉）
+        for (let guard = 0; guard < 4; guard += 1) {
+          const packed = text.replace(/\s+/g, '')
+          const tail = TAIL.find((p) => packed.endsWith(p) && packed.length > p.length)
+          if (!tail) break
+          let i = text.length - 1
+          let eaten = 0
+          while (i >= 0 && eaten < tail.length) {
+            if (!/\s/.test(text[i])) eaten += 1
+            i -= 1
+          }
+          text = text.slice(0, i + 1).trim()
+        }
+        return text || raw
       }
       /**
        * 「这两个形状装在一起正常吗」。只列真的常见的组合；表外一律不给建议。
@@ -8200,14 +8290,64 @@ window.__ModuleLoader__.load({
           return sa && sb && sa !== sb
         })
         if (crossStation) reasons.push('族里有跨工位的重叠（A 工位的件戳到 B 工位的件），那更像装错位置')
+        // 这一族里有没有机架构件？有的话别加 sameStation。
+        //
+        // 机架梁横跨整台机器，stationOf 对它返回 ''（见那个函数的注释）。
+        // 而同一工位那条限制写的是 `sa !== sb` —— '' 和任何工位都不相等，
+        // 于是只要一边是梁，**每一对都会被过滤掉**：一条 batch 明明展开了 4 对，
+        // 声明却一对都不生效，而 `warnings` 里只留一句「一对都没配上」。
+        //
+        // 实测：机架搭接的 12 条建议全部这么失效——点了「接受」却一点变化都没有，
+        // 比不给建议更糟。梁和梁、梁和肋本来就是**跨工位**焊在一起的，
+        // 这里要的恰恰是「不限工位」。
+        const hasFrame = bucket.issues.some((issue) => issue.parts.some((id) => {
+          const part = byId.get(id)
+          return part && FRAME_WORDS.test(typeof part.label === 'string' ? part.label : '')
+        }))
+        // 生成的模式得**真的能配上件**。
+        //
+        // 建议是一条会被直接写进 links 的规则，而它的两边是从族名拼出来的
+        // `*名字`。族名是 `strip()` 的产物——它为了归族会剥掉方位词，
+        // 剥多了就会造出一个板上不存在的名字（「A 角肋板」→「肋板」）。
+        // 那样生成的规则一条都配不上：用户点了「接受」，得到一句
+        // 「一对都没配上」，穿模一动不动。**给一条不生效的建议，比不给更糟。**
+        //
+        // 所以临出建议前用真的件名验一遍，配不上就不给，并说清楚为什么。
+        //
+        // ⚠ 要按**这一件在这一族里是哪一侧**取名字，不能假定 parts[0] 是 a。
+        // 族键是排序过的（`${first.shape}\u0000${first.name} <= …`），
+        // 和 issue.parts 的先后没有关系；拿错边就会去比一个不相干的件名。
+        const namesFor = (side) => [...new Set(bucket.issues.map((issue) => {
+          const pa = byId.get(issue.parts[0])
+          const pb = byId.get(issue.parts[1])
+          if (!pa || !pb) return ''
+          const left = { shape: pa.shape, name: strip(pa.label) }
+          const right = { shape: pb.shape, name: strip(pb.label) }
+          const useA = `${left.shape}\u0000${left.name}` <= `${right.shape}\u0000${right.name}`
+          const pick = side === 'a' ? (useA ? pa : pb) : (useA ? pb : pa)
+          return typeof pick.label === 'string' ? pick.label : ''
+        }).filter(Boolean))]
+        const patternHits = (pattern, names) => {
+          const re = new RegExp(`^${pattern.split('*').map((chunk) => chunk.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`)
+          return names.filter((name) => re.test(name)).length
+        }
+        const patternA = bucket.a.name.startsWith('*') ? bucket.a.name : `*${bucket.a.name}`
+        const patternB = bucket.b.name.startsWith('*') ? bucket.b.name : `*${bucket.b.name}`
+        if (!reasons.length && (!patternHits(patternA, namesFor('a')) || !patternHits(patternB, namesFor('b')))) {
+          reasons.push(
+            `族名「${bucket.a.name}」「${bucket.b.name}」是从件名里剥出来的，剥完之后配不上任何一件——`
+            + `这条规则写下去不会生效，所以不给`,
+          )
+        }
         const suggest = reasons.length
           ? null
           : {
               batch: true,
-              a: bucket.a.name.startsWith('*') ? bucket.a.name : `*${bucket.a.name}`,
-              b: bucket.b.name.startsWith('*') ? bucket.b.name : `*${bucket.b.name}`,
+              a: patternA,
+              b: patternB,
               kind: 'press',
-              sameStation: true,
+              // 有梁时不限工位；纯工位内的族仍然按同工位限定，别放宽。
+              sameStation: !hasFrame,
             }
         out.push({
           key: bucket.key,
