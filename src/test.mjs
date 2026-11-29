@@ -9647,6 +9647,90 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     const applied = normalize({ ...crossed, links: [{ a: 'a1', b: 'r1', kind: 'weld' }, { a: 'a2', b: 'r2', kind: 'weld' }] })
     assert.equal(inspectBoard(applied.board).counts.clash, 0)
   })
+
+  // ---- 合族：同一设计意图、另一侧按位置起名，不该被切成一堆「只出现 1 次」 -----------
+  //
+  // 真板子上「内支臂 × 门架 上梁/下梁/前撑/后撑」四处 27mm 的支臂↔梁搭接，
+  // 就因为梁按位置起名被切成 4 个单件族，一条建议都给不出。
+  test('按位置起名的梁并成一族：支臂 × 门架 给一条 weld，照做四处全消', () => {
+    const board = build({
+      parts: [
+        { id: 'a1', label: '上内支臂', shape: 'box', dims: [40, 40, 60], at: [0, 0, 40] },
+        { id: 'a2', label: '下内支臂', shape: 'box', dims: [40, 40, 60], at: [0, 200, 40] },
+        { id: 'a3', label: '前内支臂', shape: 'box', dims: [40, 40, 60], at: [0, 400, 40] },
+        { id: 'a4', label: '后内支臂', shape: 'box', dims: [40, 40, 60], at: [0, 600, 40] },
+        { id: 'g1', label: '前门架 上梁', shape: 'box', dims: [40, 40, 40], at: [0, 0, 60] },
+        { id: 'g2', label: '前门架 下梁', shape: 'box', dims: [40, 40, 40], at: [0, 200, 60] },
+        { id: 'g3', label: '前门架 前撑', shape: 'box', dims: [40, 40, 40], at: [0, 400, 60] },
+        { id: 'g4', label: '前门架 后撑', shape: 'box', dims: [40, 40, 40], at: [0, 600, 60] },
+      ],
+      links: [],
+    }).board
+    const report = inspectBoard(board)
+    assert.equal(report.counts.clash, 4, '夹具本身该是 4 处穿模')
+    const family = report.families.find((item) => /内支臂/.test(item.a.name) && /门架/.test(item.b.name))
+    assert.ok(family, '该有「内支臂 × 门架」这一族：' + JSON.stringify(report.families.map((f) => [f.a.name, f.b.name, f.count])))
+    assert.equal(family.count, 4, '四处该并成一族，实际 ' + family.count)
+    assert.ok(family.suggest, `并族之后该给建议，实际被拒：${JSON.stringify(family.why)}`)
+    assert.equal(family.suggest.kind, 'weld')
+    assert.equal(family.suggest.sameStation, false, '梁不属于工位，不能加同工位限制')
+    const applied = normalize({ ...board, links: [{ ...family.suggest }] })
+    assert.equal(inspectBoard(applied.board).counts.clash, 0, '照做之后四处该全消')
+  })
+
+  test('词中间分岔的族名不并：蜗杆座 前 和 蜗杆肋 前 是两种件', () => {
+    const board = build({
+      parts: [
+        { id: 's1', label: '上内轴承座', shape: 'bearing', dims: [90, 20, 30], at: [0, 0, 40] },
+        { id: 's2', label: '下内轴承座', shape: 'bearing', dims: [90, 20, 30], at: [0, 200, 40] },
+        { id: 'w1', label: '前蜗杆座 前', shape: 'box', dims: [40, 40, 60], at: [0, 0, 10] },
+        { id: 'w2', label: '后蜗杆座 前', shape: 'box', dims: [40, 40, 60], at: [0, 200, 10] },
+        { id: 'r1', label: '前蜗杆肋 前', shape: 'box', dims: [40, 40, 60], at: [50, 0, 10] },
+        { id: 'r2', label: '后蜗杆肋 前', shape: 'box', dims: [40, 40, 60], at: [50, 200, 10] },
+      ],
+      links: [],
+    }).board
+    const report = inspectBoard(board)
+    assert.equal(report.counts.clash, 4, '夹具本身该是 4 处穿模')
+    const names = report.families.map((f) => `${f.a.name} × ${f.b.name}`)
+    assert.ok(names.some((n) => /蜗杆座 前/.test(n)), '该有「蜗杆座 前」这一族：' + JSON.stringify(names))
+    assert.ok(names.some((n) => /蜗杆肋 前/.test(n)), '该有「蜗杆肋 前」这一族：' + JSON.stringify(names))
+    assert.ok(!names.some((n) => /^[^×]* × 蜗杆$|蜗杆 × /.test(n) && !/蜗杆[座肋]/.test(n)), `并出了一个假族名：${JSON.stringify(names)}`)
+  })
+
+  test('两根轴交叉着撞上：不是压配，别给 press 建议', () => {
+    const board = build({
+      parts: [
+        { id: 'c1', label: '上刀轴', shape: 'rod', dims: [20, 100], at: [0, 0, 0], rot: [0, 90, 0] },
+        { id: 'c2', label: '下刀轴', shape: 'rod', dims: [20, 100], at: [0, 200, 0], rot: [0, 90, 0] },
+        { id: 'k1', label: '角轴 A', shape: 'rod', dims: [20, 100], at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'k2', label: '角轴 B', shape: 'rod', dims: [20, 100], at: [0, 200, 0], rot: [90, 0, 0] },
+      ],
+      links: [],
+    }).board
+    const family = inspectBoard(board).families.find((item) => item.codes.includes('clash'))
+    assert.equal(family.suggest, null, '两根轴交叉给了建议：' + JSON.stringify(family.suggest))
+    assert.ok(family.why.some((line) => /交叉/.test(line)), family.why.join(' / '))
+  })
+
+  test('搭扣 1 / 搭扣 2 装在同一块板上：并成一族给 bolt/weld，而不是两条「只出现 1 次」', () => {
+    const board = build({
+      parts: [
+        { id: 'plate', label: '右侧板', shape: 'box', dims: [340, 2, 276], at: [20, 139, 0] },
+        { id: 'l1', label: '搭扣 1', shape: 'box', dims: [34, 16, 24], at: [-110, 139, 141] },
+        { id: 'l2', label: '搭扣 2', shape: 'box', dims: [34, 16, 24], at: [150, 139, 141] },
+      ],
+      links: [],
+    }).board
+    const report = inspectBoard(board)
+    assert.equal(report.counts.clash, 2)
+    const family = report.families.find((item) => /搭扣/.test(item.a.name + item.b.name))
+    assert.equal(family.count, 2, '两个搭扣该并成一族')
+    assert.ok(family.suggest, `并族之后该给建议：${JSON.stringify(family.why)}`)
+    assert.equal(family.suggest.a + family.suggest.b, '右侧板搭扣*')
+    const applied = normalize({ ...board, links: [{ ...family.suggest }] })
+    assert.equal(inspectBoard(applied.board).counts.clash, 0)
+  })
 }
 
 // ---- 转速该不该算给这一件：三条判据各管一件事 -------------------------------

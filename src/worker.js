@@ -8336,11 +8336,58 @@ function familiesOf(issues, byId) {
       ? [left, right]
       : [right, left]
     const key = `${first.shape}:${first.name}\u0000${second.shape}:${second.name}`
-    if (!buckets.has(key)) buckets.set(key, { key, a: first, b: second, issues: [] })
-    buckets.get(key).issues.push(issue)
+    if (!buckets.has(key)) buckets.set(key, { key, a: first, b: second, pairs: [] })
+    buckets.get(key).pairs.push({ aId: first.id, bId: second.id, issue })
   }
+
+  // ---- 合族：把「同一设计意图、只是另一侧按位置起名」的细族并成粗族 -------------
+  //
+  // 真板子上「内支臂 × 门架 上梁」「内支臂 × 门架 下梁」「内支臂 × 门架 前撑」
+  // 「内支臂 × 门架 后撑」——四处 27mm 的支臂↔梁搭接，就因为梁按位置起名
+  // 被切成 4 个「只出现 1 次」的族，一条建议都给不出；加上外支臂、搭扣、铰链，
+  // 一共 16 处本该一句话声明掉的焊接/安装关系全被这条规则误杀。
+  //
+  // 并族判据只有一种形状：两侧形状各自相同，一侧的族名**完全一致**，另一侧的
+  // 族名只在**空白边界**之后分岔（「门架 上梁 / 门架 下梁」→「门架」，
+  // 「搭扣 1 / 搭扣 2」→「搭扣」）。「蜗杆座 前 / 蜗杆肋 前」在词中间分岔，不并——
+  // 那是两种件，并成一个「内轴承座 × 蜗杆」的族名是在说假话。
+  const variantCore = (x, y) => {
+    // 公共前缀之后分岔：分岔点的前一个字符是空白（「门架 |上梁」），或者短名就是前缀本身。
+    let head = 0
+    while (head < x.length && head < y.length && x[head] === y[head]) head += 1
+    if (head === x.length || head === y.length || (head > 0 && /\s/.test(x[head - 1]))) {
+      const core = x.slice(0, head).trim()
+      if (core.length >= 2) return core
+    }
+    // 公共后缀之前分岔：后缀的前一个字符是空白（「…| 轴承座」），同理。
+    let tail = 0
+    while (tail < x.length && tail < y.length && x[x.length - 1 - tail] === y[y.length - 1 - tail]) tail += 1
+    if (tail === x.length || tail === y.length || /\s/.test(x[x.length - tail - 1])) {
+      const core = x.slice(x.length - tail).trim()
+      if (core.length >= 2) return core
+    }
+    return ''
+  }
+  const coarse = []
+  for (const fine of buckets.values()) {
+    const hit = coarse.find((cand) => cand.a.shape === fine.a.shape && cand.b.shape === fine.b.shape
+      && ((cand.a.name === fine.a.name && variantCore(cand.b.name, fine.b.name))
+        || (cand.b.name === fine.b.name && variantCore(cand.a.name, fine.a.name)))) || null
+    if (!hit) {
+      coarse.push({ a: { shape: fine.a.shape, name: fine.a.name }, b: { shape: fine.b.shape, name: fine.b.name }, pairs: [...fine.pairs] })
+      continue
+    }
+    if (hit.a.name === fine.a.name) hit.b = { shape: hit.b.shape, name: variantCore(hit.b.name, fine.b.name) }
+    else hit.a = { shape: hit.a.shape, name: variantCore(hit.a.name, fine.a.name) }
+    hit.pairs.push(...fine.pairs)
+  }
+  for (const bucket of coarse) {
+    bucket.key = `${bucket.a.shape}:${bucket.a.name}\u0000${bucket.b.shape}:${bucket.b.name}`
+    bucket.issues = bucket.pairs.map((pair) => pair.issue)
+  }
+
   const out = []
-  for (const bucket of buckets.values()) {
+  for (const bucket of coarse) {
     const depths = bucket.issues.map((issue) => (finiteNumber(issue.depth) ? issue.depth : 0))
     const stations = new Set()
     for (const issue of bucket.issues) {
@@ -8377,10 +8424,12 @@ function familiesOf(issues, byId) {
     // 不是压配，是撞上了——以前照样给一条 press 建议，用户点了「接受」就把一处
     // 真穿模声明成了配合。
     if (reasons.length === 0) {
-      const shafty = SHAFTY.includes(bucket.a.shape) || SHAFTY.includes(bucket.b.shape)
-      // 只管天生同轴的（轮盘、轴承、套）；叉架/角码托的是轴端，本来就不要求同轴。
-      const round = [...ROUND, 'bearing', 'sleeve'].some((shape) => shape === bucket.a.shape || shape === bucket.b.shape)
-      if (shafty && round) {
+      // 只管天生同轴的（轮盘、轴承、套、轴）；叉架/角码托的是轴端，本来就不要求同轴。
+      const shaftSide = SHAFTY.includes(bucket.a.shape) ? 'a' : SHAFTY.includes(bucket.b.shape) ? 'b' : null
+      const other = shaftSide === 'a' ? bucket.b.shape : shaftSide === 'b' ? bucket.a.shape : null
+      // 轴 ⟷ 轴 也在这张表里（销插进空心轴），可两根轴**交叉**着撞上不是压配——
+      // 真板子上「刀轴 × 角轴 A/B/C/D」11mm，以前照样给一条 press 建议。
+      if (shaftSide && [...ROUND, 'bearing', 'sleeve', ...SHAFTY].includes(other)) {
         const offAxis = bucket.issues.some((issue) => {
           const pa = byId.get(issue.parts[0])
           const pb = byId.get(issue.parts[1])
@@ -8394,7 +8443,11 @@ function familiesOf(issues, byId) {
           const discR = Math.min(pa.extent[0], pa.extent[1], pb.extent[0], pb.extent[1]) / 2
           return perp > discR
         })
-        if (offAxis) reasons.push('轴和轮不同轴——重叠不是套装，是撞上了：该挪到同轴再 mount，或者挪开')
+        if (offAxis) {
+          reasons.push(SHAFTY.includes(other)
+            ? '两根轴交叉着撞上了——这是布置冲突，不是配合：得挪开，或者中间加联轴器'
+            : '轴和轮不同轴——重叠不是套装，是撞上了：该挪到同轴再 mount，或者挪开')
+        }
       }
     }
     // 深度门槛：蹭到 1~2mm 是草图误差，几十毫米是真重叠。声明只适合后者——
@@ -8442,18 +8495,11 @@ function familiesOf(issues, byId) {
     //
     // 所以临出建议前用真的件名验一遍，配不上就不给，并说清楚为什么。
     //
-    // ⚠ 要按**这一件在这一族里是哪一侧**取名字，不能假定 parts[0] 是 a。
-    // 族键是排序过的（`${first.shape}\u0000${first.name} <= …`），
-    // 和 issue.parts 的先后没有关系；拿错边就会去比一个不相干的件名。
-    const namesFor = (side) => [...new Set(bucket.issues.map((issue) => {
-      const pa = byId.get(issue.parts[0])
-      const pb = byId.get(issue.parts[1])
-      if (!pa || !pb) return ''
-      const left = { shape: pa.shape, name: strip(pa.label) }
-      const right = { shape: pb.shape, name: strip(pb.label) }
-      const useA = `${left.shape}\u0000${left.name}` <= `${right.shape}\u0000${right.name}`
-      const pick = side === 'a' ? (useA ? pa : pb) : (useA ? pb : pa)
-      return typeof pick.label === 'string' ? pick.label : ''
+    // ⚠ 要按**这一件在这一族里是哪一侧**取名字（细族建好的 aId/bId），不能假定 parts[0] 是 a。
+    // 族键是排序过的，和 issue.parts 的先后没有关系；拿错边就会去比一个不相干的件名。
+    const namesFor = (side) => [...new Set(bucket.pairs.map((pair) => {
+      const pick = byId.get(side === 'a' ? pair.aId : pair.bId)
+      return pick && typeof pick.label === 'string' ? pick.label : ''
     }).filter(Boolean))]
     const patternHits = (pattern, names) => {
       const re = new RegExp(`^${pattern.split('*').map((chunk) => chunk.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`)
