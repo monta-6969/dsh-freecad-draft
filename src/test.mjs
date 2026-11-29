@@ -8088,6 +8088,74 @@ test('轴长：加长到够得着就不报了', () => {
   assert.equal(report.issues.filter((item) => item.code === 'reach').length, 0)
 })
 
+test('轴长：照着提示里的数字加长，问题就该消失——数字是解出来的，不是估的', () => {
+  // 回归：提示以前写 `centerGap + half`（轴心→孔心 320 + 半长 230 = 550）。
+  // 两个数的基准不同，加起来没有几何意义：照着改，轴端到 150+275=425，孔心 470，
+  // 还差 45mm，检查器原样再报一遍——用户照做一次没修好，就会以为提示是错的。
+  const result = wallSpec(460)
+  const issue = inspectBoard(result.board).issues.find((item) => item.code === 'reach')
+  assert.ok(issue, '460 的轴够不到第二块支板，却没报 reach')
+  const longer = Number(issue.hint.match(/加长到至少 (\d+(?:\.\d+)?)mm/)?.[1])
+  assert.ok(Number.isFinite(longer), `提示里没有可照做的数字：${issue.hint}`)
+  // 照做 → 消失
+  assert.equal(inspectBoard(wallSpec(longer).board).issues.filter((item) => item.code === 'reach').length, 0,
+    `加长到提示说的 ${longer} 还在报 reach`)
+  // 再短 2mm 又不够——说明这个数是紧的，不是「多加一倍保险」
+  assert.ok(inspectBoard(wallSpec(longer - 2).board).issues.some((item) => item.code === 'reach'),
+    `比提示少 2mm（${longer - 2}）居然也够，提示的数字偏大`)
+  // 旧算式的数照做 → 还在报。钉住回归本身。
+  const shaft = result.board.parts.find((p) => p.id === 'shaft')
+  const hole = holesOf(result.board.parts.find((p) => p.id === 'wall2'))[0]
+  const centerGap = Math.hypot(shaft.at[0] - hole.c[0], shaft.at[1] - hole.c[1], shaft.at[2] - hole.c[2])
+  const oldFormula = Math.round((centerGap + shaft.extent[2] / 2) * 10) / 10
+  assert.ok(inspectBoard(wallSpec(oldFormula).board).issues.some((item) => item.code === 'reach'),
+    `旧算式 centerGap+half = ${oldFormula} 居然够得到，这个夹具钉不住回归`)
+})
+
+test('轴长：提示里的「挪」也能照做——少挪 2mm 就不够', () => {
+  const issue = inspectBoard(wallSpec(460).board).issues.find((item) => item.code === 'reach')
+  const shift = Number(issue.hint.match(/挪 (\d+(?:\.\d+)?)mm/)?.[1])
+  assert.ok(Number.isFinite(shift), `提示里没说挪多少：${issue.hint}`)
+  // wall2 原本落在 base/top 的 [160, 0]；朝轴挪 shift 就是 160 − shift
+  const moved = (dx) => normalize({
+    parts: [
+      { id: 'base', shape: 'plate', dims: [620, 320, 12] },
+      { id: 'wall1', shape: 'plate', dims: [220, 200, 12], rot: [0, 90, 0], place: { on: 'base/top', at: [-160, 0], mine: 'right' }, features: [{ kind: 'bore', dia: 22, at: [0, 0] }] },
+      { id: 'wall2', shape: 'plate', dims: [220, 200, 12], rot: [0, 90, 0], place: { on: 'base/top', at: [160 - dx, 0], mine: 'right' }, features: [{ kind: 'bore', dia: 22, at: [0, 0] }] },
+      { id: 'shaft', shape: 'rod', dims: [20, 460], mount: { on: 'wall1' } },
+    ],
+  })
+  assert.equal(inspectBoard(moved(shift).board).issues.filter((item) => item.code === 'reach').length, 0,
+    `按提示挪 ${shift}mm 还在报 reach`)
+  assert.ok(inspectBoard(moved(shift - 2).board).issues.some((item) => item.code === 'reach'),
+    `只挪 ${shift - 2}mm 居然也够，提示的数字偏大`)
+})
+
+test('轴长：孔在轴的另一头也是「加长」——轴以 at 为中心，两头各伸一半', () => {
+  // 回归：曾经按「孔在 +端 外 / −端 外」分成两种建议，−端 外说「加长这一头没用」。
+  // 可 dims[1] 是全长，加长两头同时伸，孔在哪一头都够得到。
+  const result = normalize({
+    parts: [
+      { id: 'wall', shape: 'plate', dims: [200, 200, 12], rot: [0, 90, 0], at: [-200, 0, 0], features: [{ kind: 'bore', dia: 22, at: [0, 0] }] },
+      { id: 'shaft', shape: 'cylinder', dims: [20, 100], at: [0, 0, 0], rot: [0, 90, 0] },
+    ],
+  })
+  assert.equal(result.ok, true, JSON.stringify(result.error))
+  const issue = inspectBoard(result.board).issues.find((item) => item.code === 'reach')
+  assert.ok(issue, '孔在 −X 侧 200 处、轴只有 ±50，却没报 reach')
+  assert.doesNotMatch(issue.hint, /反向|没用/, `把「加长」说成没用：${issue.hint}`)
+  const longer = Number(issue.hint.match(/加长到至少 (\d+(?:\.\d+)?)mm/)?.[1])
+  assert.ok(Number.isFinite(longer), `提示里没有可照做的数字：${issue.hint}`)
+  const fixed = normalize({
+    parts: [
+      { id: 'wall', shape: 'plate', dims: [200, 200, 12], rot: [0, 90, 0], at: [-200, 0, 0], features: [{ kind: 'bore', dia: 22, at: [0, 0] }] },
+      { id: 'shaft', shape: 'cylinder', dims: [20, longer], at: [0, 0, 0], rot: [0, 90, 0] },
+    ],
+  })
+  assert.equal(inspectBoard(fixed.board).issues.filter((item) => item.code === 'reach').length, 0,
+    `照着加长到 ${longer} 还在报 reach`)
+})
+
 test('轴长：孔和轴不同轴时不报（那是巧合，不是本来要穿轴）', () => {
   // 板子边上随手开的一个孔，轴从它旁边过去——不该被当成「轴没伸进去」。
   const result = normalize({

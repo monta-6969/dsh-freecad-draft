@@ -7597,10 +7597,12 @@ function inspectBoard(board, options) {
         // 必须真的同轴：偏心超过孔半径就说明这个孔不是给这根轴的。
         if (perp > hole.radius) continue
         // 轴的轴向要和孔的轴向平行，否则「同轴」是巧合。
-        if (Math.abs(dot3(axis, hole.axis)) < 0.995) continue
+        const parallel = dot3(axis, hole.axis)
+        if (Math.abs(parallel) < 0.995) continue
         // 环状件（卡簧/挡圈）的孔是环心，不是通道——见 holesOf 里的 ring 标记。
         if (hole.ring) continue
-        // 孔心落在轴的哪一头、差多少。
+        // `reach` = 最近的轴端到孔心的三维距离，只给**消息**用。能走到这里说明
+        // 偏心 ≤ 孔半径，所以它基本就是「沿轴还差多少」（真板子：23mm）。
         const reach = ends.reduce((best, end) => Math.min(best, distance(end, hole.c)), Infinity)
         const centerGap = distance(part.at, hole.c)
         // 轴心已经越过孔 = 够得到；否则看最近的轴端离孔心还有多远。
@@ -7609,12 +7611,29 @@ function inspectBoard(board, options) {
         if (covered) continue
         // 孔在轴的延长线上，但轴够不到它。
         if (centerGap <= half) continue // 孔心在轴身范围内，那是够的
+        // ---- 建议的长度：把 `covered` 这个不等式反过来解 -------------------------
+        //
+        // `spanEnds` 两项是 `A ∓ half·parallel`（A = 轴心→孔心 在孔轴上的投影），
+        // 所以 `covered` ⇔ |A| ≤ half·|parallel|。半长的下限就是 `need`，
+        // 换到 dims[1] 是 `2 × need`，留 1mm 余量别正好卡在孔口。
+        //
+        // 以前写的是 `centerGap + half`：中心距（轴心→孔心，155.5）加半长（132.5）= 288。
+        // 两者的基准一个是「轴心到孔心」、一个是「轴心到轴端」，加起来没有几何意义。
+        // 真板子上照着改：轴端到 62.5+144=206.5，孔心 218，还差 11.5mm，检查器原样再报一遍。
+        //
+        // 轴以 `at` 为中心，加长是**两头各伸一半**：孔在 +端 外还是 −端 外，加长都够得到，
+        // 不按正反两侧给不同建议。只想伸一头的话，用 `move` 把 `at` 朝孔挪。
+        const need = Math.abs(dot3([part.at[0] - hole.c[0], part.at[1] - hole.c[1], part.at[2] - hole.c[2]], hole.axis)) / Math.abs(parallel)
+        const longer = Math.ceil(2 * need + 1)
+        // 挪多少：任一方沿轴向朝对方挪 `shift`，孔心就落进轴端 1mm。
+        const shift = Math.ceil(need - half + 1)
         issues.push({
           code: 'reach',
           level: 'error',
           parts: [part.id, other.id],
-          message: `${labelOf(other)} 的孔 ⌀${round2(hole.radius * 2)} 对着 ${labelOf(part)}，但轴只到 ${round2(reach)}mm 外，没伸进去`,
-          hint: `把 ${part.id} 的 dims[1] 加长到至少 ${Math.round((centerGap + half) * 10) / 10}mm（现在是 ${round2(part.dims[1])}），或者把 ${other.id} 挪近 ${Math.round(reach)}mm`,
+          message: `${labelOf(other)} 的孔 ⌀${round2(hole.radius * 2)} 对着 ${labelOf(part)}，但轴端离孔心还有 ${round2(reach)}mm，没伸进去`,
+          hint: `把 ${part.id} 的 dims[1] 加长到至少 ${longer}mm（现在是 ${round2(part.dims[1])}），或者把 ${other.id} 沿轴向朝 ${part.id} 挪 ${shift}mm`
+            + `——轴以 at 为中心，加长是两头各伸一半；只想伸一头就改 ${part.id} 的 at`,
         })
       }
     }
