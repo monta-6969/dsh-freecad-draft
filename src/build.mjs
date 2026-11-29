@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url'
 const here = path.dirname(fileURLToPath(import.meta.url))
 const corePath = path.join(here, 'core.js')
 const codecPath = path.join(here, 'meshcodec.js')
+const designPath = path.join(here, 'design.js')
 const clientPath = path.join(here, 'client.js')
 const workerPath = path.join(here, 'worker.js')
 
@@ -51,7 +52,29 @@ function buildClient(core) {
   // 放在 core **之前**——core 里的 normalize 会调用 decodeMesh，函数声明会提升，
   // 但 const 不会，顺序摆在前面就不用去想提升的细节了。
   const codec = plain(readFileSync(codecPath, 'utf8'))
-  return client.slice(0, start + START.length) + '\n' + indent(codec, '    ') + '\n' + indent(plain(core), '    ') + '\n' + client.slice(end)
+  // design.js 必须**在 core 之前**注入，而且和 codec 一样按下标顺序来。
+  //
+  // 这一条踩过一次，症状很难看出来：core.js 顶部 `import { normalizeDesign } from './design.js'`
+  // 被 plain() 剥掉了（浏览器里没有模块系统），而 design.js 没被注入，于是
+  // `normalize()` 在浏览器里调用一个未定义的 `normalizeDesign` —— 画板预览
+  // 落到 catch 分支，显示成「这个文件不是一块 freecad 草稿」。
+  // **node 侧全绿**，因为 node 走的是真 import。
+  //
+  // 浏览器里三个文件是**同一个作用域**（同一个 <script>），所以函数声明会提升，
+  // 但 design.js 里的顶层 `const`（DESIGN_SCHEMA / DELIVERY_LEVELS…）不会——
+  // 顺序必须排在 core 前面，和 codec 同一个理由。
+  const design = plain(readFileSync(designPath, 'utf8'))
+  return (
+    client.slice(0, start + START.length)
+    + '\n'
+    + indent(codec, '    ')
+    + '\n'
+    + indent(design, '    ')
+    + '\n'
+    + indent(plain(core), '    ')
+    + '\n'
+    + client.slice(end)
+  )
 }
 
 /** 渲染 Worker 的入口：投影 + 绘制 + 命中测试，主线程只发消息。 */
@@ -234,6 +257,7 @@ function buildWorker(core) {
   return `/* 由 node build.mjs 生成，不要手改：投影 + 绘制全在 Worker 里跑，主线程只发消息。 */
 'use strict'
 ${plain(readFileSync(codecPath, 'utf8'))}
+${plain(readFileSync(designPath, 'utf8'))}
 ${plain(core)}
 
 ${WORKER_ENTRY}`

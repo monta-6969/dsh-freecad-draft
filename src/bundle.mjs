@@ -95,10 +95,51 @@ const EXPORTS = `\nexport { ${[...exported].sort().join(', ')} }\n`
   const seen = new Map()
   for (const name of SOURCES) {
     const source = plain(readFileSync(path.join(here, name), 'utf8').replace(/\r\n/g, '\n'))
-    for (const match of source.matchAll(/^(?:async )?(?:function|const|let|class) ([A-Za-z_$][\w$]*)/gm)) {
+    for (const match of source.matchAll(/^(?:async )?(?:export )?(?:function|const|let|class) ([A-Za-z_$][\w$]*)/gm)) {
       const key = match[1]
       if (seen.has(key) && seen.get(key) !== name) {
         console.error(`合并冲突：「${key}」在 ${seen.get(key)} 和 ${name} 里都定义了。给其中一个加文件名前缀。`)
+        process.exit(1)
+      }
+      seen.set(key, name)
+    }
+  }
+}
+
+/**
+ * **跨 bundle 边界的重名检查。**
+ *
+ * 上面那段只管 meshcodec 内部（meshio + glb）。但 build.mjs 把
+ * meshcodec + design.js + core.js 拼进**同一个作用域**（client.js / worker.js
+ * 都是普通脚本，没有模块边界），跨这三份的重名一样会出事——
+ * 而且**不会报错**：两个同名函数声明并存时后者静默覆盖前者。
+ *
+ * 真实踩到的三个：
+ *   normalize3   glb.js  + core.js   网格法线归一化被几何向量归一化顶掉
+ *   cross3       glb.js  + core.js
+ *   dimsText     design.js + core.js
+ * 前两个是历史遗留（node 侧各在各的模块里，合法），第三个是新增 design.js 时带进去的。
+ * 三个的症状都属于「偶发、只在某些形状/某些提示语上」，非常难查——所以在这里拦住。
+ */
+{
+  const files = [...SOURCES, 'design.js', 'core.js']
+  const seen = new Map()
+  for (const name of files) {
+    let source = ''
+    try {
+      source = plain(readFileSync(path.join(here, name), 'utf8').replace(/\r\n/g, '\n'))
+    } catch {
+      continue
+    }
+    for (const match of source.matchAll(/^(?:async )?(?:export )?(?:function|const|let|class) ([A-Za-z_$][\w$]*)/gm)) {
+      const key = match[1]
+      const owner = seen.get(key)
+      if (owner && owner !== name) {
+        console.error(
+          `跨文件重名：「${key}」在 ${owner} 和 ${name} 里都定义了。\n`
+          + '这两份会被 build.mjs 拼进同一个作用域，同名声明不报错但会静默覆盖。'
+          + '给其中一个加文件名前缀（如 glbNormalize3 / designDimsText）。',
+        )
         process.exit(1)
       }
       seen.set(key, name)

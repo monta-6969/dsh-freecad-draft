@@ -94,7 +94,7 @@ function cleanText(value) {
   return value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim()
 }
 
-function cross3(ax, ay, az, bx, by, bz) {
+function glbCross3(ax, ay, az, bx, by, bz) {
   return [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx]
 }
 
@@ -103,8 +103,17 @@ function cross3(ax, ay, az, bx, by, bz) {
  *
  * 退化法线不能留成 [0,0,0]：下游按法线判朝向、算光照，
  * 零向量会让「面朝哪边」变成随机数。+Z 是约定，不是计算结果。
+ *
+ * ⚠ 名字必须避开 `normalize3`：core.js 里也有一个同名函数，而 build.mjs
+ * 把 meshcodec 和 core 拼进**同一个作用域**（worker.js / client.js 都是普通脚本，
+ * 中间没有模块边界）。两个同名函数声明并存**不会报错**，后一个静默覆盖前一个——
+ * 于是网格法线归一化和几何向量归一化互相顶掉，症状是「法线偶发错误，
+ * 只在某些形状上看得出」，这种 bug 极难定位。
+ *
+ * 这是合并遗留：node 侧一个走 meshcodec、一个走 core，各在自己的模块里，本来合法。
+ * 加前缀，和 meshioViewOf / glbViewOf 同一套约定。
  */
-function normalize3(x, y, z) {
+function glbNormalize3(x, y, z) {
   const length = Math.hypot(x, y, z)
   if (!(length > 0) || !Number.isFinite(length)) return [0, 0, 1]
   return [x / length, y / length, z / length]
@@ -430,7 +439,7 @@ function cofactor3(m) {
 }
 
 function transformNormal(cofactor, x, y, z) {
-  return normalize3(
+  return glbNormalize3(
     cofactor[0] * x + cofactor[1] * y + cofactor[2] * z,
     cofactor[3] * x + cofactor[4] * y + cofactor[5] * z,
     cofactor[6] * x + cofactor[7] * y + cofactor[8] * z,
@@ -563,14 +572,14 @@ function faceNormalAt(verts, i0, i1, i2, normals) {
       const sx = n0[0] + n1[0] + n2[0]
       const sy = n0[1] + n1[1] + n2[1]
       const sz = n0[2] + n1[2] + n2[2]
-      if (Math.hypot(sx, sy, sz) > 1e-12) return normalize3(sx, sy, sz)
+      if (Math.hypot(sx, sy, sz) > 1e-12) return glbNormalize3(sx, sy, sz)
     }
   }
   const a = verts[i0]
   const b = verts[i1]
   const c = verts[i2]
-  const normal = cross3(b[0] - a[0], b[1] - a[1], b[2] - a[2], c[0] - a[0], c[1] - a[1], c[2] - a[2])
-  return normalize3(normal[0], normal[1], normal[2])
+  const normal = glbCross3(b[0] - a[0], b[1] - a[1], b[2] - a[2], c[0] - a[0], c[1] - a[1], c[2] - a[2])
+  return glbNormalize3(normal[0], normal[1], normal[2])
 }
 
 // ---------------------------------------------------------------------------

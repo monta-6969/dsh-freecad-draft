@@ -15,6 +15,7 @@
  */
 import { sniffMeshFormat, decodeStl, decodeObj } from './meshcodec.js'
 import { decodeGlb, decode3mf, decodePly } from './meshcodec.js'
+import { mergeDesign, normalizeDesign, emptyDesign } from './design.js'
 
 /**
  * 草稿板的几何内核：归一化 → 网格 → 特征边 → 正交投影 → 可绘制列表。
@@ -948,6 +949,15 @@ function round2(value) {
   return Math.round(value * 100) / 100
 }
 
+/**
+ * 三位小数。导程 / 螺距用得上：常见值是 5、4、2.5，但也有 1.25、0.8 这种，
+ * 两位小数会把 1.25 留成 1.25（没问题），却把 0.755 抹成 0.76——
+ * 而丝杠上 0.005mm 的差别在「转 200 圈走多远」里就是 1mm。
+ */
+function round3(value) {
+  return Math.round(value * 1000) / 1000
+}
+
 /** 连杆两端销孔直径：给了 bore 特征就用它，否则按杆宽估。 */
 function linkPin(dims, features) {
   const bore = (features || []).find((feature) => feature.kind === 'bore')
@@ -1334,6 +1344,24 @@ export function normalize(input, options) {
     if (finiteNumber(raw.starts) && raw.starts >= 1) starts = clamp(Math.round(raw.starts), 1, 8)
     let slots = 4
     if (finiteNumber(raw.slots) && raw.slots >= 3) slots = clamp(Math.round(raw.slots), 3, 12)
+
+    // ---- 导程与螺距（丝杠 / 蜗杆）--------------------------------------------
+    //
+    // 为什么这一条必须有：量测要回答「电机转两圈、滑台走多远」，那个换算的
+    // 唯一依据就是导程。上一版板上**根本没有这个字段**，于是这类问题永远
+    // 只能是「丝杠在转」——量不出位移，只好让模型自己编一个数。
+    //
+    // 两种合法写法：
+    //   lead    导程（毫米/转），最直接，优先
+    //   pitch   螺距 × starts（多头丝杠就是「螺距 × 头数」），也算得出来
+    // 只给 pitch 时按 starts 换算成 lead；两者都没给时**不补默认值**
+    // （补一个假导程会把量测结论带偏，宁可在量测时说「缺导程」）。
+    let pitch = 0
+    if (finiteNumber(raw.pitch) && raw.pitch > 0) pitch = round3(raw.pitch)
+    else if (finiteNumber(raw.lead) && raw.lead > 0 && starts > 0) pitch = round3(raw.lead / starts)
+    let lead = 0
+    if (finiteNumber(raw.lead) && raw.lead > 0) lead = round3(raw.lead)
+    else if (pitch > 0) lead = round3(pitch * starts)
 
     // 螺旋角（斜齿/人字齿）：0 < 角 < 45°，缺省按形状给一个好看的。
     let helix = 0
@@ -1901,6 +1929,10 @@ export function normalize(input, options) {
       teeth,
       starts,
       slots,
+      // 导程 / 螺距：只有丝杠和蜗杆才有意义，其它形状存 0 就当作没有。
+      // 量测（measure.js）靠它把「转多少圈」换算成「走多远」。
+      lead: shape === 'screw' || shape === 'worm' ? lead : undefined,
+      pitch: (shape === 'screw' || shape === 'worm') && pitch > 0 ? pitch : undefined,
       helix,
       at,
       rot: readTriple(raw.rot) || [0, 0, 0],
@@ -2571,6 +2603,15 @@ export function normalize(input, options) {
   }
 
   const level = levelOf(parts, links)
+  // ---- 设计状态 -------------------------------------------------------------
+  //
+  // `normalize` 拿到的是**已经合并好的 spec**（applyEdits 那边把 design 按 id
+  // merge 过了），所以这里只做定稿归一化，不再 merge。
+  //
+  // 为什么放在 normalize 里而不是工具层：worker/client 那条链路（以及测试）
+  // 也走 normalize，设计状态要是只在工具层拼，从 client 回读的板就会缺一块，
+  // 而「重开还能继续」正是靠它。
+  const designResult = normalizeDesign(input.design !== undefined ? input.design : {})
   // 批量声明原样留着（连同这一版命中了多少对）。
   //
   // 为什么必须留：展开出来的 link 已经落进 board.links，但**规则本身**才是
@@ -2595,8 +2636,17 @@ export function normalize(input, options) {
     links,
     // 没有批量规则就不写这个字段：老板子读回来/写回去不该凭空多一行。
     batches: batches.length ? batches : undefined,
+    // 设计状态：用户要什么、已认可什么、还欠什么、有什么证据。
+    //
+    // 存在 `design` 这个**可选**区里（见 design.js）：老 .draftboard 没有它也照样打开，
+    // parts / links / params 和原来的编辑、导入、导出入口一个字都不变。
+    // 这里不收 normalize 的 warnings——design 的告警在工具层单列，
+    // 混进纯几何告警里会让人以为「形状算错了」。
+    design: designResult.design,
     warnings,
   }
+
+  if (designResult.warnings.length) board.designWarnings = designResult.warnings
 
   const view = typeof input.view === 'string' && Object.prototype.hasOwnProperty.call(VIEWS, input.view) ? input.view : 'iso'
   if (input.view !== undefined && view !== input.view) warnings.push(`view 只能是 ${Object.keys(VIEWS).join('/')}，已用 iso`)
@@ -2732,6 +2782,8 @@ export function applyEdits(previous, request) {
     params: {},
     parts: [],
     links: [],
+    // 设计状态：**跨版本累积**，不是每版重述。
+    design: emptyDesign(),
   }
   if (!reset && previous && Array.isArray(previous.parts)) {
     base.title = typeof previous.title === 'string' ? previous.title : ''
@@ -2768,6 +2820,8 @@ export function applyEdits(previous, request) {
       return part
     })
     base.links = Array.isArray(previous.links) ? cloneJson(previous.links) : []
+    // 设计状态跟着板子走。**不在这里清坐标**——它本来就不存坐标（见 design.js）。
+    base.design = previous.design && typeof previous.design === 'object' ? cloneJson(previous.design) : emptyDesign()
   }
 
   if (typeof input.title === 'string') base.title = input.title
@@ -2904,6 +2958,27 @@ export function applyEdits(previous, request) {
 
   if (reset) base.links = Array.isArray(input.links) ? base.links : []
 
+  // ---- 设计状态：merge，不是替换 -------------------------------------------
+  //
+  // 这一条决定「关闭重开还能继续」能不能成立。语义和 params 一样：
+  //   · 只改提到的字段，没提到的接着上一版
+  //   · decisions 里 approved 的条目**只能显式撤销**（漏写 = 保留）
+  //   · obligations / evidence 靠 id 累积，不会因为这一轮没提就丢
+  //
+  // 反过来做的代价很具体：用户说「这个布局可以」之后，模型下一轮只 patch 了一个
+  // 零件尺寸、没复述 design，整份认可就被清空了——那正是「保留这个，只改这里」失效的地方。
+  if (input.design !== undefined && input.design !== null) {
+    const merged = mergeDesign(base.design, input.design)
+    if (!merged.ok) return merged
+    base.design = merged.design
+    for (const warning of merged.warnings) warnings.push(warning)
+  }
+  // reset:true 是**换方案**，设计状态跟着重来；但要留一条醒目的告警。
+  if (reset && input.design === undefined) {
+    warnings.push('reset:true 换方案，上一版的设计状态（含已认可的决定）已清空')
+    base.design = emptyDesign()
+  }
+
   return { ok: true, spec: base, warnings }
 }
 
@@ -2911,7 +2986,13 @@ export function applyEdits(previous, request) {
 // 端口坐标
 // ---------------------------------------------------------------------------
 
-function rotationMatrix(rot) {
+/**
+ * 欧拉角（度，XYZ 内旋）→ 3×3 旋转矩阵。
+ *
+ * 导出给 measure.js 用：量测要在「已经解好的构型」上推姿态，
+ * 而推姿态必须和 normalize 用**同一个**旋转约定。另写一份就迟早两边不一样。
+ */
+export function rotationMatrix(rot) {
   const rx = (rot[0] || 0) * DEG
   const ry = (rot[1] || 0) * DEG
   const rz = (rot[2] || 0) * DEG
@@ -9606,6 +9687,43 @@ export function simulate(board, options) {
       }
     }
   }
+  // ---- 没有动力源：**不许编一个转速出来** --------------------------------
+  //
+  // 这一条是实测抓出来的，也是「凭空编数」最典型的一处：
+  // 一块只有底座 + 两个方柱的板子（用户要求「滑台往返 20mm」），
+  // simulate 报 `motor: null`，同时报出 `rpm: 2380.3`。
+  //
+  // 原因很直接：`motorOf` 没认出动力源，`motor` 是 null，可下面那段
+  // 仍然拿默认 `motorRpm=3000` 建电机模型、跑完欧拉积分，最后把稳态转速
+  // 当成「这台机器转多快」报出来。**它一点依据都没有。**
+  //
+  // 用户对这件事的原话是准则级的：「没有 spin 就什么都不算——不能凭空编一个转速出来。」
+  //
+  // 所以这里提前返回一个**如实为空**的结果：有 `motor: null`、转速为 null、
+  // 并在 `why` 里说清楚缺什么。下游（simulateText / digestText / 调度器）
+  // 都按「没有读数」处理，而不是显示一个像结论的数。
+  if (!motor) {
+    return {
+      ok: true,
+      motor: null,
+      why: '板上没有可识别的动力源：没有写 spin 的主动件，也没有名字像电机/马达/伺服的件',
+      model: null,
+      result: { rpm: null, targetRpm: null, settleSeed: null, stalled: false },
+      speeds: [],
+      slides: [],
+      lockers: [],
+      unreached: parts.filter((part) => SPIN_SHAPES.includes(part.shape)).map((part) => part.id),
+      suspects: edges.suspects || [],
+      edges: edges.map((edge) => ({
+        from: edge.from,
+        to: edge.to,
+        kind: edge.kind,
+        ratio: round2(edge.ratio),
+        confidence: edge.confidence,
+      })),
+    }
+  }
+
   // ---- 等效惯量与阻力矩 ---------------------------------------------------
   let inertia = 0
   const unreached = []
@@ -9833,6 +9951,10 @@ function bottleneckTorque(ratioTo, byId) {
  */
 export function simulateText(sim) {
   if (!sim || !sim.ok) return ''
+  // 没有动力源就是**没有读数**，不是「0 rpm」。这句话以前会印成「稳态 nullrpm」，
+  // 更早（在没认出电机时）印的是一个凭空算出来的 2380.3rpm。两种都不行：
+  // 一种看着像坏了，一种看着像结论。
+  if (!sim.motor) return sim.why || '没有动力源，没有可算的转速'
   const bits = []
   if (sim.motor) bits.push(`源 ${sim.motor.label} ${sim.motor.rpm}rpm`)
   bits.push(`稳态 ${sim.result.rpm}rpm`)

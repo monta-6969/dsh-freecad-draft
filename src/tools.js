@@ -52,6 +52,9 @@ import {
   summarize,
 } from './core.js'
 import { exportBoard, EXPORT_KEYS, EXPORT_FORMATS } from './export.js'
+import { DELIVERY_KEYS, DELIVERY_LEVELS, TASK_KEYS, TASK_KINDS, RELATION_KEY_LIST, invariantsFor } from './design.js'
+import { measureText, probeLoad, probeLocate, probeMotion } from './measure.js'
+import { nextStep, nextStepText, completionOf } from './workflow.js'
 
 export const name = 'draft-tools'
 // 只硬依赖 tools。subagents 用 ctx.get 按需取：没有它照样画草稿，只是没法把子代理
@@ -338,6 +341,72 @@ function hashOf(buffer) {
   return createHash('sha256').update(buffer).digest('hex')
 }
 
+/**
+ * 两版板子的差异：哪些件动了、改了尺寸、加进来、删掉了。
+ *
+ * 为什么这件事必须由程序做：用户说「保留这个，只改这里」之后，
+ * 他要看的是**实际改了什么**，不是模型复述它改了什么。
+ * 两边的说法不一致时，以这里为准。
+ */
+function diffBoards(before, after) {
+  const beforeParts = new Map((Array.isArray(before && before.parts) ? before.parts : []).map((part) => [part.id, part]))
+  const afterParts = new Map((Array.isArray(after && after.parts) ? after.parts : []).map((part) => [part.id, part]))
+  const out = []
+  const round = (value) => Math.round(value * 100) / 100
+  const vecText = (at) => `(${(Array.isArray(at) ? at : [0, 0, 0]).map((v) => round(v)).join(',')})`
+
+  for (const [id, part] of afterParts) {
+    const was = beforeParts.get(id)
+    if (!was) {
+      out.push({ id, kind: 'added', text: `新增 ${id}${part.label ? `（${part.label}）` : ''}` })
+      continue
+    }
+    const moved = Math.hypot(
+      (part.at?.[0] || 0) - (was.at?.[0] || 0),
+      (part.at?.[1] || 0) - (was.at?.[1] || 0),
+      (part.at?.[2] || 0) - (was.at?.[2] || 0),
+    )
+    if (moved > 0.01) {
+      out.push({
+        id,
+        kind: 'moved',
+        distance: round(moved),
+        from: was.at,
+        to: part.at,
+        text: `${id}${part.label ? `（${part.label}）` : ''} 挪了 ${round(moved)} mm：${vecText(was.at)} → ${vecText(part.at)}`,
+      })
+    }
+    const wasDims = JSON.stringify(was.dims || [])
+    const nowDims = JSON.stringify(part.dims || [])
+    if (wasDims !== nowDims) {
+      out.push({
+        id,
+        kind: 'resized',
+        text: `${id}${part.label ? `（${part.label}）` : ''} 尺寸 ${JSON.stringify(was.dims)} → ${JSON.stringify(part.dims)}`,
+      })
+    }
+    if (was.shape !== part.shape) {
+      out.push({ id, kind: 'reshaped', text: `${id} 形状 ${was.shape} → ${part.shape}` })
+    }
+  }
+  for (const [id, part] of beforeParts) {
+    if (afterParts.has(id)) continue
+    out.push({ id, kind: 'removed', text: `删掉 ${id}${part.label ? `（${part.label}）` : ''}` })
+  }
+  // 关系的变化也要报：拆掉一条 links 和删掉一件一样，会让下游证据失效。
+  const linkKey = (link) => `${link.a}|${link.b}|${link.kind || ''}`
+  const beforeLinks = new Set((Array.isArray(before && before.links) ? before.links : []).map(linkKey))
+  const afterLinks = new Set((Array.isArray(after && after.links) ? after.links : []).map(linkKey))
+  for (const key of afterLinks) {
+    if (!beforeLinks.has(key)) out.push({ id: key, kind: 'link-added', text: `加关系 ${key.replace(/\|/g, ' ')}` })
+  }
+  for (const key of beforeLinks) {
+    if (!afterLinks.has(key)) out.push({ id: key, kind: 'link-removed', text: `拆关系 ${key.replace(/\|/g, ' ')}` })
+  }
+  return out
+}
+
+
 function errorValue(error) {
   return { ok: false, error }
 }
@@ -610,6 +679,201 @@ const SEAT_SCHEMA = {
   required: ['on'],
 }
 
+/**
+ * 设计状态的 schema。
+ *
+ * 这一份是**公开接口**：模型照着它写，程序照着它验。六个区各自回答一个问题——
+ *
+ *   requirements  要做什么（作用对象、输入、观测体、工况、交付等级、来源）
+ *   modules/ports 分了几块、接口在哪、谁来对接
+ *   relations     机械关系的语义（几何定位 ≠ 自由度 ≠ 运动转换 ≠ 刚性 ≠ 支承）
+ *   decisions     认可了什么、锁住什么
+ *   obligations   当前交付等级还欠什么
+ *   evidence      凭什么说它做到了
+ *
+ * 为什么不塞进 prompt：这些东西要**跨轮累积、跨会话恢复**。写进提示词的部分
+ * 会随对话变长而被挤掉、换模型就丢、断点续作要重讲一遍——那正是上一版最大的问题。
+ */
+const DESIGN_SCHEMA = {
+  type: 'object',
+  description:
+    '设计状态：用户要什么、已认可什么、还欠什么、有什么证据。'
+    + '**跨版本累积**（漏写的字段接着上一版），所以每轮只写这一轮变了的那几条。'
+    + '它不存坐标——坐标由约束算。',
+  properties: {
+    requirements: {
+      type: 'object',
+      description: '要做什么。这几条是「下一步」的判据来源：没登记意图，程序只能从板上反推，就会漏掉「根本没建出来的机构」。',
+      properties: {
+        task: { type: 'string', enum: TASK_KEYS, description: '任务类型：motion 运动 / locate 定位夹持 / manual 手动 / structure 承载。它决定验什么。' },
+        delivery: { type: 'string', enum: DELIVERY_KEYS, description: '交付等级：concept 原理通即可 / assembly 要能装 / manufacturing 要能造。它决定哪些义务必须结清——**不是进度，是验收面**。' },
+        purpose: { type: 'string', description: '一句话说这台机器干什么（如「把竹管切成四瓣」）。' },
+        workpieces: {
+          type: 'array',
+          description: '被加工/被夹持的对象。',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              label: { type: 'string' },
+              spec: { type: 'string', description: '尺寸/材质，如「⌀40 竹管」' },
+            },
+          },
+        },
+        inputs: {
+          type: 'array',
+          description: '输入是什么、作用在哪一件。**没有输入就没有动作可量**——程序不会替你编一个。',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              kind: { type: 'string', enum: ['rotation', 'linear', 'force', 'manual'], description: '转动 / 直线 / 力 / 人手。' },
+              part: { type: 'string', description: '输入作用在哪一件上（零件 id）。' },
+              value: { type: 'number', description: '数值：rotation 写圈数（unit:"rev"）或转速（unit:"rpm"）；linear 写毫米。' },
+              unit: { type: 'string', description: 'rev 圈 / rpm 转每分 / deg 度 / mm 毫米。写 rev 才能直接量位移。' },
+            },
+            required: ['part', 'value'],
+          },
+        },
+        observables: {
+          type: 'array',
+          description: '要量什么。**这一条是验收条件**：没登记的观测，程序不会去量。',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              part: { type: 'string', description: '量哪一件（执行件）。' },
+              frame: { type: 'string', description: '相对哪一件量（基准件，通常是底座/机架）。**必须给，否则「走了多少」没有意义**。' },
+              quantity: { type: 'string', enum: ['displacement', 'rotation', 'angle', 'clamp', 'load-path'], description: '位移 / 转圈 / 转角 / 夹紧 / 受力路径。' },
+              expect: { type: ['number', 'string'], description: '预期值。**不写就由程序按导程×圈数推**；写不出依据时它只报实测、不编预期。' },
+              tol: { type: 'number', description: '容差，默认 0.5。' },
+              unit: { type: 'string', description: 'mm / deg。' },
+            },
+            required: ['part'],
+          },
+        },
+        constraints: { type: 'array', description: '外部约束（空间、材料、成本）。', items: { type: 'object' } },
+        source: {
+          type: 'object',
+          description: '**哪些是用户说的、哪些是模型先假设的**。用户会看这个：他要在「假设」变成承诺之前看到它。',
+          properties: {
+            user: { type: 'array', items: { type: 'string' }, description: '用户明确说过的要求（原话要点）。' },
+            assumed: { type: 'array', items: { type: 'string' }, description: '模型暂定的假设（用户没否，但还没认可）。' },
+          },
+        },
+      },
+    },
+    modules: {
+      type: 'array',
+      description: '分区/子装配：哪一块负责什么、以谁为基准。',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          label: { type: 'string' },
+          role: { type: 'string', enum: ['shell', 'fix', 'drive', 'act'] },
+          parts: { type: 'array', items: { type: 'string' }, description: '这一块包含哪些零件 id。' },
+          frame: { type: 'string', description: '局部基准：这一块靠谁定位。空 = 它自己就是基准（机架/底座）。' },
+          note: { type: 'string' },
+        },
+        required: ['id'],
+      },
+    },
+    relations: {
+      type: 'array',
+      description:
+        '机械关系的**语义**。注意：同轴只证同轴，传扭要独立依据——所以定位、自由度、运动转换、刚性、支承是分开的几类，不许互相冒充。',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          a: { type: 'string' },
+          b: { type: 'string' },
+          kind: { type: 'string', enum: RELATION_KEY_LIST, description: 'locate 定位 / dof 自由度 / motion 运动转换 / rigid 刚性 / support 支承 / contact 允许接触' },
+          axis: { type: 'string', enum: ['x', 'y', 'z'], description: '方向（运动转换必给，否则量不了）' },
+          dof: {
+            type: 'array',
+            items: { type: 'string', enum: ['tx', 'ty', 'tz', 'rx', 'ry', 'rz'] },
+            description: '涉及/锁住的自由度。止转就是在这里写 rx/ry/rz——**没写就是把它们放过**。',
+          },
+          duty: { type: 'array', items: { type: 'string' }, description: '这个接口承担什么：定位 / 传扭 / 支承 / 导向。' },
+          note: { type: 'string' },
+        },
+        required: ['a', 'b', 'kind'],
+      },
+    },
+    obligations: {
+      type: 'array',
+      description: '当前交付等级还欠什么。状态只能是 待建/证据不足/失败/通过/不适用——**不适用必须写 naReason**。',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          statement: { type: 'string', description: '一句话说还欠什么（给人看的，别写编号）。' },
+          kind: { type: 'string', enum: ['function', 'interface', 'realization', 'delivery'] },
+          module: { type: 'string' },
+          port: { type: 'string' },
+          dependsOn: { type: 'array', items: { type: 'string' }, description: '前置义务 id。没结清之前这条不算通过。' },
+          checker: { type: 'string', description: '用哪个检查器验。**空 = 没有验证方法**，那它永远只能是「待建」。' },
+          status: { type: 'string', enum: ['pending', 'insufficient', 'failed', 'passed', 'na'] },
+          naReason: { type: 'string', description: '为什么这个任务不需要它。空的「不适用」等于没查。' },
+          failsWhen: { type: 'string', description: '什么改动会让这条证据失效。' },
+        },
+        required: ['id'],
+      },
+    },
+    evidence: {
+      type: 'array',
+      description: '证据：预期、实测、容差、覆盖区间、方法。**由程序量出来的优先**，模型不要自己填实测值。',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          obligation: { type: 'string' },
+          rev: { type: 'number', description: '这条证据属于哪一版。' },
+          probe: { type: 'string' },
+          target: { type: 'string' },
+          frame: { type: 'string' },
+          quantity: { type: 'string' },
+          expected: { type: ['number', 'object'] },
+          measured: { type: ['number', 'object'] },
+          tol: { type: 'number' },
+          unit: { type: 'string' },
+          cover: { type: 'object', description: '覆盖区间：只测了一个点时要说清测的是哪一点。' },
+          method: { type: 'string' },
+          status: { type: 'string', enum: ['pending', 'insufficient', 'failed', 'passed', 'na'] },
+          record: { type: 'string', description: '原始记录引用（哪一版、哪个文件、哪次运行）。' },
+        },
+        required: ['id'],
+      },
+    },
+    decisions: {
+      type: 'array',
+      description:
+        '决定：认可了什么、锁住什么。**approved 的条目只能显式撤销**（status:"superseded"），'
+        + '漏写等于保留——这样「用户认可了布局，模型下一轮只改一处」不会把认可弄丢。',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          label: { type: 'string', description: '一句话说清认可的是什么。' },
+          from: { type: 'string', enum: ['user', 'model'], description: '谁说的。**用户认可的才是 user**，模型不能自己批自己。' },
+          status: { type: 'string', enum: ['proposed', 'approved', 'rejected', 'superseded'] },
+          scope: { type: 'string', enum: ['layout', 'module', 'interface', 'detail'], description: '认可的范围。**认可一处布局不等于认可周围全部实现**。' },
+          invariants: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '认可之后不许动的东西：part:p12@at（只锁位置）/ part:p12（全锁）/ link:p1~p2 / module:upper / count:act>=1。不给就检测不出被改坏。',
+          },
+          note: { type: 'string' },
+        },
+        required: ['id'],
+      },
+    },
+    focus: { type: 'object', description: '工作流书签：上一轮说到哪、下一项待解问题。关闭重开后靠它接着做。' },
+  },
+}
+
 const PORT_SCHEMA = {
   type: 'object',
   properties: {
@@ -785,7 +1049,8 @@ export function apply(ctx, rawConfig) {
         title: { type: 'string', description: '板标题，一行。' },
         note: { type: 'string', description: '一行备注：假设、待定项。' },
         view: { type: 'string', enum: ['iso', 'front', 'side', 'top'], description: '初始视角，默认 iso。' },
-        reset: { type: 'boolean', description: 'true = 清空重画（换方案时用），默认在上一版上增量编辑。' },
+        reset: { type: 'boolean', description: 'true = 清空重画（换方案时用），默认在上一版上增量编辑。换方案会连设计状态一起清掉。' },
+        design: DESIGN_SCHEMA,
         params: {
           type: 'object',
           description:
@@ -824,7 +1089,18 @@ export function apply(ctx, rawConfig) {
               teeth: { type: 'number', description: '齿数（gear/helical/herringbone/bevel/sprocket/rack/ratchet）；不给按直径估一个。可以写算式引用 params。' },
               module: { type: 'number', description: '模数（齿轮）：给了它和 teeth 就按 d=m·z 算分度圆直径，dims[0] 可以省。' },
               helix: { type: 'number', description: '螺旋角（度），只对 helical/herringbone 有意义：常用 8–20°，不给按 20°/30°。' },
-              starts: { type: 'number', description: '头数（worm/screw），默认 1。' },
+              starts: { type: 'number', description: '头数（worm/screw），默认 1。丝杠上写它会让导程 = 螺距 × 头数。' },
+              lead: {
+                type: 'number',
+                description:
+                  '导程（毫米/转）：丝杠转一圈，螺母沿轴走多远。**量「电机转两圈滑台走多远」全靠它**；'
+                  + '不写就没法把转速换算成位移，draft_probe 会报「缺导程」而不是编一个数。'
+                  + '写了它就够，不用再写 pitch。',
+              },
+              pitch: {
+                type: 'number',
+                description: '螺距（毫米）：相邻两牙的距离。多头丝杠的导程 = 螺距 × starts；给了 lead 就不必写它。',
+              },
               hand: { type: 'string', enum: ['right', 'left'], description: '螺旋方向（worm/screw），默认 right。左旋的蜗杆传出去转向相反——这是蜗杆唯一能改转向的地方。' },
               spin: { type: 'number', description: '转速 rpm（绕自身轴，右手定则，负数=反转）。给主动件写一个，下游每一件的转速与转向都由齿数/直径比算出来，摘要里有一行「转速：」。' },
               slots: { type: 'number', description: '槽数（geneva），默认 4。' },
@@ -914,7 +1190,12 @@ export function apply(ctx, rawConfig) {
               kind: {
                 type: 'string',
                 enum: ['bolt', 'press', 'slide', 'pin', 'weld', 'belt', 'chain', 'mesh', 'rack', 'worm', 'coaxial', 'idler'],
-                description: '装配关系：栓接 bolt / 压配 press / 滑动 slide / 销 pin / 焊死或一体 weld——写了两件之间的重叠就不再报穿模（整件埋进实心除外）。传动副：带 belt / 链 chain / 啮合 mesh / 齿条 rack / 蜗杆 worm / 同轴 coaxial / 惰轮 idler。',
+                description:
+                  '装配关系：栓接 bolt / 压配 press / 滑动 slide / 销 pin / 焊死或一体 weld——'
+                  + '写了两件之间的重叠就不再报穿模（整件埋进实心除外）。'
+                  + '**本来就该在一起的两件（支臂焊进门架梁、肋板和梁是一体）写 links:[{a:"p1",b:"p2",kind:"weld"}]，'
+                  + '别用 insert**——insert 是「轴套装进宿主的孔」，宿主没孔就是 DRAFT_INVALID。'
+                  + '传动副：带 belt / 链 chain / 啮合 mesh / 齿条 rack / 蜗杆 worm / 同轴 coaxial / 惰轮 idler。',
               },
               crossed: { type: 'boolean', description: 'true = 交叉带（换向），只对 belt 有意义。' },
               remove: { type: 'boolean', description: 'true = 拆掉这处接头/传动副。' },
@@ -979,7 +1260,9 @@ export function apply(ctx, rawConfig) {
 
         await writeBoard(dir, board)
         const pngPath = await writeRender(dir, board.rev, png)
-        const digest = digestText(board, paths)
+        // 摘要要把 `previous` 带进去：不变量检查要靠它回答
+        // 「用户认可过的构型这一轮有没有被改坏」。不带就永远报不出来。
+        const digest = digestText(board, paths, { previous })
         await writeDigest(dir, digest)
 
         const attachments = ctx.get('attachments')
@@ -1018,6 +1301,30 @@ export function apply(ctx, rawConfig) {
         // 会让工具调用被判成无效输出（图没变的那几次就踩过这个坑）。
         if (image) value.image = image
         if (draftFile) value.file = draftFile
+        // 调度摘要单独给一份结构化字段：模型不必去 digest 那一大段文字里捞。
+        // 这是「谁决定下一步」的落点——由程序算，不由模型照阶段编号猜。
+        try {
+          const step = nextStep(board, { previous })
+          value.phase = step.phase
+          value.completion = step.completion.ratio
+          value.done = step.done
+          if (step.item) {
+            value.next = { code: step.item.code, message: step.item.message, hint: step.item.hint }
+            value.queued = step.queued
+          }
+          if (step.probe && step.probe.ok) {
+            value.motion = {
+              status: step.probe.status,
+              target: step.probe.target,
+              frame: step.probe.frame,
+              expected: step.probe.expected,
+              actual: step.probe.actual,
+              unit: step.probe.unit,
+            }
+          }
+        } catch {
+          /* 调度出错不影响这一版写盘：摘要里会说明 */
+        }
         return value
         })
       } catch (error) {
@@ -1149,6 +1456,465 @@ export function apply(ctx, rawConfig) {
         const author = authorshipText(board)
         if (author) value.author = author
         return value
+      } catch (error) {
+        return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
+  // ---- draft_design：把「要做什么」登记下来 ----------------------------------
+  //
+  // 这是整条改造的入口。没有它，程序只能从「板上已经有什么」反推意图，
+  // 于是**一个根本没建出来的机构永远不会出现在缺陷清单里**——
+  // 实测三轴铣床板驱动 Y 电机，丝杠转、鞍座不动，进度照样 100%。
+  //
+  // 它**不画零件**，只把话说清楚；画还是 draft 的事。这样职责干净：
+  // 想清楚 ≠ 画出来，两件事分开才好各自验收。
+  ctx.tools.register({
+    name: 'draft_design',
+    description: [
+      '登记/修改这块草稿的设计状态：要做什么、分几块、接口在哪、认可了什么、还欠什么。**不画零件，不改几何**。',
+      '这是「下一步该做什么」的判据来源——没登记意图时，程序只能从板上已有的件反推，',
+      '于是一个根本没建出来的机构不会被发现（实测：丝杠在转、滑台不走，却报「可导出」）。',
+      '',
+      '开工第一件事就该调它，一次说清四样：task（motion/locate/manual/structure）、',
+      'delivery（concept/assembly/manufacturing）、inputs（谁被驱动、转几圈）、',
+      'observables（量谁、相对谁、量什么、预期多少）。',
+      '',
+      '用户说「这个布局可以」时，用 approve 把那一版锁成不变量；',
+      '之后谁改坏了，下一轮摘要会直接把「你认可的构型被改动」排到最前面。',
+      '语义是**累积**：漏写的字段接着上一版，approved 的决定只能显式撤销。',
+    ].join('\n'),
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        design: DESIGN_SCHEMA,
+        title: { type: 'string', description: '板标题，一行。' },
+        approve: {
+          type: 'object',
+          description:
+            '把当前这一版认可下来（用户说「可以」「就这样」「接着细化」时用）。'
+            + '会把**当前位置**记成不变量，之后任何改动弄丢它都会被立刻报出来。',
+          properties: {
+            id: { type: 'string', description: '这条决定的 id，如 "layout-v1"。' },
+            label: { type: 'string', description: '一句话说清认可的是什么（会显示给用户）。' },
+            scope: {
+              type: 'string',
+              enum: ['layout', 'module', 'interface', 'detail'],
+              description: '认可范围。layout = 锁这一版所有零件的当前位置（最常用）。',
+            },
+            module: { type: 'string', description: 'scope:"module" 时锁哪个模块。' },
+            part: { type: 'string', description: 'scope:"interface"/"detail" 时锁哪一件。' },
+            from: { type: 'string', enum: ['user', 'model'], description: '默认 user。**模型不能自己给自己批**。' },
+          },
+          required: ['id', 'label'],
+        },
+        revoke: {
+          type: 'string',
+          description: '撤销一条已认可的决定（id）。只该在用户明确说「这里可以改了」时用。',
+        },
+        reset: { type: 'boolean', description: 'true = 设计状态整体清空（换方案时用）。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          rev: { type: 'number' },
+          text: { type: 'string' },
+          error: { type: 'object' },
+        },
+      },
+      render(args, value) {
+        if (value && value.ok === false) return textValue(value)
+        return [{ type: 'text', text: String((value && value.text) || '') }]
+      },
+    },
+    isConcurrencySafe: () => false,
+    timeoutMs: 20000,
+    async execute(args, exec) {
+      try {
+        const target = await boardOf(exec)
+        const dir = target.dir
+        return await withBoardLock(dir, async () => {
+          const previous = await readBoard(dir)
+          if (!previous) {
+            return errorValue({
+              code: 'DRAFT_EMPTY',
+              message: '这块板还是空的。第一次调 draft 时把 design 一起带上，或者先 draft 画出执行件再来登记意图。',
+            })
+          }
+          const request = { design: args && args.design }
+          if (args && args.title !== undefined) request.title = args.title
+          const edited = applyEdits(previous, request)
+          if (!edited.ok) return errorValue(edited.error)
+
+          // ---- 认可：把「当前位置」记成不变量 ------------------------------
+          //
+          // 这一步是「我说这个布局可以、下轮就要知道我认可了什么」的落点。
+          // invariants 由**程序从板上现算**，不让模型手写——它要是漏写一条，
+          // 那条认可就等于没发生，而用户会以为它已经锁住了。
+          if (args && args.approve && typeof args.approve === 'object') {
+            const choice = args.approve
+            const id = typeof choice.id === 'string' && choice.id.trim() ? choice.id.trim() : 'layout'
+            // 用**已经合并好的 spec** 来算不变量：它反映这一版真实构型。
+            const current = normalize(edited.spec, { maxParts: options.maxParts })
+            if (!current.ok) return errorValue(current.error)
+            const invariants = invariantsFor(
+              choice.scope === 'module' || choice.scope === 'interface' || choice.scope === 'detail'
+                ? choice.scope
+                : 'layout',
+              current.board,
+              { module: choice.module, part: choice.part },
+            )
+            if (!invariants.length) {
+              return errorValue({
+                code: 'DRAFT_DESIGN',
+                message: `scope:"${choice.scope || 'layout'}" 算不出任何不变量（板上没有可锁的东西）`,
+              })
+            }
+            edited.spec.design = edited.spec.design || {}
+            const decisions = Array.isArray(edited.spec.design.decisions) ? edited.spec.design.decisions : []
+            edited.spec.design.decisions = decisions
+            const existing = decisions.find((item) => item && item.id === id)
+            const entry = {
+              id,
+              label: choice.label,
+              from: choice.from === 'model' ? 'model' : 'user',
+              status: 'approved',
+              scope: choice.scope || 'layout',
+              approvedAt: previous.rev,
+              invariants,
+            }
+            if (existing) Object.assign(existing, entry)
+            else decisions.push(entry)
+          }
+
+          if (args && typeof args.revoke === 'string' && args.revoke.trim()) {
+            const id = args.revoke.trim()
+            edited.spec.design = edited.spec.design || {}
+            const decisions = Array.isArray(edited.spec.design.decisions) ? edited.spec.design.decisions : []
+            edited.spec.design.decisions = decisions
+            const at = decisions.findIndex((item) => item && item.id === id)
+            if (at < 0) {
+              return errorValue({ code: 'DRAFT_DESIGN', message: `没有 id="${id}" 这条决定` })
+            }
+            decisions[at] = { ...decisions[at], status: 'superseded' }
+          }
+
+          if (args && args.reset === true) edited.spec.design = { reset: true }
+
+          const normalized = normalize(edited.spec, { maxParts: options.maxParts })
+          if (!normalized.ok) return errorValue(normalized.error)
+
+          const paths = await ensureDirs(dir)
+          const board = normalized.board
+          board.rev = (previous.rev || 0) + 1
+          board.updatedAt = new Date().toISOString()
+          board.sessionId = target.owner.sessionId || undefined
+          noteContributor(board, target.owner, previous)
+          board.warnings = edited.warnings.concat(normalized.warnings)
+          board.pngHash = previous.pngHash
+
+          await writeBoard(dir, board)
+          const digest = digestText(board, paths, { previous })
+          await writeDigest(dir, digest)
+
+          const step = nextStep(board, { previous })
+          return {
+            ok: true,
+            rev: board.rev,
+            phase: step.phase,
+            completion: step.completion.ratio,
+            // **只回调度那几行**，不回整份摘要：draft_design 不动几何，
+            // 把零件表再印一遍既没用又占上下文。调 draft_peek 才有图有全表。
+            text: nextStepText(step),
+          }
+        })
+      } catch (error) {
+        return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
+  // ---- draft_probe：独立量测 -------------------------------------------------
+  //
+  // 这是「一次机械动作」的验收手段：给一个输入，量该动的相对谁动了多少、
+  // 该固定的地方有没有跟着动，然后报出**第一条**断点。
+  //
+  // 独立的意思是：它不读模型的说法，也不读渲染结果，只从几何和声明重新推一遍姿态。
+  // 上一版没有这个入口，于是「丝杠在转」就能被当成「机构能动」。
+  ctx.tools.register({
+    name: 'draft_probe',
+    description: [
+      '量一次机械动作：按登记的输入推一遍姿态，量执行件相对基准走了多少，',
+      '再查该固定的地方有没有跟着动，并报出**第一条**断掉的关系。只读，不改板。',
+      '',
+      '这是「这台机器到底动不动」的唯一依据。它和 draft_animate 不同：',
+      'animate 报的是转速（按传动比该转多快），probe 报的是**位移**（该走的那件走了多少、',
+      '相对谁、和预期差多少）。丝杠在转但滑台不走，animate 看得出「丝杠转了」，',
+      '只有 probe 会直接说「nut 走了 10mm，saddle 一步没动，它们之间没有连接」。',
+      '',
+      '量不出来就说量不出来：缺导程、缺输入、缺基准件都返回证据不足并说清缺什么，',
+      '**不会替你编一个数**。',
+    ].join('\n'),
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        observable: { type: 'string', description: '量哪一条观测（design.requirements.observables 里的 id 或零件 id）；不给就取第一条位移观测。' },
+        target: { type: 'string', description: '直接指定量哪一件（覆盖 observable）。' },
+        frame: { type: 'string', description: '相对哪一件量；不给就用观测里登记的 frame。' },
+        task: { type: 'string', enum: TASK_KEYS, description: '强制按哪一类验：motion / locate / structure；不给就用 design.requirements.task。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          status: { type: 'string' },
+          text: { type: 'string' },
+          expected: { type: 'number' },
+          actual: { type: 'number' },
+          breakpoint: { type: 'object' },
+          empty: { type: 'boolean' },
+          error: { type: 'object' },
+        },
+      },
+      render(args, value) {
+        if (value && value.ok === false) return textValue(value)
+        return [{ type: 'text', text: String((value && value.text) || '') }]
+      },
+    },
+    isConcurrencySafe: () => true,
+    timeoutMs: 20000,
+    async execute(args, exec) {
+      try {
+        const target = await boardOf(exec)
+        const board = await readBoard(target.dir)
+        if (!board) return { ok: true, empty: true, text: '草稿板还是空的，没有可量的东西。' }
+        const design = board.design || {}
+        const task = (args && args.task) || (design.requirements && design.requirements.task) || ''
+        const opts = { observable: args && args.observable, target: args && args.target, frame: args && args.frame }
+
+        let probe
+        if (task === 'locate') probe = probeLocate(board, opts)
+        else if (task === 'structure') probe = probeLoad(board, opts)
+        else probe = probeMotion(board, opts)
+
+        const blocker = probe && probe.ok
+          ? (await import('./measure.js')).firstBreak(board, probe)
+          : null
+
+        const lines = []
+        lines.push(`量测 rev ${board.rev}${task ? ` · ${TASK_KINDS[task] ? TASK_KINDS[task].label : task}` : ''}`)
+        if (!probe || !probe.ok) {
+          lines.push(`量不了：${(probe && probe.why) || '没有可量的观测'}`)
+        } else {
+          const text = measureText(probe) || ''
+          if (text) lines.push(text)
+          if (probe.quantity === 'locate') {
+            lines.push(`定位：${probe.why}`)
+            lines.push(` 锁住 ${(probe.locked || []).join('/') || '无'}；还自由 ${(probe.free || []).join('/') || '无'}`)
+          } else if (probe.quantity === 'load-path') {
+            lines.push(`受力：${probe.why}`)
+            for (const route of (probe.routes || []).slice(0, 3)) lines.push(` ${route.source} → ${route.path.join(' → ')}`)
+            for (const item of (probe.broken || []).slice(0, 3)) lines.push(` 断：${item.source} 走到 ${item.dangling.join('/') || '断头'} 就没了`)
+          } else {
+            if (probe.expectedSource === 'derived' || probe.expectedSource === 'derived-assumed') {
+              lines.push(` 预期是怎么来的：${probe.expectedWhy}`)
+            }
+            if (probe.movedParts && probe.movedParts.length) {
+              const bits = probe.movedParts.slice(0, 6).map(
+                (item) => `${item.id}${item.moved ? ` 走${item.moved}mm` : ''}${item.angle ? ` 转${item.angle}°` : ''}`,
+              )
+              lines.push(` 动了的：${bits.join('、')}`)
+            } else {
+              lines.push(' 动了的：没有一件动')
+            }
+          }
+          if (blocker) {
+            lines.push(`第一条断的：${blocker.message}`)
+            if (blocker.hint) lines.push(` 怎么试：${blocker.hint}`)
+          }
+        }
+        const value = {
+          ok: true,
+          status: probe && probe.ok ? probe.status : 'insufficient',
+          text: lines.join('\n'),
+        }
+        if (probe && probe.ok) {
+          if (probe.expected !== null && probe.expected !== undefined) value.expected = probe.expected
+          if (probe.actual !== undefined) value.actual = probe.actual
+        }
+        if (blocker) value.breakpoint = { code: blocker.code, message: blocker.message, hint: blocker.hint }
+        return value
+      } catch (error) {
+        return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
+  // ---- draft_patch：范围化的局部修改 -----------------------------------------
+  //
+  // 用户说「保留这个，只改这里」时用它。它和 draft 的区别不是「能不能改」，
+  // 而是**说了必须保留什么**：
+  //   · 提交前先跑一遍不变量比对，改动越界就**在写盘之前**挡下来
+  //   · 返回改动前后的差异（哪些件动了、动了多少）
+  //   · 合法但没做完的草稿照样能提交，并把未决状态带出来
+  //
+  // 为什么不直接用 draft：draft 是「随便改」，而这一句用户指令的语义是
+  // 「**只**改这里」。用一个显式的入口，模型才不用自己记得去比对。
+  ctx.tools.register({
+    name: 'draft_patch',
+    description: [
+      '范围化的局部修改：用户说「保留这个，只改这里」时用。',
+      '和 draft 的区别是它会**先比对已认可的不变量**：改动越界就在写盘之前挡下来，',
+      '并告诉你哪条认可被碰到了；合法则提交并返回改动前后的差异。',
+      '',
+      '带 keep（必须保留的决定 id）与 changes（要改的零件）。',
+      '如果这一改会让某个证据失效，返回里会列出来——受影响的那几条要重验，其余不用。',
+    ].join('\n'),
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['parts'],
+      properties: {
+        keep: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '必须保留的决定 id。不给就比对**全部** approved 的决定——默认更严格。',
+        },
+        parts: {
+          type: 'array',
+          description: '要改的零件（同 draft 的 parts，带 id 就是 patch）。',
+          items: { type: 'object', additionalProperties: true },
+        },
+        links: { type: 'array', description: '要改的关系（同 draft 的 links）。', items: { type: 'object', additionalProperties: true } },
+        params: { type: 'object', additionalProperties: { type: ['number', 'string'] }, description: '要改的参数（merge）。' },
+        design: DESIGN_SCHEMA,
+        note: { type: 'string', description: '这一改是为了什么。' },
+        dryRun: { type: 'boolean', description: 'true = 只预演不写盘，返回会改什么、会不会破坏不变量。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          rev: { type: 'number' },
+          committed: { type: 'boolean' },
+          diff: { type: 'array' },
+          violations: { type: 'array' },
+          staleEvidence: { type: 'array' },
+          text: { type: 'string' },
+          error: { type: 'object' },
+        },
+      },
+      render(args, value) {
+        if (value && value.ok === false) return textValue(value)
+        return [{ type: 'text', text: String((value && value.text) || '') }]
+      },
+    },
+    isConcurrencySafe: () => false,
+    timeoutMs: 20000,
+    async execute(args, exec) {
+      try {
+        const target = await boardOf(exec)
+        const dir = target.dir
+        return await withBoardLock(dir, async () => {
+          const previous = await readBoard(dir)
+          if (!previous) return errorValue({ code: 'DRAFT_EMPTY', message: '这块板还是空的，先用 draft 画出第一版。' })
+          const request = { parts: args.parts, links: args.links, params: args.params, design: args.design }
+          if (args.note !== undefined) request.note = args.note
+          const edited = applyEdits(previous, request)
+          if (!edited.ok) return errorValue(edited.error)
+          const normalized = normalize(edited.spec, { maxParts: options.maxParts })
+          if (!normalized.ok) return errorValue(normalized.error)
+          const candidate = normalized.board
+
+          // ---- 越界检查 ---------------------------------------------------
+          const keep = Array.isArray(args.keep) && args.keep.length
+            ? args.keep.filter((id) => typeof id === 'string')
+            : null
+          const decisions = (candidate.design && Array.isArray(candidate.design.decisions)
+            ? candidate.design.decisions
+            : []
+          ).filter((item) => item && item.status === 'approved' && (!keep || keep.includes(item.id)))
+          const { invariantViolations } = await import('./design.js')
+          const violations = invariantViolations(previous, candidate, decisions, {})
+
+          // 合法但没做完的草稿**可以提交**（显示未决状态），
+          // 但**碰了认可过的构型不许提交**——那是用户说了「保留」的东西。
+          if (violations.length) {
+            return {
+              ok: false,
+              committed: false,
+              violations,
+              text: [
+                '这一改会动到已认可的构型，**没有写盘**：',
+                ...violations.map((item) => ` · ${item.message}\n   改法：${item.hint}`),
+                '',
+                '要么改回去，要么在 draft_design 里 revoke 那条认可（只在用户明确说「这里可以改」时做）。',
+              ].join('\n'),
+            }
+          }
+
+          const diff = diffBoards(previous, candidate)
+          // 哪些证据因为这一改失效了：动过的件在那个目标上、或者关系被拆掉的。
+          const touched = new Set(diff.map((item) => item.id))
+          const staleEvidence = (candidate.design && Array.isArray(candidate.design.evidence) ? candidate.design.evidence : [])
+            .filter((item) => item && touched.has(item.target))
+            .map((item) => ({ id: item.id, target: item.target, rev: item.rev, quantity: item.quantity }))
+
+          if (args.dryRun === true) {
+            return {
+              ok: true,
+              committed: false,
+              diff,
+              staleEvidence,
+              text: [
+                `预演（没有写盘）：会改 ${diff.length} 件`,
+                ...diff.slice(0, 12).map((item) => ` · ${item.text}`),
+                staleEvidence.length ? `会让 ${staleEvidence.length} 条证据失效，要重验` : '不影响已有证据',
+              ].join('\n'),
+            }
+          }
+
+          const paths = await ensureDirs(dir)
+          const board = candidate
+          board.rev = (previous.rev || 0) + 1
+          board.updatedAt = new Date().toISOString()
+          board.sessionId = target.owner.sessionId || undefined
+          noteContributor(board, target.owner, previous)
+          board.warnings = edited.warnings.concat(normalized.warnings)
+          board.pngHash = previous.pngHash
+
+          await writeBoard(dir, board)
+          const digest = digestText(board, paths, { previous })
+          await writeDigest(dir, digest)
+          const step = nextStep(board, { previous })
+
+          return {
+            ok: true,
+            rev: board.rev,
+            committed: true,
+            diff,
+            staleEvidence,
+            text: [
+              `局部修改已提交 rev ${board.rev}（${diff.length} 件受影响，认可过的构型都还在）`,
+              ...diff.slice(0, 12).map((item) => ` · ${item.text}`),
+              staleEvidence.length ? `⚠ ${staleEvidence.length} 条证据失效了，要重验：${staleEvidence.map((item) => item.id).join('、')}` : '',
+              '',
+              nextStepText(step),
+            ]
+              .filter(Boolean)
+              .join('\n'),
+          }
+        })
       } catch (error) {
         return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
       }

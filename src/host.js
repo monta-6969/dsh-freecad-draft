@@ -280,7 +280,7 @@ import {
   tapsText,
   VIEWS,
 } from './core.js'
-import { assess, assessText } from './assess.js'
+import { nextStep, nextStepText } from './workflow.js'
 
 const HISTORY_KEEP = 30
 const RENDER_KEEP = 12
@@ -715,8 +715,14 @@ function pointText(at) {
   return `(${at.map((value) => Math.round(value * 10) / 10).join(',')})`
 }
 
-/** 给人的摘要；模型读到的就是这段文字。 */
-export function digestText(board, paths) {
+/**
+ * 给人的摘要；模型读到的就是这段文字。
+ *
+ * `options.previous` 是**上一版**的板：传进来才查「认可过的构型有没有被改坏」。
+ * 不传就只算当前这一版能算的东西——不能因为拿不到上一版就把不变量检查当成通过。
+ */
+export function digestText(board, paths, options) {
+  const opts0 = options && typeof options === 'object' ? options : {}
   const summary = summarize(board)
   const report = linkReport(board)
   const title = board.title ? `「${board.title}」` : ''
@@ -907,14 +913,45 @@ export function digestText(board, paths) {
     }
   }
   if (board.note) lines.push(`备注：${board.note}`)
-  // 自评：走到七步里的哪一步、下一步只做哪一件事。
+  // ---- 设计状态与调度 ------------------------------------------------------
   //
-  // 放在「检查：」之后、「作者/文件」之前——它是**结论**，不是又一段统计。
-  // 上面的统计说的是「有什么」，这两行说的是「接下来干什么」，模型照着做就不会
-  // 在一百多条待细化项里挑错方向。
-  const assessment = assess(board)
-  const advice = assessText(assessment)
-  if (advice) lines.push(advice)
+  // 这一段取代了上一版的 `assess()` 那两行「进度：■■■□□□□（3/7）」。
+  //
+  // 为什么换掉：
+  //   · 用户明确反对「照着一个阶段数字补越来越不重要的细节」——进度条会让人
+  //     （和模型）盯着数字，而不是盯着还欠什么。
+  //   · 更糟的是那个数字**是假的**：它从「板上已经有什么」推出来，于是
+  //     「一个根本没建出来的机构」永远不会让它下降。实测三轴铣床板驱动 Y 电机，
+  //     丝杠转、鞍座不动，进度照样 100%「这版可以导出」。
+  //
+  // 现在给的是：阶段（视图，没有分母）+ 结清率（分母是当前交付等级要求的义务）
+  // + 第一条断点 + 怎么试 + 已经拿到什么证据。
+  // `previous` 传进来才查不变量：认可过的构型被改坏要排在最前面。
+  if (board.design) {
+    try {
+      const step = nextStep(board, { previous: opts0.previous })
+      const text = nextStepText(step)
+      if (text) lines.push(text)
+    } catch (error) {
+      // 调度算崩了不能把整份摘要带走：摘要还要给用户看零件表。
+      lines.push(`阶段：（调度出错了：${error instanceof Error ? error.message : String(error)}）`)
+    }
+  }
+  // 设计状态里的告警单独一行：它们不是几何问题，混进「注意：」会让人以为形状算错了。
+  if (Array.isArray(board.designWarnings) && board.designWarnings.length) {
+    lines.push(`设计状态：${board.designWarnings.slice(0, 3).join('；')}${board.designWarnings.length > 3 ? ' …' : ''}`)
+  }
+  // 已认可的决定：**用户说过的**要能一眼看到，否则下一轮很容易又改回去。
+  const approved = (board.design && Array.isArray(board.design.decisions) ? board.design.decisions : []).filter(
+    (item) => item && item.status === 'approved',
+  )
+  if (approved.length) {
+    const items = approved.slice(0, 4).map((item) => {
+      const locked = item.invariants && item.invariants.length
+      return `${item.label}${locked ? `（锁 ${item.invariants.length} 条）` : '（没有不变量，改坏了检测不出来）'}`
+    })
+    lines.push(`已认可：${items.join('；')}${approved.length > 4 ? ' …' : ''}`)
+  }
   // 子代理画的板：主代理回读到的是「谁画的」，不然它会以为是自己画的。
   const authored = authorshipText(board)
   if (authored) lines.push(`作者：${authored}`)

@@ -11,6 +11,9 @@ import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacy
 import { boardToStep, boardToStepDetailed, boardToStl, exportBoard, tessellatePart, triangulateFace, volumeOfTriangles } from './export.js'
 import { brepProbe, brepSolid } from './brep.js'
 import { assess, assessText, stageOf, STAGES } from './assess.js'
+import { firstBreak, probeMotion, measureText } from './measure.js'
+import { completionOf, nextStep, nextStepText } from './workflow.js'
+import { invariantViolations, mergeDesign } from './design.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -1348,6 +1351,85 @@ test('build.mjs --check agrees with the shipped file', async () => {
     encoding: 'utf8',
   })
   assert.equal(result.status, 0, result.stdout || result.stderr)
+})
+
+/**
+ * 每个源文件都得能解析。
+ *
+ * 这条不是多余的：`node --test` 会在**子进程里**跑测试，而某个源文件的语法错误
+ * 可能被上层 try/catch 吞掉，或者只让某一条用例失败、后面整片跳过。
+ * 实测踩过：`tools.js` 里少一个 `}`，症状是测试总数从 412 掉到 140
+ * （后半段根本没跑），报错却指向另一个文件。直接 parse 一遍最省事。
+ *
+ * 用 `node --check` 而不是 vm：vm 会把顶层 await / import.meta 一起判死，
+ * 而这几份是 ESM，要按模块规则查。
+ */
+test('每个源文件都能通过 node --check 解析', async () => {
+  const { spawnSync } = await import('node:child_process')
+  const files = readdirSync(root)
+    .filter((name) => name.endsWith('.js') || name.endsWith('.mjs'))
+    .filter((name) => !name.startsWith('.'))
+  assert.ok(files.length >= 8, `源文件太少（${files.length}），检查一下路径`)
+  for (const name of files) {
+    const target = path.join(root, name)
+    // client.js / worker.js 是生成物，但一样要能解析——它们是真正下发的文件。
+    const result = spawnSync(process.execPath, ['--check', target], { encoding: 'utf8' })
+    assert.equal(result.status, 0, `${name} 解析失败：\n${result.stderr || result.stdout}`)
+  }
+})
+
+/**
+ * 注入完整性：core.js 里 `import` 了哪些本地模块，build.mjs 就必须把它们都注入。
+ *
+ * 这条测试的存在理由很具体：core.js 加了 `import { normalizeDesign } from './design.js'`
+ * 之后，plain() 会把 import 剥掉（浏览器里没有模块系统），而 build.mjs 只注入了
+ * meshcodec.js —— 于是 `normalize()` 在**浏览器里**调用一个未定义的函数，
+ * 预览落到 catch 分支显示「这个文件不是一块 freecad 草稿」。
+ *
+ * 最要命的是：**node 侧全绿**。测试跑的是真 import，四百多个用例一个都不报，
+ * 只有真在 DSH 里点开预览才看得见。所以这里必须直接读生成物的文本对账，
+ * 而不是靠 import 一遍看看跑不跑得起来。
+ */
+test('build.mjs 把 core.js 依赖的本地模块都注入了生成物', () => {
+  const source = readFileSync(path.join(root, 'core.js'), 'utf8')
+  const localImports = [...source.matchAll(/^import\s+\{[^}]*\}\s+from\s+'(\.\/[^']+)'/gm)].map((match) => match[1])
+  const build = readFileSync(path.join(root, 'build.mjs'), 'utf8')
+  const injected = new Set(
+    [...build.matchAll(/readFileSync\((\w*[Pp]ath),\s*'utf8'\)/g)].map((match) => path.basename(match[1])),
+  )
+  assert.ok(localImports.length > 0, 'core.js 应当至少 import 一个本地模块')
+  for (const spec of localImports) {
+    const file = spec.replace('./', '')
+    // meshcodec.js 是 bundle.mjs 的产物，build.mjs 注入它；其余必须逐个出现在 build.mjs 里。
+    assert.ok(
+      build.includes(`'${file}'`),
+      `core.js import 了 ${file}，但 build.mjs 没把它注入 client/worker——浏览器里会调用未定义函数`,
+    )
+  }
+})
+
+/**
+ * 浏览器那半边的 normalize 必须真的能跑。
+ *
+ * 上面那条查的是「注入了没有」，这条查的是「注入了之后跑得起来吗」。
+ * 两件事不一样：顺序错了（design.js 排在 core.js 后面，顶层 const 还没初始化）
+ * 也能通过文本对账，但一调用就炸。
+ */
+test('注入后的浏览器半边：normalize 能跑，设计状态也在', () => {
+  const client = readFileSync(path.join(root, 'client.js'), 'utf8')
+  const start = client.indexOf('// __CORE_START__')
+  const end = client.indexOf('// __CORE_END__')
+  assert.ok(start > 0 && end > start, 'client.js 里要有 core 注入区')
+  const injected = client.slice(start, end)
+  const sandbox = vm.createContext({ console, TextDecoder, TextEncoder, Uint8Array, ArrayBuffer, atob })
+  vm.runInContext(`${injected}\nglobalThis.__probe = { normalize }`, sandbox, { filename: 'client-core.js' })
+  const result = sandbox.__probe.normalize({
+    parts: [{ id: 'a', shape: 'plate', dims: [80, 60, 10] }],
+    design: { requirements: { task: 'motion', delivery: 'concept' } },
+  })
+  assert.equal(result.ok, true, JSON.stringify(result.error))
+  assert.equal(result.board.design.requirements.task, 'motion', '设计状态要跟着板子一起进浏览器')
+  assert.equal(result.board.design.requirements.delivery, 'concept')
 })
 }
 
@@ -8130,53 +8212,470 @@ const personaText = () => {
   return body.join('\n').trim()
 }
 
-test('提示词：七个步骤的名字和 assess 里的 STAGES 完全一致', () => {
-  // 提示词里写「7 仿真自查」，assess 输出「6/7 仿真自查」——两边一旦对不上，
-  // 模型读到的流程和运行时算出的状态就是两套东西，照着摘要做反而会走岔。
+/**
+ * 工具 schema 里那些给模型看的 `description` 也承担提示作用——
+ * 而且**是更可靠的那一种**：它跟着参数出现在每次调用的眼前，
+ * 不像系统提示词那样随对话变长被挤到远处。
+ * 所以「weld 怎么声明」这种写错才想起的事，两边都查。
+ */
+const toolSchemaText = () => {
+  const source = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'tools.js'), 'utf8')
+  // 只取 description 字符串，不把整份源码当提示词（那会把注释也算进去，等于自欺欺人）。
+  const parts = [...source.matchAll(/description:\s*\n?\s*'((?:[^'\\]|\\.)*)'/g)].map((match) => match[1])
+  const multi = [...source.matchAll(/description:\s*\n\s*((?:'(?:[^'\\]|\\.)*'\s*\+?\s*\n?)+)/g)].map((match) => match[1].replace(/'\s*\+\s*/g, '').replace(/'/g, ''))
+  return [...parts, ...multi].join('\n')
+}
+
+test('提示词：不再有「七步进度条」，改由工具回传的「下一步」驱动', () => {
+  // 这一条是**反向**的：旧版本这里断言提示词里必须出现 STAGES 的七个步骤名。
+  // 那个设计已经被实测否掉了，理由很具体：
+  //   1. 七步进度条让「阶段序号」看起来像完成率，而它不是（用户明确反对）。
+  //   2. 进度是从「板上已经有什么」推的，于是**一个根本没建出来的机构**
+  //      永远不会让它下降——三轴铣床板驱动 Y 电机、丝杠转、鞍座不动，进度 100%。
+  // 所以现在提示词里**不该**再出现「■■■□□□□」「（3/7）」这种写法，
+  // 也不该再教训模型「照七步顺序做」。
   const persona = personaText()
   assert.ok(persona.length > 500, '提示词没读到，测试本身失效了')
-  for (const stage of STAGES) {
-    assert.ok(persona.includes(stage.label), `提示词里没有「${stage.label}」这一步`)
+  assert.ok(!persona.includes('■■■'), '提示词里还留着进度条示意')
+  assert.ok(!/（\d\/7）/.test(persona), '提示词里还留着「（N/7）」的完成率写法')
+  // 反过来：必须写清「下一步由工具给」，否则模型会自己编一个顺序。
+  assert.match(persona, /下一步/, '提示词没提「下一步」')
+  assert.match(persona, /不是进度|不是完成率/, '提示词没说清「阶段不是进度」')
+  // 阶段那个词还在（侧栏要分组），但必须被明确降级成视图。
+  assert.match(persona, /视图/, '提示词没把阶段说成「视图」')
+})
+
+test('提示词：开工先登记意图（task / delivery / inputs / observables）', () => {
+  // 「没登记意图」是旧版最深的那个洞：没有 observable 就没有验收条件，
+  // 于是程序只能从板上反推，而「没建出来的机构」反推不出来。
+  const persona = personaText()
+  assert.match(persona, /draft_design/, '提示词没让模型先调 draft_design')
+  for (const key of ['task', 'delivery', 'inputs', 'observables']) {
+    assert.ok(persona.includes(key), `提示词没提 requirements.${key}`)
   }
+  // 必须说清「没有输入就编不出数」——这是用户的准则级要求。
+  assert.match(persona, /不会替你编|不许编|凭空/, '提示词没说清「没有输入就没有读数，不许编」')
 })
 
-test('提示词：三种落位方式都提到，且给出判据', () => {
-  // 「把齿轮装到轴上」曾经写不出来：place 是面贴面、insert 要宿主有孔，
-  // 而轴是实心件。提示词必须点明 mount，否则模型只会退回去手算 at。
+test('提示词：量测与认可都写清楚了', () => {
   const persona = personaText()
-  assert.match(persona, /place/, '提示词没提 place')
-  // 不能只断言「出现过 mount 这两个字」——它在别处（步骤表、判据行）也会出现，
-  // 于是「把 mount 的用法整个删掉」照样能过。要盯住**语法本身**：
-  // 模型照着写的是 mount:{on:"…"}，这才是它需要看见的东西。
-  assert.match(persona, /mount:\s*\{/, '提示词没给出 mount 的写法（mount:{on:"…"}）——模型会退回去手算 at')
-  assert.match(persona, /insert/, '提示词没提 insert')
-  assert.match(persona, /面对面.*place/, '提示词没给出三者的判据：面对面 → place')
-  assert.match(persona, /轴对轴.*mount/, '提示词没给出三者的判据：轴对轴 → mount')
-  assert.match(persona, /孔配孔.*insert/, '提示词没给出三者的判据：孔配孔 → insert')
-})
-
-test('提示词：说明 mount 时不要写 at', () => {
-  // 写了 at 会被约束顶掉——这正是模型最容易踩的那个坑。
-  const persona = personaText()
-  assert.match(persona, /别写\s*at/i, '提示词没说清 mount 时不要写 at')
+  // 量测：必须出现 draft_probe，且说清它量的是「相对谁走了多少」。
+  assert.match(persona, /draft_probe/, '提示词没提 draft_probe')
+  assert.match(persona, /相对/, '提示词没强调「相对基准」量')
+  // 认可：必须出现 approve，且说清「认可布局 ≠ 认可周围全部实现」。
+  assert.match(persona, /approve/, '提示词没给认可的做法')
+  assert.match(persona, /认可一处布局\s*≠?\s*.*全部实现|不等于认可/, '提示词没说清认可的范围边界')
+  // 局部改：必须出现 draft_patch，并说清它会挡越界改动。
+  assert.match(persona, /draft_patch/, '提示词没提 draft_patch')
 })
 
 test('提示词：长度控制在预算内', () => {
   // 每轮对话都要付这份 token。超预算时宁可删例子，也不要让它悄悄涨回去。
+  //
+  // 这一版的预算从 3340 涨到 6300，**是有意的，理由要写清楚**：
+  //   + 新增了「谁决定下一步」（取代原来那八行分步教学）
+  //   + 新增了登记意图（task/delivery/inputs/observables）——这是补上
+  //     「没建出来的机构查不出来」那个洞的入口
+  //   + 新增了量测（draft_probe）与认可/局部改（approve / draft_patch）
+  //   − 删掉了原来七步的分步教学（「1 设想构型 3–8 件…」到「7 仿真自查」），
+  //     那部分**改由工具每轮动态给出**，不再整段常驻——这才是省 token 的地方：
+  //     静态提示词只讲规则，具体这一轮做什么由「下一步」那一行负责。
+  //
+  // 净结果是变长了，但这笔钱花在「判据从哪来」上，而不是花在重复的操作教学上。
+  // 真要再加内容，先想清楚能不能挪进工具输出。
   const persona = personaText()
-  // 3175 是这一版实测的长度。此前摘要里记的「2100 字」是**数错了**：
-  // 那段正则没有正确截断 YAML 块标量，既少算了正文、又会把别的配置块算进来。
-  // 预算按实测上浮 5% 兜住——真要加内容，先删一段旧的再加。
-  assert.ok(persona.length <= 3340, `提示词 ${persona.length} 字，超出 3340 的预算`)
+  assert.ok(persona.length <= 6300, `提示词 ${persona.length} 字，超出 6300 的预算`)
 })
 
 test('提示词：焊死/一体的两件说得出怎么声明，而且别拿 insert 顶', () => {
   // 真板子 121 条穿模里最大的一类是「本来就该焊在一起」。提示词以前对此沉默，
   // 模型只会「挪开」；运行时提示又让它写 insert——那是轴套装孔，两个盒子走不通。
+  //
+  // 现在这句挪到了 links 的 schema 说明里（那里才是它该待的地方：
+  // 写错的时候正好在眼前），所以两处都查：提示词或 workspace schema 任一有即可。
   const persona = personaText()
-  assert.match(persona, /kind:"weld"/, '提示词没给出焊死/一体的声明写法 links:[{a,b,kind:"weld"}]')
-  assert.match(persona, /weld.*别用 insert/s, '提示词没说清 insert 不是用来声明一体的')
+  const combined = `${persona}\n${toolSchemaText()}`
+  assert.match(combined, /kind:"weld"/, '没给出焊死/一体的声明写法 links:[{a,b,kind:"weld"}]')
+  assert.match(combined, /weld.*别用 insert|别用 insert.*weld/s, '没说清 insert 不是用来声明一体的')
 })
+}
+
+// ---- 设计状态 / 量测 / 调度（R1–R3 的回归）-----------------------------------
+//
+// 这一段盯的是这一版最核心的行为改变：**判据从「板上有什么」翻到「用户要什么」**。
+// 所有用例都从公开入口进（normalize / probeMotion / nextStep），不测内部函数——
+// 内部函数改了实现细节不该让这些结论跟着变。
+{
+  /** 一台最小的 Y 轴进给：底座不走，丝杠转，螺母走，滑台在螺母上面。 */
+  const feed = (extra) => {
+    const spec = {
+      parts: [
+        { id: 'base', label: '底座', shape: 'plate', dims: [300, 200, 20], at: [0, 0, 0], role: 'fix' },
+        { id: 'screw', label: '丝杠', shape: 'screw', dims: [16, 300], lead: 5, rot: [0, 90, 0], at: [0, 0, 100], role: 'drive' },
+        { id: 'nut', label: '螺母', shape: 'nut', dims: [13, 10], spec: 'M8', mount: { on: 'screw' }, role: 'drive' },
+        { id: 'saddle', label: '滑台', shape: 'plate', dims: [160, 120, 15], at: [0, 0, 120], role: 'act' },
+      ],
+      links: extra.links || [],
+      design: {
+        requirements: {
+          task: 'motion',
+          delivery: 'concept',
+          inputs: [{ id: 'in1', kind: 'rotation', part: 'screw', value: 2, unit: 'rev' }],
+          observables: [{ id: 'o1', part: 'saddle', frame: 'base', quantity: 'displacement', expect: 10, tol: 0.5 }],
+          ...(extra.requirements || {}),
+        },
+      },
+    }
+    const result = normalize(spec)
+    assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.error))
+    return result.board
+  }
+
+  test('量测：丝杠转两圈，螺母走 lead×圈数，滑台没连上就不走', () => {
+    // 这是这一版存在的理由。上一版里 slides 只在 shape==="rack" 时生成，
+    // 丝杠/螺母/滑台全落在形状白名单外，于是「丝杠转、滑台不走」永远量不出来。
+    const board = feed({ links: [] })
+    const probe = probeMotion(board)
+    assert.equal(probe.ok, true, probe.why)
+    assert.equal(probe.actual, 0, '滑台没和螺母连接，不该动')
+    // 螺母自己走了 5mm/圈 × 2 圈 = 10mm
+    const nut = probe.movedParts.find((item) => item.id === 'nut')
+    assert.ok(nut, '螺母应当被丝杠带走了')
+    assert.ok(Math.abs(nut.moved - 10) < 0.01, `螺母应当走 10mm，实际 ${nut.moved}`)
+  })
+
+  test('量测：把螺母和滑台连起来，滑台走 10mm 且判通过', () => {
+    const board = feed({ links: [{ a: 'nut', b: 'saddle', kind: 'bolt' }] })
+    const probe = probeMotion(board)
+    assert.equal(probe.status, 'passed', probe.why)
+    assert.ok(Math.abs(probe.actual - 10) < 0.01, `滑台应当走 10mm，实际 ${probe.actual}`)
+    // 预期是程序按导程推出来的，不是模型写死的
+    assert.equal(probe.expected, 10)
+  })
+
+  test('断点：螺母走了、滑台没动 → 直接说是缺一条连接，而不是只报「差 10」', () => {
+    // 「差 10mm」这句话在三种完全不同的机器上都成立，照着它修会去改导程；
+    // 真正该修的是「少一条 links」。断点必须指向关系，不能只指向数字。
+    const board = feed({ links: [] })
+    const probe = probeMotion(board)
+    const blocker = firstBreak(board, probe)
+    assert.equal(blocker.code, 'target-not-driven', `实际断点：${blocker.code} / ${blocker.message}`)
+    assert.match(blocker.message, /nut|螺母/, '应当点名是螺母走了而滑台没走')
+    assert.match(blocker.hint, /links|place/, '应当给出可执行的修法')
+  })
+
+  test('断点：基准件被刚接进传动链 → 报 frame-moved，比「没动」更根本', () => {
+    // 底座和滑台用 bolt 连起来，于是整台机器跟着滑台平移。
+    // 这时「滑台相对底座走了多少」这句话本身失效了——必须先报基准被带动。
+    const board = feed({ links: [{ a: 'nut', b: 'saddle', kind: 'bolt' }, { a: 'saddle', b: 'base', kind: 'bolt' }] })
+    const probe = probeMotion(board)
+    const blocker = firstBreak(board, probe)
+    assert.equal(blocker.code, 'frame-moved', `实际断点：${blocker.code} / ${blocker.message}`)
+    assert.match(blocker.message, /base|底座/, '应当点名被带动的基准件')
+  })
+
+  test('断点：另一个落地件被带动也要报（不只查量测基准那一件）', () => {
+    // 上一条走的是 `frameMoved` 分支（量测基准自己动了）。
+    // 这一条走的是**另一个**分支：量测基准 `base` 没动，但**别的落地件**被滑台带走了。
+    //
+    // 为什么必须单独测：两个分支的判据不同（一个比 frame 的位移，一个扫全板落地件），
+    // 变异测试证明过——把 fixedMoves 这一支整段关掉，只测 frameMoved 的用例照样全绿。
+    // 「检查器在靶点被破坏时不响」是最坏的一种测试。
+    const result = normalize({
+      parts: [
+        { id: 'base', label: '底座', shape: 'plate', dims: [300, 200, 20], at: [0, 0, 0], role: 'fix' },
+        // 第二块"落地"板：它没有任何宿主，所以按判据就是不该动的件
+        { id: 'stand', label: '立板', shape: 'plate', dims: [20, 120, 160], at: [-140, 0, 80], role: 'fix' },
+        { id: 'screw', label: '丝杠', shape: 'screw', dims: [16, 300], lead: 5, rot: [0, 90, 0], at: [0, 0, 100], role: 'drive' },
+        { id: 'nut', label: '螺母', shape: 'nut', dims: [13, 10], spec: 'M8', mount: { on: 'screw' }, role: 'drive' },
+        { id: 'saddle', label: '滑台', shape: 'plate', dims: [160, 120, 15], at: [0, 0, 120], role: 'act' },
+      ],
+      // 滑台被螺母带着走，而滑台又和「立板」刚接 —— 立板被一起带走
+      links: [
+        { a: 'nut', b: 'saddle', kind: 'bolt' },
+        { a: 'saddle', b: 'stand', kind: 'bolt' },
+      ],
+      design: {
+        requirements: {
+          task: 'motion',
+          delivery: 'concept',
+          inputs: [{ id: 'in1', kind: 'rotation', part: 'screw', value: 2, unit: 'rev' }],
+          observables: [{ id: 'o1', part: 'saddle', frame: 'base', quantity: 'displacement', expect: 10, tol: 0.5 }],
+        },
+      },
+    })
+    assert.equal(result.ok, true, JSON.stringify(result.error))
+    const probe = probeMotion(result.board)
+    // 量测基准 base 自己没动（它没被连进去）——所以这一条**不是** frameMoved 那条路
+    assert.ok(probe.frameMoved < 0.01, `base 不该动，实际动了 ${probe.frameMoved}`)
+    assert.ok(probe.fixedMoves.length > 0, `立板被带走了却没进 fixedMoves：${JSON.stringify(probe.fixedMoves)}`)
+    assert.equal(probe.fixedMoves[0].id, 'stand')
+    const blocker = firstBreak(result.board, probe)
+    assert.equal(blocker.code, 'frame-moved', `实际断点：${blocker.code} / ${blocker.message}`)
+    assert.match(blocker.message, /stand|立板/, '应当点名被带走的那个落地件')
+  })
+
+  test('量测：没有输入就是没有读数，绝不编一个转速出来', () => {
+    // 用户准则级要求：「没有 spin 就什么都不算」。
+    // 旧版实测过：一块只有底座 + 两个方柱的板子，motor 为 null，
+    // simulate 仍然报出 2380.3rpm —— 那个数会被拿去选电机、判堵转。
+    const result = normalize({
+      parts: [
+        { id: 'a', shape: 'plate', dims: [80, 80, 10] },
+        { id: 'b', shape: 'box', dims: [20, 20, 60] },
+      ],
+    })
+    const sim = simulate(result.board, { duration: 2 })
+    assert.equal(sim.motor, null, '没有动力源时 motor 必须是 null')
+    assert.equal(sim.result.rpm, null, '没有动力源时不许给出转速')
+    // 有 spin 的板子照常算——别把这条闸门做成「一律不算」
+    const driven = normalize({
+      parts: [
+        { id: 'g1', shape: 'gear', dims: [60, 16], teeth: 20, spin: 1440 },
+        { id: 'g2', shape: 'gear', dims: [120, 16], teeth: 40, at: [90, 0, 0] },
+      ],
+      links: [{ a: 'g1', b: 'g2', kind: 'mesh' }],
+    })
+    const sim2 = simulate(driven.board, { duration: 2 })
+    assert.ok(sim2.motor, '有 spin 时应当认出动力源')
+    assert.ok(sim2.result.rpm > 0, '有动力源时应当算出转速')
+  })
+
+  test('设计状态：merge 而不是替换，认可的条目漏写即保留', () => {
+    // 「用户认可了布局，模型下一轮只改一处」——这一条成立与否全看 merge 语义。
+    const first = applyEdits({ parts: [], links: [] }, {
+      parts: [{ id: 'p1', shape: 'plate', dims: [80, 60, 10] }],
+      design: {
+        requirements: { task: 'motion', delivery: 'concept' },
+        decisions: [{ id: 'layout-v1', label: '布局', status: 'approved', invariants: ['part:p1@at'] }],
+      },
+    })
+    assert.equal(first.ok, true, JSON.stringify(first.error))
+    // 第二轮只改一个无关字段，**完全没提 decisions**
+    const second = applyEdits(
+      { ...first.spec, ...normalize(first.spec).board, rev: 1 },
+      { design: { requirements: { purpose: '切竹管' } } },
+    )
+    assert.equal(second.ok, true, JSON.stringify(second.error))
+    const design = second.spec.design
+    assert.equal(design.decisions.length, 1, 'approved 的决定不能被静默丢掉')
+    assert.equal(design.decisions[0].status, 'approved')
+    assert.equal(design.requirements.task, 'motion', '没提到的 requirements 字段要接着上一版')
+    assert.equal(design.requirements.purpose, '切竹管', '提到的字段要更新')
+  })
+
+  test('设计状态：这一轮**写了** decisions 但漏掉某条 approved —— 那条仍然保留', () => {
+    // 和上一条是**两条不同的路**，必须分开测：
+    //   上一条：patch 里根本没有 decisions 这个键 → 走 base 克隆。
+    //   这一条：patch 里有 decisions，但只写了一条新的 → 走 mergeDecisions。
+    //
+    // 变异测试证明过这两条路的覆盖不能互相顶替：把 mergeDecisions 改成
+    // 「只留这次传进来的」（等于每轮重建），上一条用例照样全绿——
+    // 因为它的 patch 压根没进 mergeDecisions。这是「测试在靶点被破坏时不响」的典型。
+    const first = applyEdits({ parts: [], links: [] }, {
+      parts: [{ id: 'p1', shape: 'plate', dims: [80, 60, 10] }],
+      design: {
+        requirements: { task: 'motion', delivery: 'concept' },
+        decisions: [
+          { id: 'layout-v1', label: '布局', status: 'approved', scope: 'layout', invariants: ['part:p1@at'] },
+        ],
+      },
+    })
+    assert.equal(first.ok, true, JSON.stringify(first.error))
+    const base = { ...normalize(first.spec).board, rev: 1 }
+    // 这一轮明确写了一组 decisions，但**只写新的那条**，没复述 layout-v1
+    const second = applyEdits(base, {
+      design: { decisions: [{ id: 'motor-side', label: '电机放左侧', status: 'proposed' }] },
+    })
+    assert.equal(second.ok, true, JSON.stringify(second.error))
+    const byId = new Map(second.spec.design.decisions.map((item) => [item.id, item]))
+    assert.ok(byId.has('motor-side'), '新写的决定要进去')
+    const kept = byId.get('layout-v1')
+    assert.ok(kept, `漏写的 approved 决定被丢掉了——「保留这个只改那里」会因此失效`)
+    assert.equal(kept.status, 'approved', 'approved 不能被降级成 proposed')
+  })
+
+  test('不变量：认可过的零件被挪走 → 报越界；只改尺寸 → 不算越界', () => {
+    const before = feed({ links: [{ a: 'nut', b: 'saddle', kind: 'bolt' }] })
+    before.design.decisions = [{
+      id: 'layout-v1',
+      label: '布局',
+      status: 'approved',
+      scope: 'layout',
+      invariants: ['part:saddle@at'],
+    }]
+    // 只改厚度：位置没动 → 不该报
+    const resized = normalize({
+      ...JSON.parse(JSON.stringify({ parts: before.parts, links: before.links, design: before.design })),
+      parts: before.parts.map((part) => (part.id === 'saddle' ? { ...part, dims: [160, 120, 25] } : part)),
+    })
+    assert.equal(resized.ok, true)
+    const clean = invariantViolations(before, resized.board, before.design.decisions)
+    assert.equal(clean.length, 0, `只改厚度不该报越界，实际：${JSON.stringify(clean.map((v) => v.message))}`)
+    // 挪走：位置动了 → 必须报
+    const moved = normalize({
+      parts: before.parts.map((part) => (part.id === 'saddle' ? { ...part, at: [120, 0, 120] } : part)),
+      links: before.links,
+      design: before.design,
+    })
+    assert.equal(moved.ok, true)
+    const violations = invariantViolations(before, moved.board, before.design.decisions)
+    assert.ok(violations.length > 0, '挪动认可过的零件却没报越界')
+    assert.match(violations[0].message, /saddle/, '越界提示要点名是哪一件')
+  })
+
+  test('调度：下一步只给一条，且「传动断了」排在「补螺孔」前面', () => {
+    // 用户明确反对「照阶段编号补越来越不重要的细节」。
+    // 这里给一块同时有断链和软问题的板子，下一步必须是断链那一条。
+    const board = feed({ links: [] })
+    const step = nextStep(board)
+    assert.equal(step.ok, true)
+    assert.ok(step.item, '应当给出下一步')
+    assert.ok(
+      ['target-not-driven', 'no-nut', 'lead-missing', 'no-input', 'obligation-open'].includes(step.item.code),
+      `下一步应当是功能/断点类，实际 ${step.item.code}：${step.item.message}`,
+    )
+    // 不能是「局部细节」那一档
+    assert.notEqual(step.item.priority, 5, '还有断链时不该先补局部细节')
+  })
+
+  test('调度：交付等级决定分母，构想级做完就是做完', () => {
+    // 阶段序号不等于完成率——这是用户明确要求改掉的。
+    const board = feed({ links: [{ a: 'nut', b: 'saddle', kind: 'bolt' }] })
+    board.design.requirements.delivery = 'concept'
+    const concept = completionOf(board.design)
+    assert.equal(concept.level, 'concept')
+    assert.ok(concept.total > 0, '构想级应当有可评估的义务')
+    assert.ok(concept.required.length < 5, '构想级要求的面应当比制造级窄')
+    // 同一个任务切成制造级：分母变大，说明要求变严了
+    board.design.requirements.delivery = 'manufacturing'
+    const manufacturing = completionOf(board.design)
+    assert.ok(
+      manufacturing.total > concept.total,
+      `制造级的要求项(${manufacturing.total})应当多于构想级(${concept.total})`,
+    )
+  })
+
+  test('调度：没定交付等级时不报完成率，而不是报一个小数', () => {
+    // 「还没定等级」和「做砸了」是两件事。报 0% 会让人以为做错了。
+    const board = feed({ links: [] })
+    board.design.requirements.delivery = ''
+    const completion = completionOf(board.design)
+    assert.equal(completion.ratio, null, '没定交付等级时完成率必须是 null')
+    assert.equal(completion.evaluable, false)
+  })
+
+  // ---- 下面三条是从**真实台式铣床板**上抓出来的，每一对都对应一次实测误判 ----
+  //
+  // 这三条的共同点：程序报了一个板上根本不存在的错误，或者漏掉了一个真实的问题。
+  // 它们不是构造出来的边界用例，是那一版在真板上跑出来的原样。
+
+  test('真实板修正①：装在丝杠上的**电机**不是螺母，不该被丝杠带着走', () => {
+    // 真实板上「Y 步进电机」写的是 mount:{on:"Y 丝杠"}，并且有 spin。
+    // 一旦被当成螺母，量出来就是「电机沿轴走了 150mm」——
+    // 而电机是钉在机架上的，它根本不走。
+    const board = normalize({
+      parts: [
+        { id: 'base', shape: 'plate', dims: [300, 200, 20], at: [0, 0, 0] },
+        { id: 'screw', shape: 'screw', dims: [16, 300], lead: 5, rot: [0, 90, 0], at: [0, 0, 100] },
+        // 电机：装在丝杠上、有 spin —— 它是源
+        { id: 'motor', shape: 'cylinder', dims: [50, 60], spin: 200, mount: { on: 'screw', along: 150 } },
+        // 要量的那件：给一个（不动的）鞍座，好让 probeMotion 有观测目标
+        { id: 'saddle', shape: 'plate', dims: [160, 120, 15], at: [0, 0, 120] },
+      ],
+      design: { requirements: {
+        task: 'motion', delivery: 'concept',
+        inputs: [{ id: 'in1', kind: 'rotation', part: 'screw', value: 2, unit: 'rev' }],
+        observables: [{ id: 'o1', part: 'saddle', frame: 'base', quantity: 'displacement', expect: 10, tol: 0.5 }],
+      } },
+    })
+    assert.equal(board.ok, true, JSON.stringify(board.error))
+    const probe = probeMotion(board.board)
+    const motor = (probe.movedParts || []).find((item) => item.id === 'motor')
+    assert.ok(!motor || Math.abs(motor.moved) < 0.01, `电机不该沿轴走，实际走了 ${motor && motor.moved}mm`)
+    // 而且没有螺母时应当如实说「没有螺母」，而不是编一个
+    const note = (probe.notes || []).find((item) => item.code === 'no-nut')
+    assert.ok(note, `丝杠上没有螺母时应当报 no-nut，实际 notes：${JSON.stringify(probe.notes)}`)
+    // 断点也要指到 no-nut（不是「滑台没动」——那是下游症状）
+    const blocker = firstBreak(board.board, probe)
+    assert.equal(blocker.code, 'no-nut', `实际断点：${blocker.code} / ${blocker.message}`)
+  })
+
+  test('真实板修正②：同轴（coaxial）不是刚性连接——同轴不等于一起动', () => {
+    // 「同轴只证同轴，传扭需要独立依据」。落到姿态推演上就是：
+    // coaxial 不能进刚性边。写成「同轴 = 一起动」的后果，在真实板上是
+    // 「p9 被 p14 和 p22 同时带到两个不同位置」——程序自己造的过约束。
+    //
+    // ⚠ 这条测试必须让 coaxial **单独决定**两件是否连在一起，否则测不到：
+    // 之前用「螺母 mount 在丝杠上 + coaxial」，螺母早就走 mount 那条路被摘掉了，
+    // 于是把 RIGID_LINKS 加上 coaxial 也照样全绿（变异测试实测逃逸）。
+    //
+    // 构造：一根轴自己转；一个带轮**只**靠 coaxial 声明和轴同轴，没有任何
+    // mount/place/insert；带轮压在底座上（place）。于是：
+    //   对：coaxial 不进刚性边 → 轴转、带轮不动 → 底座不动，无冲突
+    //   错：coaxial 进刚性边   → 轴一转就把带轮（进而把底座）带着走，
+    //                            而底座是 grounding，被带走就报 frame-moved
+    const board = normalize({
+      parts: [
+        { id: 'base', shape: 'plate', dims: [300, 200, 20], at: [0, 0, 0] },
+        { id: 'shaft', shape: 'rod', dims: [20, 300], rot: [0, 90, 0], at: [0, 0, 100] },
+        // 带轮：不 mount 不 insert，只有一条 coaxial 声明
+        { id: 'pulley', shape: 'pulley', dims: [80, 30], at: [0, 0, 100], rot: [0, 90, 0] },
+      ],
+      links: [{ a: 'shaft', b: 'pulley', kind: 'coaxial' }],
+      design: { requirements: {
+        task: 'motion', delivery: 'concept',
+        inputs: [{ id: 'in1', kind: 'rotation', part: 'shaft', value: 2, unit: 'rev' }],
+        // 量带轮相对底座——它不该动
+        observables: [{ id: 'o1', part: 'pulley', frame: 'base', quantity: 'displacement', expect: 0, tol: 0.5 }],
+      } },
+    })
+    assert.equal(board.ok, true, JSON.stringify(board.error))
+    const probe = probeMotion(board.board)
+    const shaft = (probe.movedParts || []).find((item) => item.id === 'shaft')
+    assert.ok(shaft && Math.abs(shaft.angle) > 1, '轴应当转起来')
+    // 关键判据：**转角**有没有传到带轮。
+    //
+    // 同轴件绕自己的轴心转，**位置不变**——所以只查「平移了多少」测不出来
+    // （变异测试实测：把 coaxial 放进 RIGID_LINKS，所有位移断言照样全绿）。
+    // 真正的差别在转角：进了刚性边，轴转 720°，带轮也被转 720°。
+    // 而「同轴」本身不传扭——带轮要么另有传动副（belt/mesh），
+    // 要么它就该是静止的。
+    const pulley = (probe.movedParts || []).find((item) => item.id === 'pulley')
+    assert.ok(
+      !pulley || Math.abs(pulley.angle) < 0.01,
+      `同轴不传扭：带轮不该跟着轴转，实际转了 ${pulley && pulley.angle}°`,
+    )
+    assert.ok(Math.abs(probe.actual) < 0.01, `带轮相对底座不该动，实际 ${probe.actual}`)
+    assert.deepEqual(probe.conflicts, [], `不该有过约束，实际：${JSON.stringify(probe.conflicts.map((c) => c.message))}`)
+  })
+
+  test('真实板修正③：place 是落位参考面，不是刚性连接——鞍座落在底座上仍然能走', () => {
+    // 真实板上「Y 鞍座」写的是 place:{on:"底座/top"}：它落在底座上，
+    // 但它要沿 Y 走。把 place 当刚性边，鞍座就被钉死在底座上了。
+    //
+    // 那为什么以前要建这条边？因为**旧版只有 place 能表达「跟着宿主走」**。
+    // 现在 links 的 bolt/press/weld 专门表达刚性，place 就该退回它本来的语义。
+    const board = normalize({
+      parts: [
+        { id: 'base', shape: 'plate', dims: [300, 200, 20], at: [0, 0, 0] },
+        { id: 'screw', shape: 'screw', dims: [16, 300], lead: 5, rot: [0, 90, 0], at: [0, 0, 40] },
+        { id: 'nut', shape: 'nut', dims: [13, 10], spec: 'M8', mount: { on: 'screw' } },
+        // 鞍座落在底座上（place），同时栓在螺母上（bolt）
+        { id: 'saddle', shape: 'plate', dims: [160, 120, 15], place: { on: 'base/top' } },
+      ],
+      links: [{ a: 'nut', b: 'saddle', kind: 'bolt' }],
+      design: { requirements: {
+        task: 'motion', delivery: 'concept',
+        inputs: [{ id: 'in1', kind: 'rotation', part: 'screw', value: 2, unit: 'rev' }],
+        observables: [{ id: 'o1', part: 'saddle', frame: 'base', quantity: 'displacement', expect: 10, tol: 0.5 }],
+      } },
+    })
+    assert.equal(board.ok, true, JSON.stringify(board.error))
+    const probe = probeMotion(board.board)
+    assert.deepEqual(probe.conflicts, [], `不该有过约束，实际：${JSON.stringify(probe.conflicts.map((c) => c.message))}`)
+    assert.ok(Math.abs(probe.actual - 10) < 0.01, `落在底座上的鞍座应当能走 10mm，实际 ${probe.actual}`)
+  })
 }
 
 // ---- 轴够不够长（reach）-------------------------------------------
