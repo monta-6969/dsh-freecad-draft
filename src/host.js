@@ -282,6 +282,7 @@ import {
 } from './core.js'
 import { nextStep, nextStepText } from './workflow.js'
 import { designIsEmpty } from './design.js'
+import { ordersText } from './orders.js'
 
 const HISTORY_KEEP = 30
 const RENDER_KEEP = 12
@@ -956,6 +957,12 @@ export function digestText(board, paths, options) {
     })
     lines.push(`已认可：${items.join('；')}${approved.length > 4 ? ' …' : ''}`)
   }
+  // 外包工单：派出去的那几件卡在哪。
+  //
+  // 这一段和调度里的 order-* 分工不同：调度只报**一条**最该做的；
+  // 摘要里把这个板上所有在途工单列出来，主代理才不用去翻 design.orders。
+  const orderLines = ordersText(board.design && board.design.orders, board.rev)
+  if (orderLines) lines.push(`外包：\n${orderLines}`)
   // 子代理画的板：主代理回读到的是「谁画的」，不然它会以为是自己画的。
   const authored = authorshipText(board)
   if (authored) lines.push(`作者：${authored}`)

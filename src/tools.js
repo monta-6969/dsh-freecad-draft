@@ -56,6 +56,7 @@ import { DELIVERY_KEYS, DELIVERY_LEVELS, TASK_KEYS, TASK_KINDS, RELATION_KEY_LIS
 import { measureText, probeLoad, probeLocate, probeMotion } from './measure.js'
 import { probeRealization } from './envelope.js'
 import { nextStep, nextStepText, completionOf } from './workflow.js'
+import { mergeOrder, ordersText, orderProgressOf, proposeCandidate, acceptCandidate } from './orders.js'
 
 export const name = 'draft-tools'
 // 只硬依赖 tools。subagents 用 ctx.get 按需取：没有它照样画草稿，只是没法把子代理
@@ -1639,6 +1640,368 @@ export function apply(ctx, rawConfig) {
       }
     },
   })
+
+  // ---- draft_order：把非标零件外包给干净子代理 --------------------------------
+  //
+  // 一块真板上总有几件不属于这套形状库：螺旋叶片、异形机架、铸造件。
+  // 用 box/cylinder 硬凑的是**假几何**——看着像，尺寸是编的，
+  // 下游所有量测、装配序列、穿模检查都建在那个编出来的数上。
+  //
+  // 这一层做的不是「派个活」，而是**把边界说清楚**：
+  // 只给这件零件要什么、局部基准是谁、和谁对接、包络多大、怎么验收。
+  // 整块 164 件的板不给它——给了它就会按自己的理解重画整体。
+  //
+  // 两个动作合一（action: draft / submit）：
+  //   主代理用 draft 下单，子代理用 submit 交候选。
+  // 分两个工具会把「同一份协议」拆两处，改一处忘一处。
+  ctx.tools.register({
+    name: 'draft_order',
+    description: [
+      '把这块板上不属于形状库的零件**外包**给一个干净的子代理去画，或者（子代理侧）把画好的候选交回来。',
+      '',
+      '为什么要有它：螺旋叶轮、异形机架这类东西用 box/cylinder 硬凑出来的是假几何，',
+      '下游量测、装配序列、穿模检查全建在那个编出来的尺寸上。',
+      '',
+      'action:"draft"（主代理）—— 下单。会写进 design.orders 并**记下 baseRev**。',
+      '  必须点名 parts、frame（局部基准）、bounds（包络）、ports（和谁对接）、checks（验收项）。',
+      '  缺这些这一单派出去也画不准：子代理看不到邻居，画多大都没人拦。',
+      '  下单后把返回的 handoff 原样给子代理（别给整块板）。',
+      '',
+      'action:"submit"（子代理）—— 交候选。**不会直接改总板**，只做校验。',
+      '  必须带 baseRev 且等于当前 rev，否则拒收：你画了十分钟，总板可能已经往前走了三版，',
+      '  按旧版坐标合进去就错位了。这是「过期候选不得覆盖总板」的字面意思。',
+      '  只收工单点名的那几件；接口必须交回；包络超了拒收。',
+      '',
+      '收下之后主代理用 draft_accept 合并。',
+    ].join('\n'),
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['draft', 'submit'], description: 'draft = 下单（主代理）；submit = 交候选（子代理）。' },
+        id: { type: 'string', description: '工单 id，如 "impeller"、"frame-casting"。' },
+        parts: {
+          type: 'array',
+          description: 'action:"draft"：这一单负责**哪几件**（零件 id 字符串）。必须点名——不点名就不知道回来的是哪一件。'
+            + ' action:"submit"：交回来的零件（每件照常写 shape/dims/at/…）。',
+          items: {},
+        },
+        frame: { type: 'string', description: 'action:"draft"：局部基准——这件靠总板上哪一件定位。子代理只在这个坐标系里画。' },
+        bounds: {
+          type: 'array',
+          description: 'action:"draft"：包络 [x,y,z]（mm）。子代理看不到邻居，这是**唯一**的边界，超了会被拒收。',
+          items: { type: 'number' },
+        },
+        ports: {
+          type: 'array',
+          description: 'action:"draft"：和谁对接 [{id,mate,spec,at}]；action:"submit"：实测接口 [{id,mate,at,actual}]。'
+            + ' 只给零件不给接口，主程序不知道它该装到哪——这单就白做了。',
+          items: { type: 'object' },
+        },
+        checks: {
+          type: 'array',
+          description: 'action:"draft"：验收项 [{statement,part,quantity,max,min}]。**好听的话不算验收项**，能机检的数值才算。',
+          items: { type: 'object' },
+        },
+        brief: { type: 'string', description: 'action:"draft"：给子代理的说明，一句话说清这件是干什么的。' },
+        tools: {
+          type: 'array',
+          description: 'action:"draft"：允许子代理用的工具名。默认只给画图那几件，别让它把时间花在导出/动画上。',
+          items: { type: 'string' },
+        },
+        baseRev: { type: 'number', description: 'action:"draft"：基于哪一版开单，默认当前 rev。action:"submit"：**必填**，你基于哪一版画的。' },
+        operationId: { type: 'string', description: '同一个 id 的候选再交一次算「改那一单」，不算又一件。' },
+        notes: { type: 'array', description: 'action:"submit"：你是怎么保证尺寸的（主代理回读时要能看懂，而不是照单全收）。', items: { type: 'string' } },
+        warnings: { type: 'array', description: 'action:"submit"：画的时候有哪些地方是估的、没把握的。', items: { type: 'string' } },
+      },
+      required: ['action', 'id'],
+    },
+    output: draftOutput,
+    isConcurrencySafe: () => false,
+    timeoutMs: 20000,
+    async execute(args, exec) {
+      try {
+        const target = await boardOf(exec)
+        const dir = target.dir
+        return await withBoardLock(dir, async () => {
+          const previous = await readBoard(dir)
+          if (!previous) {
+            return errorValue({ code: 'DRAFT_EMPTY', message: '这块板还是空的：先 draft 画出基准和执行件，再来给非标零件下单。' })
+          }
+          const orderId = String((args && args.id) || '').trim()
+          const existing = Array.isArray(previous.design && previous.design.orders) ? previous.design.orders : []
+          const order = existing.find((item) => item && item.id === orderId)
+
+          // ---- 下单 ----------------------------------------------------------
+          if (!args || args.action !== 'submit') {
+            const framed = args && typeof args.frame === 'string' ? args.frame.trim() : ''
+            if (framed && !previous.parts.some((part) => part.id === framed)) {
+              return errorValue({
+                code: 'DRAFT_INVALID',
+                field: 'frame',
+                message: `局部基准「${framed}」不在板上。子代理要靠它对位——基准件不存在，它画出来的坐标就没有参照。`,
+              })
+            }
+            const request = {
+              ...args,
+              baseRev: Number.isInteger(args && args.baseRev) ? args.baseRev : previous.rev,
+              // 默认工具集：只给画图和读板。不给导出/动画，它就没法把时间花在别的事上。
+              tools: Array.isArray(args && args.tools) && args.tools.length
+                ? args.tools
+                : ['draft', 'draft_peek', 'draft_probe'],
+            }
+            const merged = mergeOrder(existing, request)
+            if (!merged.ok) return errorValue(merged.error)
+            const edited = applyEdits(previous, { design: { orders: merged.orders } })
+            if (!edited.ok) return errorValue(edited.error)
+            const normalized = normalize(edited.spec, { maxParts: options.maxParts })
+            if (!normalized.ok) return errorValue(normalized.error)
+            const board = normalized.board
+            board.rev = previous.rev
+            board.updatedAt = new Date().toISOString()
+            board.sessionId = previous.sessionId
+            board.workspaceFile = previous.workspaceFile
+            board.pngHash = previous.pngHash
+            board.warnings = normalized.warnings
+            const paths = await ensureDirs(dir)
+            await writeBoard(dir, board)
+            const digest = digestText(board, paths, { previous })
+            await writeDigest(dir, digest)
+            const state = ordersText(merged.orders, previous.rev)
+            return {
+              ok: true,
+              rev: board.rev,
+              order: merged.order,
+              orders: merged.orders.map((item) => ({ id: item.id, status: item.status, parts: item.parts, baseRev: item.baseRev })),
+              // 这一段是**给主代理转述给子代理**的：只含它需要的，不含整块板。
+              handoff: {
+                id: merged.order.id,
+                brief: merged.order.brief,
+                frame: merged.order.frame,
+                bounds: merged.order.bounds,
+                ports: merged.order.ports,
+                checks: merged.order.checks,
+                tools: merged.order.tools,
+                baseRev: merged.order.baseRev,
+                note: '把这一段给子代理，不要给整块板——给了它就会按自己的理解重画整体。',
+              },
+              text: `工单「${merged.order.id}」已下单（baseRev ${merged.order.baseRev}）\n`
+                + `  点名：${merged.order.parts.join('、')} · 基准：${merged.order.frame || '（没写，它自己定绝对位置——通常不对）'}`
+                + ` · 包络：${(merged.order.bounds || []).join('×') || '（没写，画多大都没人拦）'}\n`
+                + (state ? `${state}\n` : ''),
+            }
+          }
+
+          // ---- 交候选 --------------------------------------------------------
+          if (!order) {
+            return errorValue({
+              code: 'DRAFT_INVALID',
+              field: 'id',
+              message: `没有「${orderId}」这张工单。先让主代理 draft_order action:"draft" 下单，你才有 parts/frame/bounds/ports 可依。`,
+            })
+          }
+          const proposed = proposeCandidate(order, args, { boardRev: previous.rev })
+          if (!proposed.ok) {
+            return errorValue({
+              code: `DRAFT_ORDER_${proposed.reason.toUpperCase().replace(/-/g, '_')}`,
+              field: 'orders[].candidate',
+              message: `${proposed.message}${proposed.detail ? `：${proposed.detail}` : ''}`
+                + (proposed.reason === 'stale-base'
+                  ? `。本单现在是 baseRev ${previous.rev}，按这一版重画（或让主代理重开一单）再交。`
+                  : ''),
+            })
+          }
+          // 收进板里，但状态还是「已交候选」——**等主代理 draft_accept 才算合并**。
+          const orders = existing.map((item) => {
+            if (!item || item.id !== orderId) return item
+            return { ...item, status: 'submitted', candidate: proposed.candidate }
+          })
+          const edited = applyEdits(previous, { design: { orders } })
+          if (!edited.ok) return errorValue(edited.error)
+          const normalized = normalize(edited.spec, { maxParts: options.maxParts })
+          if (!normalized.ok) return errorValue(normalized.error)
+          const board = normalized.board
+          board.rev = previous.rev
+          board.updatedAt = new Date().toISOString()
+          board.sessionId = previous.sessionId
+          board.workspaceFile = previous.workspaceFile
+          board.pngHash = previous.pngHash
+          board.warnings = normalized.warnings
+          const paths = await ensureDirs(dir)
+          await writeBoard(dir, board)
+          const digest = digestText(board, paths, { previous })
+          await writeDigest(dir, digest)
+          return {
+            ok: true,
+            rev: board.rev,
+            order: { id: orderId, status: 'submitted', baseRev: proposed.candidate.baseRev },
+            candidate: proposed.candidate,
+            text: `候选已收（工单「${orderId}」，baseRev ${proposed.candidate.baseRev}）——**还没进总板**。\n`
+              + `  交回：${proposed.candidate.parts.map((item) => item.id).join('、')}`
+              + ` · 接口 ${proposed.candidate.ports.length} 个\n`
+              + '  等主代理 draft_accept 合并。',
+          }
+        })
+      } catch (error) {
+        return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
+  // ---- draft_accept：把候选并回总板 ------------------------------------------
+  //
+  // 全流程里**唯一**会改总板的那一步。所以它才值得单独一个工具：
+  // 交候选（draft_order action:"submit"）只校验、不写板，
+  // 主代理要能先看一眼「它画的这个能用吗」，再决定合不合。
+  ctx.tools.register({
+    name: 'draft_accept',
+    description: [
+      '把子代理交回的候选**合并进总板**。这是外包流程里唯一会改总板的一步。',
+      '',
+      '只做三件事：工单点名的那几件写进 parts、接口记成关系（from:"measured"）、工单标已合并。',
+      '**其余一律不碰**——总板上别的零件、别的决定、别的义务，一个字段都不动。',
+      '',
+      '会先查过期：候选的 baseRev 必须等于当前 rev。对不上就拒收并说清差了多少，',
+      '因为那份坐标是按旧世界画的，合进去基准就错位了。重开一单再画。',
+      '',
+      '候选原文留在 design.orders[].candidate 里，回读时能看到它到底交了什么。',
+    ].join('\n'),
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        id: { type: 'string', description: '工单 id。' },
+        reject: { type: 'string', description: '不收这一单，并记下原因。' },
+      },
+      required: ['id'],
+    },
+    output: draftOutput,
+    isConcurrencySafe: () => false,
+    timeoutMs: 20000,
+    async execute(args, exec) {
+      try {
+        const target = await boardOf(exec)
+        const dir = target.dir
+        return await withBoardLock(dir, async () => {
+          const previous = await readBoard(dir)
+          if (!previous) return errorValue({ code: 'DRAFT_EMPTY', message: '这块板还是空的：没有可合并的对象。' })
+          const orderId = String((args && args.id) || '').trim()
+          const orders = Array.isArray(previous.design && previous.design.orders) ? previous.design.orders : []
+          const order = orders.find((item) => item && item.id === orderId)
+          if (!order) {
+            return errorValue({ code: 'DRAFT_INVALID', field: 'id', message: `没有「${orderId}」这张工单。` })
+          }
+          const detail = orderProgressOf(order, previous.rev)
+
+          // ---- 拒收 ----------------------------------------------------------
+          if (args && typeof args.reject === 'string' && args.reject.trim()) {
+            const rejected = orders.map((item) => (item && item.id === orderId ? { ...item, status: 'rejected', rejectReason: String(args.reject).trim() } : item))
+            const edited = applyEdits(previous, { design: { orders: rejected } })
+            if (!edited.ok) return errorValue(edited.error)
+            const normalized = normalize(edited.spec, { maxParts: options.maxParts })
+            if (!normalized.ok) return errorValue(normalized.error)
+            const board = normalized.board
+            board.rev = previous.rev
+            board.updatedAt = new Date().toISOString()
+            board.sessionId = previous.sessionId
+            board.workspaceFile = previous.workspaceFile
+            board.pngHash = previous.pngHash
+            board.warnings = normalized.warnings
+            const paths = await ensureDirs(dir)
+            await writeBoard(dir, board)
+            await writeDigest(dir, digestText(board, paths, { previous }))
+            return { ok: true, rev: board.rev, order: { id: orderId, status: 'rejected' }, text: `工单「${orderId}」已拒收：${args.reject}` }
+          }
+
+          if (!order.candidate) {
+            return errorValue({
+              code: 'DRAFT_INVALID',
+              field: 'orders[].candidate',
+              message: `工单「${orderId}」还没有候选可合并（状态：${detail ? detail.statusLabel : '未知'}）。先让子代理 draft_order action:"submit" 交回来。`,
+            })
+          }
+
+          // ---- 合并 ----------------------------------------------------------
+          //
+          // `previous` 是**当前**总板，`previous.rev` 是当前版。
+          // 候选的 baseRev 对不上就拒——这是协议的核心，不是可选项。
+          const merged = acceptCandidate(
+            { parts: previous.parts, design: previous.design },
+            orderId,
+            order.candidate,
+            { boardRev: previous.rev },
+          )
+          if (!merged.ok) return errorValue(merged.error)
+          const edited = applyEdits(previous, { parts: merged.spec.parts, design: merged.spec.design })
+          if (!edited.ok) return errorValue(edited.error)
+          const normalized = normalize(edited.spec, { maxParts: options.maxParts })
+          if (!normalized.ok) return errorValue(normalized.error)
+          const board = normalized.board
+          // **递增 rev**：合并是这一版真正变了，摘要、渲染、右栏都该跟着走。
+          board.rev = previous.rev + 1
+          board.updatedAt = new Date().toISOString()
+          board.sessionId = target.owner.sessionId || undefined
+          noteContributor(board, target.owner, previous)
+          board.warnings = (edited.warnings || []).concat(normalized.warnings || [])
+          // 工单状态从「已交候选」翻成「已合并」，附上这一版是第几版合进去的。
+          board.design = {
+            ...board.design,
+            orders: (Array.isArray(board.design.orders) ? board.design.orders : []).map((item) =>
+              item && item.id === orderId ? { ...item, status: 'merged', mergedRev: board.rev } : item,
+            ),
+          }
+
+          let draftFile = previous && typeof previous.workspaceFile === 'string' ? previous.workspaceFile : ''
+          const workdir = ctx.get('workingDirectory')
+          if (workdir && typeof workdir.ensure === 'function' && exec && exec.agent) {
+            try {
+              const cwd = await workdir.ensure(exec.agent)
+              if (cwd) {
+                if (!draftFile) draftFile = path.join(cwd, 'drafts', `${draftSlug(board.title)}.draftboard`)
+                await writeDraftFile(draftFile, draftFileText(board))
+                board.workspaceFile = draftFile
+              }
+            } catch {
+              draftFile = ''
+            }
+          }
+          const png = renderPng(board, { width: options.imageWidth, height: Math.round(options.imageWidth * 0.75) })
+          board.pngHash = hashOf(png)
+          const paths = await ensureDirs(dir)
+          await writeBoard(dir, board)
+          const pngPath = await writeRender(dir, board.rev, png)
+          const digest = digestText(board, paths, { previous })
+          await writeDigest(dir, digest)
+          const step = nextStep(board, { previous })
+          const summary = summarize(board)
+          const value = {
+            ok: true,
+            rev: board.rev,
+            title: board.title,
+            level: summary.level,
+            count: summary.count,
+            added: merged.added,
+            updated: merged.updated,
+            phase: step.phase,
+            phaseLabel: step.phaseLabel,
+            warnings: board.warnings,
+            digest,
+            // 合并完就该看见这块板自己怎么说下一步——外包回来的东西是**真几何**了，
+            // 那些量测、装配序列、穿模检查现在可以跑在它上面。
+            text: `工单「${orderId}」已合并进 rev ${board.rev}\n`
+              + `  新增：${merged.added.join('、') || '（无）'} · 更新：${merged.updated.join('、') || '（无）'}\n`
+              + nextStepText(step),
+            files: { json: paths.current, md: paths.digest, png: pngPath },
+          }
+          if (draftFile) value.file = draftFile
+          return value
+        })
+      } catch (error) {
+        return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
 
   // ---- draft_probe：独立量测 -------------------------------------------------
   //

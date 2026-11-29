@@ -43,6 +43,7 @@ import { DELIVERY_LEVELS, designIsEmpty, invariantViolations } from './design.js
 import { firstBreak, measureText, probeLoad, probeLocate, probeMotion } from './measure.js'
 import { probeRealization } from './envelope.js'
 import { inspectBoard, labelOf, ROLES, roleCounts } from './core.js'
+import { orderProgressOf } from './orders.js'
 
 /**
  * 优先级档位。数字越小越先做，也是 `rank` 的第一关键字。
@@ -617,6 +618,72 @@ export function nextStep(board, options) {
         hint: `给 ${worst.port.id} 写 mate 指向对侧的端口 id，或者用 draft 把两件的 place/mount 连起来`,
         target: worst.port.id,
       })
+    }
+  }
+
+  // ---- 外包工单：派出去的活卡在哪 ------------------------------------------
+  //
+  // 非标零件的正常做法是外包给干净子代理，而不是用 box/cylinder 硬凑。
+  // 但「派出去」和「收回来」之间隔着十分钟，中间这块板还在变——
+  // 所以工单也要有调度，而且**过期要提前说**，不是等候选交回来才拒收。
+  //
+  // 排在 P3（卡住后面的工作）：工单没画完，下游那些装配/穿模根本轮不到。
+  if (parts.length) {
+    const orderList = listOf(design.orders).filter((item) => item && item.id)
+    const open = orderList
+      .map((order) => ({ order, state: orderProgressOf(order, board.rev) }))
+      .filter((item) => item.state && item.state.status !== 'merged' && item.state.status !== 'rejected')
+    if (open.length) {
+      // 过期的最优先：它再画下去也合不进去，越拖越浪费。
+      const stale = open.find((item) => item.state.stale)
+      if (stale) {
+        candidates.push({
+          code: 'order-stale',
+          priority: PRIORITY.blocking,
+          message: `外包工单「${stale.state.id}」已过期：它基于 rev ${stale.state.baseRev}，总板现在是 rev ${stale.state.boardRev}`,
+          hint: `按当前版重开一单（draft_order action:"draft" id:"${stale.state.id}"，baseRev 会自动取当前版），再让子代理重画。`
+            + '**别让它按旧版交回来**——那个坐标合不进去。',
+          target: stale.state.id,
+        })
+      } else {
+        // 没过期但材料不全：派出去也画不准，先补齐再派。
+        const thin = open.find((item) => item.state.missing.length)
+        if (thin) {
+          candidates.push({
+            code: 'order-incomplete',
+            priority: PRIORITY.blocking,
+            message: `外包工单「${thin.state.id}」还欠${thin.state.missing.join(' · ')}——现在派出去子代理只能猜`,
+            hint: '子代理看不到邻居，只能靠工单给的基准/包络/接口。缺这些它画出来的东西装不进去，'
+              + '而回来之后主程序也没有对侧尺寸可对——这一单等于白做。',
+            target: thin.state.id,
+          })
+        } else {
+          // 材料齐了、还没交：这是「在等」，不是「该做什么」。
+          // 报成 cheap 是因为主代理此刻**能做的只有等待或自己画**，不该去催。
+          const waiting = open.find((item) => item.state.status === 'drafted' || item.state.status === 'working')
+          if (waiting) {
+            candidates.push({
+              code: 'order-pending',
+              priority: PRIORITY.detail,
+              message: `外包工单「${waiting.state.id}」在等子代理交候选（${waiting.state.parts.join('、')}）`,
+              hint: '要么等它交回来用 draft_accept 合并，要么先用 box/cylinder 给个占位继续往下画——'
+                + '但占位件的尺寸是编的，别把它当成真几何去量。',
+              target: waiting.state.id,
+            })
+          }
+          // 已交候选待合并：这是主代理**现在就能做**的一件事，排在 cheap。
+          const ready = open.find((item) => item.state.status === 'submitted')
+          if (ready) {
+            candidates.push({
+              code: 'order-ready',
+              priority: PRIORITY.cheap,
+              message: `外包工单「${ready.state.id}」交了候选，等合并`,
+              hint: `draft_accept id:"${ready.state.id}"——合并前先看一眼 design.orders[].candidate 里的实测接口对不对得上。`,
+              target: ready.state.id,
+            })
+          }
+        }
+      }
     }
   }
 

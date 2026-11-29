@@ -3205,6 +3205,24 @@ window.__ModuleLoader__.load({
       if (patch.evidence !== undefined) {
         base.evidence = mergeList(base.evidence, listOf(patch.evidence), 'evidence', (item) => normalizeEvidence(item, warnings), 'id', warnings)
       }
+      // 工单：按 id 合并。工单的规则在 orders.js，这里只管「同 id 就是改那一单」。
+      //
+      // 有一处必须小心：`candidate` 和 `status` 是**子代理交回来的结论**，
+      // 主代理下一轮只想改个 bounds 时不该被它重置成「已下单」。
+      // 所以这里对已提交/已合并的工单保留 status 与 candidate。
+      if (patch.orders !== undefined) {
+        const before = base.orders || []
+        base.orders = mergeList(before, listOf(patch.orders), 'orders', (item) => (isObject(item) && isObject(item) ? { ...item } : null), 'id', warnings)
+        for (const order of base.orders) {
+          const old = before.find((item) => item && item.id === order.id)
+          if (!old) continue
+          const settled = old.status === 'submitted' || old.status === 'merged' || old.status === 'rejected'
+          if (settled) {
+            order.status = old.status
+            if (old.candidate !== undefined) order.candidate = old.candidate
+          }
+        }
+      }
 
       // ---- 显式的整体清空：必须写明，且要留一条警告 ---------------------------
       if (patch.reset === true) {
@@ -3613,6 +3631,18 @@ window.__ModuleLoader__.load({
       const evidence = listOf(raw.evidence).map((item) => (isObject(item) ? normalizeEvidence(item, warnings) : null)).filter(Boolean)
       const decisions = listOf(raw.decisions).map((item) => (isObject(item) ? normalizeDecision(item, warnings) : null)).filter(Boolean)
 
+      // 工单（外包给子代理的非标零件）。
+      //
+      // 这里**只做形状保持**：把上一轮存下的工单原样带过去，不在这里重新校验
+      // 语义。理由和「同一个判断不许写两份」一样——工单的规则（点名哪几件、
+      // 包络多大、候选过期与否）全在 orders.js，这里再写一遍就会有一份先过时。
+      //
+      // 但也不许整个丢掉：它记着 `baseRev`，那是「过期候选不得覆盖总板」
+      // 唯一的依据。丢了它，下一次合并就永远判不出过期。
+      const orders = listOf(raw.orders)
+        .filter((item) => isObject(item) && cleanId(item.id))
+        .map((item) => ({ ...item, id: cleanId(item.id) }))
+
       // 认可一条决定却不给不变量 = 这条认可无从验收（改了也没人知道）。
       // 不报错（用户可能就是先说一句「可以」），但要在摘要里点出来，让模型补。
       for (const decision of decisions) {
@@ -3630,6 +3660,8 @@ window.__ModuleLoader__.load({
         decisions,
         obligations,
         evidence,
+        // 外包工单：非标零件交给干净的子代理去画，回来按 baseRev 判过期。
+        orders,
         // 工作流的书签：上一轮说到哪、下一项待解问题是什么。
         // 这是「关闭重开还能继续」的锚点，不是进度条。
         focus: isObject(raw.focus)
@@ -3672,6 +3704,9 @@ window.__ModuleLoader__.load({
         listOf(design.modules).length === 0 &&
         listOf(design.obligations).length === 0 &&
         listOf(design.decisions).length === 0
+        // 工单也算「说过要做什么」：一块只登记了 `orders` 的板不是空板——
+        // 它已经明确说了「这几件要外包，别用 box 硬凑」。
+        && listOf(design.orders).length === 0
       )
     }
 

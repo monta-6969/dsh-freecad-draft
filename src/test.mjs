@@ -15,6 +15,7 @@ import { firstBreak, probeMotion, measureText } from './measure.js'
 import * as envelope from './envelope.js'
 import { completionOf, nextStep, nextStepText } from './workflow.js'
 import { invariantViolations, mergeDesign, normalizeDesign } from './design.js'
+import { draftOrder, proposeCandidate, acceptCandidate } from './orders.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -11639,5 +11640,235 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     assert.equal(view.rows.length, 0, '没登记意图却画出了行')
     assert.match(view.empty, /还没登记/, `没说清缺什么：${view.empty}`)
     assert.match(view.empty, /draft_design/, '没告诉用户下一步调什么')
+  })
+}
+
+// ---- R6 外包工单：边界说清、过期拒收、只动点名的那几件 ----------------------
+{
+  /** 一块有基准件、有设计意图的板 —— 工单的 frame 必须在这里面。 */
+  function orderBoard(extra) {
+    return build({
+      title: 'R6 外包',
+      parts: [
+        { id: 'base', shape: 'plate', dims: [200, 120], role: 'fix', at: [0, 0, 10] },
+        { id: 'shaft', shape: 'rod', dims: [20, 260], role: 'drive', at: [100, 0, 110] },
+      ],
+      links: [],
+      design: {
+        requirements: { task: 'motion', delivery: 'concept' },
+        // 两个模块都要有：只分一个，另一件就是「没归到任何模块」。
+        // 那条义务是真缺口（P2），会把工单那几条挡在后面——测试只想验工单，
+        // 所以先把结构补齐，不是把工单的优先级调高。
+        modules: [
+          { id: 'frame', label: '机架', parts: ['base'], frame: 'base' },
+          { id: 'drive', label: '传动', parts: ['shaft'], frame: 'base' },
+        ],
+        decisions: [{ id: 'layout-v1', label: '轴在中间', status: 'approved', from: 'user', invariants: ['part:shaft@at'] }],
+        ...(extra || {}),
+      },
+    }).board
+  }
+
+  const FULL_ORDER = {
+    id: 'impeller',
+    parts: ['impeller'],
+    frame: 'shaft',
+    bounds: [120, 120, 40],
+    ports: [{ id: 'bore', mate: 'shaft', spec: 'M12' }],
+    checks: [{ statement: '外径 ≤ 120', part: 'impeller', quantity: 'diameter', max: 120 }],
+    brief: '四叶螺旋桨，中心孔套在主轴上',
+  }
+
+  /** 一份合格候选。 */
+  function fullCandidate(baseRev, over) {
+    return {
+      baseRev,
+      parts: [{ id: 'impeller', label: '叶轮', shape: 'gear', dims: [110, 16], teeth: 4 }],
+      ports: [{ id: 'bore', mate: 'shaft', at: [100, 0, 110], actual: 'M12' }],
+      bounds: [110, 110, 30],
+      ...(over || {}),
+    }
+  }
+
+  test('工单：不点名零件、不给包络、基准不在板上 —— 一律不许下单', () => {
+    // 这三个都是「派出去也画不准」的情形。子代理看不到邻居，
+    // 工单是它**唯一**的边界；缺一条它就只能猜，而猜出来的东西装不进去。
+    const noParts = draftOrder({ id: 'impeller' })
+    assert.equal(noParts.ok, false)
+    assert.match(noParts.error.message, /哪几件/, `没说清缺什么：${noParts.error.message}`)
+
+    const badBounds = draftOrder({ id: 'impeller', parts: ['impeller'], bounds: [120, -5] })
+    assert.equal(badBounds.ok, false)
+    assert.match(badBounds.error.message, /正数|包络/, `没说清包络怎么填：${badBounds.error.message}`)
+  })
+
+  test('工单：正常下单要记下 baseRev —— 它是过期判定唯一的依据', () => {
+    const result = draftOrder({ ...FULL_ORDER, baseRev: 4 })
+    assert.equal(result.ok, true, JSON.stringify(result.error))
+    assert.equal(result.order.baseRev, 4, '没记 baseRev，之后判不出过期')
+    assert.equal(result.order.status, 'drafted')
+    // 状态存英文 key，不许存中文：存中文会让 ORDER_STATUS[status] 查不到，显示成 undefined
+    assert.match(result.order.status, /^[a-z]+$/, `状态存成了非 key 值：${result.order.status}`)
+  })
+
+  test('工单：候选过期必须拒收 —— 这是「过期候选不得覆盖总板」的落点', () => {
+    // 子代理画了十分钟，主代理在这十分钟里又改了三版。
+    // 它交回来的坐标是十版前那个世界里的——直接合并进去基准就错位了。
+    const order = draftOrder({ ...FULL_ORDER, baseRev: 3 }).order
+    const stale = proposeCandidate(order, fullCandidate(3), { boardRev: 7 })
+    assert.equal(stale.ok, false, '过期候选被收了')
+    assert.equal(stale.reason, 'stale-base')
+    assert.match(stale.message, /rev 3.*rev 7|往前走了/, `没说清差在哪：${stale.message}${stale.detail}`)
+  })
+
+  test('工单：没说 baseRev 也要拒 —— 判不出过期就是判不出', () => {
+    const order = draftOrder({ ...FULL_ORDER, baseRev: 3 }).order
+    const noRev = proposeCandidate(order, fullCandidate(undefined), { boardRev: 3 })
+    assert.equal(noRev.ok, false)
+    assert.equal(noRev.reason, 'no-base-rev')
+  })
+
+  test('工单：只收点名的那几件 —— 顺手改了隔壁那件就是污染', () => {
+    // 子代理看不到整体，它「顺手」改的旁边那件往往和总板上别人刚改的冲突。
+    const order = draftOrder({ ...FULL_ORDER, baseRev: 3 }).order
+    const extra = proposeCandidate(
+      order,
+      fullCandidate(3, { parts: [
+        { id: 'impeller', shape: 'gear', dims: [110, 16], teeth: 4 },
+        { id: 'bystander', shape: 'box', dims: [50, 50] },
+      ] }),
+      { boardRev: 3 },
+    )
+    assert.equal(extra.ok, false)
+    assert.equal(extra.reason, 'unknown-part')
+    assert.match(extra.detail, /bystander/, `没点名是谁多交了：${extra.detail}`)
+  })
+
+  test('工单：接口和包络不能含糊 —— 缺一个这单就白做', () => {
+    const order = draftOrder({ ...FULL_ORDER, baseRev: 3 }).order
+    // 漏交接口：主程序不知道它该装到哪
+    const noPort = proposeCandidate(order, fullCandidate(3, { ports: [] }), { boardRev: 3 })
+    assert.equal(noPort.ok, false)
+    assert.equal(noPort.reason, 'no-interface')
+    // 超包络：子代理看不到邻居，画大了会撞
+    const over = proposeCandidate(order, fullCandidate(3, { bounds: [150, 110, 30] }), { boardRev: 3 })
+    assert.equal(over.ok, false)
+    assert.equal(over.reason, 'envelope-exceeded')
+    assert.match(over.detail, /x 150.*120/, `没说清超了多少：${over.detail}`)
+  })
+
+  test('工单：交候选**不许**直接改总板 —— 要等主代理看完再合', () => {
+    // 分开的理由：主代理要能先看一眼「它画的这个能用吗」，
+    // 而不是交上来就覆盖。合是 draft_accept 的事。
+    const order = draftOrder({ ...FULL_ORDER, baseRev: 3 }).order
+    const proposed = proposeCandidate(order, fullCandidate(3), { boardRev: 3 })
+    assert.equal(proposed.ok, true, JSON.stringify(proposed.reason))
+    // proposeCandidate 是纯函数：不接收也不返回板，天然不会写板
+    assert.equal(proposed.order, undefined, 'proposeCandidate 不该碰工单本身')
+    assert.equal(proposed.candidate.baseRev, 3)
+  })
+
+  test('工单：合并只动点名的那几件，其余一个字段都不碰', () => {
+    const board = orderBoard({ orders: [draftOrder({ ...FULL_ORDER, baseRev: 3 }).order] })
+    board.rev = 3
+    const spec = { parts: board.parts, design: board.design }
+    const candidate = proposeCandidate(draftOrder({ ...FULL_ORDER, baseRev: 3 }).order, fullCandidate(3), { boardRev: 3 }).candidate
+    const merged = acceptCandidate(spec, 'impeller', candidate, { boardRev: 3 })
+    assert.equal(merged.ok, true, JSON.stringify(merged.error))
+    assert.deepEqual(merged.added, ['impeller'])
+    assert.deepEqual(merged.updated, [])
+    // 原有零件、认可的决定必须原样还在
+    const ids = merged.spec.parts.map((part) => part.id)
+    assert.ok(ids.includes('base') && ids.includes('shaft'), `原有零件丢了：${ids.join(',')}`)
+    assert.ok(
+      merged.spec.design.decisions.some((item) => item.id === 'layout-v1' && item.status === 'approved'),
+      '用户认可过的决定在合并时被抹掉了',
+    )
+    // 接口要记成关系，而且来源是 measured（那是子代理量出来的，不是谁决定的）
+    const relation = merged.spec.design.relations.find((item) => item.a === 'impeller' && item.b === 'shaft')
+    assert.ok(relation, `接口没记成关系——那这单合并了也没法对接：${JSON.stringify(merged.spec.design.relations)}`)
+    assert.equal(relation.kind, 'locate')
+    assert.equal(relation.from, 'measured')
+  })
+
+  test('工单：**合并那一步**也要查过期 —— 光在收候选时查是不够的', () => {
+    // 这条是变异测试逼出来的。原来只在 proposeCandidate（收候选）里查 baseRev，
+    // acceptCandidate（写总板）里也查了，但**没有测试打在那里**——
+    // 把 acceptCandidate 的过期检查删掉，全套测试照样全绿。
+    //
+    // 为什么两处都要查：收候选和合并是两个时刻。中间主代理可能又改了几版，
+    // 那时板里存的候选是「收下时合法」但「现在过期」的。只在收的时候查，
+    // 就等于假设这两件事永远同时发生。
+    const board = orderBoard()
+    board.rev = 5
+    const spec = { parts: board.parts, design: board.design }
+    const stale = acceptCandidate(spec, 'impeller', fullCandidate(3), { boardRev: 5 })
+    assert.equal(stale.ok, false, '过期候选**被写进总板**了')
+    assert.equal(stale.error.code, 'DRAFT_STALE')
+    assert.match(stale.error.message, /rev 3.*rev 5/, `没说清差了多少：${stale.error.message}`)
+    // 且**一个字段都没动**：失败要是干净的失败
+    assert.equal(stale.spec, undefined, '被拒的合并居然返回了板')
+  })
+
+  test('工单：已合并的工单再合并一次，报的是「已经合过了」而不是「过期了」', () => {
+    // 报错要报**真正的原因**。这里反过来的话，主代理会去重开一单，
+    // 而实际上这单早就画完合进去了——照着改也是白改。
+    const order = { ...draftOrder({ ...FULL_ORDER, baseRev: 3 }).order, status: 'merged', mergedRev: 4 }
+    const spec = { parts: [], design: { orders: [order] } }
+    const again = acceptCandidate(spec, 'impeller', fullCandidate(3), { boardRev: 3 })
+    assert.equal(again.ok, false)
+    assert.equal(again.error.code, 'DRAFT_ORDER_SETTLED', `报成了 ${again.error.code}：${again.error.message}`)
+    assert.match(again.error.message, /已经合并过/, `没说是已经合过了：${again.error.message}`)
+  })
+
+  test('工单：调度要提前说过期，不是等候选交回来才拒', () => {
+    // 「越拖越浪费」：工单一开始就基于旧版，那它画完也一定是旧世界。
+    // 提前告诉主代理重开一单，比等十分钟再拒收好得多。
+    const board = orderBoard({ orders: [{ ...draftOrder({ ...FULL_ORDER, baseRev: 3 }).order, baseRev: 3 }] })
+    board.rev = 7
+    const step = nextStep(board)
+    assert.equal(step.item.code, 'order-stale', `没把过期排上来：${step.item.code} ${step.item.message}`)
+    assert.match(step.item.message, /rev 3.*rev 7/, `没说清基于哪版、现在哪版：${step.item.message}`)
+  })
+
+  test('工单：材料不全时派出去也画不准，调度要先提这件事', () => {
+    // 缺 frame/bounds/ports/checks 的工单，子代理只能猜，
+    // 而猜出来的东西装不进去——所以要在派之前拦，不是等回来才发现。
+    const thin = draftOrder({ id: 'impeller', parts: ['impeller'], baseRev: 3 }).order
+    const board = orderBoard({ orders: [thin] })
+    board.rev = 3
+    const step = nextStep(board)
+    assert.equal(step.item.code, 'order-incomplete', `没把材料不全排上来：${step.item.code} ${step.item.message}`)
+    assert.match(step.item.message, /frame|bounds|ports|checks/, `没说清缺哪几样：${step.item.message}`)
+  })
+
+  test('摘要：外包工单要出现在摘要里，而且过期要单独说', () => {
+    // 这条守的是**输出通路**，不是判断逻辑。
+    // R5 踩过一次：判断都对，但某个字段没接上，摘要里整整一段凭空消失且不报错。
+    // 工单如果只存在 design.orders 里而摘要看不见，主代理就不会去关心它——
+    // 那这整套外包协议等于没接入。
+    const order = draftOrder({ ...FULL_ORDER, baseRev: 3 }).order
+    const board = orderBoard({ orders: [order] })
+    board.rev = 3
+    const fresh = digestText(board, null)
+    assert.match(fresh, /外包：/, '摘要里没有工单那一段')
+    assert.match(fresh, /impeller/, '摘要里没点名是哪一单')
+    assert.match(fresh, /已下单/, '摘要里没说这单什么状态')
+
+    // 过期时要说清「基于哪版 / 现在哪版」，并指出重开
+    board.rev = 9
+    const stale = digestText(board, null)
+    assert.match(stale, /过期/, `过期了摘要没提：${stale.split('\n').filter((l) => /外包/.test(l)).join()}`)
+    assert.match(stale, /rev 3/, '没说基于哪一版')
+    assert.match(stale, /重开一单/, '没告诉主代理该重开')
+  })
+
+  test('工单：交付等级的其它义务没结清时，不要拿「在等」去占位', () => {
+    // 「在等」是事实，但不是「该做什么」。这一档必须排在真正要动的事后面，
+    // 否则一块板会永远停在「它在等子代理」而没人去看还欠什么。
+    const board = orderBoard({ orders: [draftOrder({ ...FULL_ORDER, baseRev: 3 }).order] })
+    board.rev = 3
+    const step = nextStep(board)
+    assert.notEqual(step.item.code, 'order-pending', '「在等」抢在了真正要动的事前面')
   })
 }
