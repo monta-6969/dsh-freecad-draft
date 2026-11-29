@@ -705,10 +705,21 @@ s955.stl（4.8 MB）→ 100704 三角面 · 50982 顶点
   解码 240 ms · 归一化 35 ms · 编译 225 ms · 投影 122 ms
 ```
 
-**3MF / PLY 只能自己读自己写的**：解码器支持 store 和 deflate 两种 ZIP 压缩、
-`<components>` 嵌套、`item transform`、属性乱序的 PLY、二进制 PLY——
-但**没在第三方导出的文件上验证过**（SolidWorks / PrusaSlicer / Bambu / MeshLab 的样本都没有）。
-这条如实写在这里，别当成「已经全面兼容」。
+**3MF / PLY 在第三方文件上验过了**（2026-11-29，样本来自 3MF Consortium 和 three.js 自带的经典测试件）：
+
+```
+cube_gears.3mf（3MF Consortium，deflate）  → 17 件 · 25,692 三角面 · 84 ms
+  object 名（gear 1 … cube）保留，item transform 已落到顶点上，单位是毫米
+dolphins.ply        ASCII              → 855 顶点 / 1,689 面   ✓
+dolphins_le.ply     binary LE          → 855 / 1,689           ✓
+dolphins_be.ply     binary BE          → 855 / 1,689（包围盒和 LE 那份一模一样，没读反字节）
+dolphins_colored.ply ASCII + RGBA 顶点色 → 855 / 1,689，取出现最多的顶点色当件色
+Lucy100k.ply        binary LE          → 50,002 / 100,000      ✓  57 ms
+```
+
+仍然要说清楚的局限：**顶点色压成一件一色**（逐顶点的渐变保不住，取众数并在 notes 里说明）；
+3MF 的 `<basematerials>` / `<colorgroup>` 认，但这份样本没带材质，没验到颜色。
+没验过的还有：带 `<components>` 嵌套的第三方 3MF（自己写的测过）、四边形面的 PLY。
 
 `glb` 只有读、没有写：写 GLB 要处理 accessor/bufferView 的索引与对齐，
 那是另一段工程量，先不做。要网页里能打开的三维文件，用 `obj` 或 `3mf`。

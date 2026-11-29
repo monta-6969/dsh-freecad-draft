@@ -355,24 +355,50 @@ class SwImport
 
     static int CountParts(string dir)
     {
-        int n = 0;
-        foreach (string f in Directory.GetFiles(dir))
-            if (f.EndsWith(".SLDPRT", StringComparison.OrdinalIgnoreCase)) n++;
-        return n;
+        return CountParts(dir, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
     }
 
-    static void RemovePartial(string dir, string asmPath)
+    /** 中间层装配（3D Interconnect 的根）的文件名：`根.step-1` → `根.SLDASM`；和顶层装配撞名就加 `_sub`。 */
+    static string SubAssemblyFileName(string componentName, string topPath)
     {
+        string t = componentName;
+        int slash = t.LastIndexOf('/');
+        if (slash >= 0) t = t.Substring(slash + 1);
+        if (t.EndsWith("-1", StringComparison.Ordinal)) t = t.Substring(0, t.Length - 2);
+        if (t.EndsWith(".step", StringComparison.OrdinalIgnoreCase)) t = t.Substring(0, t.Length - 5);
+        string name = SafeName(t) + ".SLDASM";
+        if (string.Equals(name, Path.GetFileName(topPath), StringComparison.OrdinalIgnoreCase))
+            name = SafeName(t) + "_sub.SLDASM";
+        return name;
+    }
+
+    /** 目录里现在有的文件（存盘前的快照）：只用来区分「这次写出来的」和「用户原有的」。 */
+    static HashSet<string> Snapshot(string dir)
+    {
+        HashSet<string> files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (Directory.Exists(dir))
+            foreach (string f in Directory.GetFiles(dir)) files.Add(f);
+        return files;
+    }
+
+    /** 只删这次新写出来的文件。目录是用户的：里面原有的东西一个都不碰。 */
+    static void RemoveNewFiles(string dir, HashSet<string> before)
+    {
+        if (!Directory.Exists(dir)) return;
         foreach (string f in Directory.GetFiles(dir))
         {
-            string name = Path.GetFileName(f);
-            if (name.StartsWith("~$", StringComparison.Ordinal)
-                || f.EndsWith(".SLDPRT", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(f, asmPath, StringComparison.OrdinalIgnoreCase))
-            {
-                try { File.Delete(f); } catch { }
-            }
+            if (before.Contains(f)) continue;
+            try { File.Delete(f); } catch { }
         }
+    }
+
+    static int CountParts(string dir, HashSet<string> before)
+    {
+        int n = 0;
+        if (!Directory.Exists(dir)) return 0;
+        foreach (string f in Directory.GetFiles(dir))
+            if (!before.Contains(f) && f.EndsWith(".SLDPRT", StringComparison.OrdinalIgnoreCase)) n++;
+        return n;
     }
 
     /**
@@ -389,7 +415,9 @@ class SwImport
     static bool SaveNative(object sw, object doc, string path, string strategy, int expectedParts)
     {
         string dir = Path.GetDirectoryName(path);
+        HashSet<string> before = Snapshot(dir);
         if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+        DateTime started = DateTime.UtcNow;
         string[] order = strategy == null
             ? new string[] { "A", "B", "C" }
             : new string[] { strategy.ToUpperInvariant() };
@@ -424,24 +452,30 @@ class SwImport
                 }
                 else
                 {
-                    // C：先把每个零件存下来（装配体的引用会跟着改到新路径），再存装配体。
-                    int saved = 0;
-                    Array components = Call(doc, "GetComponents", false) as Array;
+                    // C：自底向上。先把每个零件存下来，再存中间那层装配（3D Interconnect 会多出一个
+                    // 根装配），最后存顶层装配——每一步写引用时，被引用的都已经在盘上了。
+                    HashSet<string> done = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    Array components = Call(doc, "GetComponents", false) as Array; // false = 连子装配里的也一起列
                     if (components != null)
                     {
                         foreach (object component in components)
                         {
                             object partDoc = Call(component, "GetModelDoc2");
-                            if (partDoc == null) continue;
-                            string partPath = Path.Combine(dir, PartFileName(Convert.ToString(Call(component, "Name2"))));
+                            if (partDoc == null || object.ReferenceEquals(partDoc, doc)) continue;
+                            int type = Int(Call(partDoc, "GetType"));
+                            string name = Convert.ToString(Call(component, "Name2"));
+                            string partPath = type == 2
+                                ? Path.Combine(dir, SubAssemblyFileName(name, path))
+                                : Path.Combine(dir, PartFileName(name));
+                            if (done.Contains(partPath)) continue;
                             object rc = Call(partDoc, "SaveAs3", partPath, 0, 1);
-                            if (rc != null && Int(rc) == 0) saved++;
-                            else Console.WriteLine("  零件存盘失败: " + Path.GetFileName(partPath) + " -> " + rc);
+                            if (rc != null && Int(rc) == 0) done.Add(partPath);
+                            else Console.WriteLine("  存盘失败: " + Path.GetFileName(partPath) + " -> " + rc);
                         }
                     }
                     object r = Call(doc, "SaveAs3", path, 0, 1);
                     ok = r != null && Int(r) == 0;
-                    note = "零件 " + saved + " 件，装配体返回 " + r;
+                    note = "引用文件 " + done.Count + " 个，零件 " + CountParts(dir, before) + "/" + expectedParts + "，顶层装配返回 " + r;
                 }
             }
             catch (Exception ex)
@@ -449,18 +483,21 @@ class SwImport
                 Exception inner = ex.InnerException != null ? ex.InnerException : ex;
                 note = "threw 0x" + inner.HResult.ToString("X8") + " " + FirstLine(inner.Message);
             }
-            int parts = CountParts(dir);
-            bool complete = ok && parts >= Math.Max(1, expectedParts) && File.Exists(path);
+            int parts = CountParts(dir, before);
+            // 装配体文件得是这次写的（或这次被覆盖的）：目录里原本就有一个同名文件不算数。
+            bool asmWritten = File.Exists(path)
+                && (!before.Contains(path) || File.GetLastWriteTimeUtc(path) >= started.AddSeconds(-1));
+            bool complete = ok && asmWritten && parts >= Math.Max(1, expectedParts);
             Console.WriteLine("  存盘 " + how + ": " + (ok ? "ok" : "fail") + "  " + note
                 + "  零件文件 " + parts + "/" + expectedParts + (complete ? "" : "  ← 不完整"));
             if (complete)
             {
-                Console.WriteLine("落盘文件：");
+                Console.WriteLine("落盘文件（这次新写的）：");
                 foreach (string f in Directory.GetFiles(dir))
-                    Console.WriteLine("  " + Path.GetFileName(f) + "  " + new FileInfo(f).Length + " B");
+                    if (!before.Contains(f)) Console.WriteLine("  " + Path.GetFileName(f) + "  " + new FileInfo(f).Length + " B");
                 return true;
             }
-            RemovePartial(dir, path);
+            RemoveNewFiles(dir, before);
         }
         return false;
     }
