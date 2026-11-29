@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, metricSizeOf, metricDimsOf, hideRoles, partClasses, shapeLabel, holesOf, decodeMeshFile, axisOfPart } from './core.js'
+import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, metricSizeOf, metricDimsOf, hideRoles, partClasses, shapeLabel, holesOf, decodeMeshFile, axisOfPart, LINK_KINDS, MECH_KINDS } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText, boardPaths } from './host.js'
 import { boardToStep, boardToStepDetailed, boardToStl, exportBoard, tessellatePart, triangulateFace, volumeOfTriangles } from './export.js'
 import { brepProbe, brepSolid } from './brep.js'
@@ -3296,6 +3296,15 @@ test('零件上 core 会读的字段，schema 里都得有（否则模型写了�
   const properties = draft.parameters.properties.parts.items.properties
   const missing = [...read].filter((key) => !internal.has(key) && !(key in properties)).sort()
   assert.deepEqual(missing, [], `这些字段 core 认、schema 里没有：${missing.join(' ')}`)
+})
+
+test('links.kind 的枚举必须盖住 core 认的每一种（否则模型写不出来）', () => {
+  // 回归：schema 里只列了 5 个传动副，core 还认 coaxial / idler，装配关系一个都没列。
+  // 真板子上就有一条 idler——它不是从枚举里写出来的，说明枚举和 core 早就脱节了。
+  const kind = draft.parameters.properties.links.items.properties.kind
+  const known = [...LINK_KINDS.filter((k) => k !== 'auto'), ...MECH_KINDS]
+  const missing = known.filter((k) => !kind.enum.includes(k))
+  assert.deepEqual(missing, [], `core 认、schema 枚举里没有：${missing.join(' ')}`)
 })
 
 test('first draft writes the board, digest and render', async () => {
@@ -8052,6 +8061,14 @@ test('提示词：长度控制在预算内', () => {
   // 预算按实测上浮 5% 兜住——真要加内容，先删一段旧的再加。
   assert.ok(persona.length <= 3340, `提示词 ${persona.length} 字，超出 3340 的预算`)
 })
+
+test('提示词：焊死/一体的两件说得出怎么声明，而且别拿 insert 顶', () => {
+  // 真板子 121 条穿模里最大的一类是「本来就该焊在一起」。提示词以前对此沉默，
+  // 模型只会「挪开」；运行时提示又让它写 insert——那是轴套装孔，两个盒子走不通。
+  const persona = personaText()
+  assert.match(persona, /kind:"weld"/, '提示词没给出焊死/一体的声明写法 links:[{a,b,kind:"weld"}]')
+  assert.match(persona, /weld.*别用 insert/s, '提示词没说清 insert 不是用来声明一体的')
+})
 }
 
 // ---- 轴够不够长（reach）-------------------------------------------
@@ -8540,7 +8557,7 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     // 回归：以前是 MECH_KINDS.includes(kind) || (!a.includes('/') && !b.includes('/'))，
     // 后半句把「两件都没写端口」也当传动副。于是写一条 kind:"bolt"，
     // 存下来变成 {kind:"mesh", mech:true}——螺栓连接被记成齿轮啮合。
-    for (const kind of ['bolt', 'press', 'pin', 'slide']) {
+    for (const kind of ['bolt', 'press', 'pin', 'slide', 'weld']) {
       const board = build({ parts: twoBlocks(), links: [{ a: 'p1', b: 'p2', kind }] }).board
       assert.equal(board.links.length, 1, kind + ' 应该留下一条 link')
       assert.equal(board.links[0].kind, kind, kind + ' 被改成了 ' + board.links[0].kind)
@@ -8557,10 +8574,62 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
   })
 
   test('写错的 kind 要告警并按 bolt 记，不能当成传动副', () => {
-    const result = normalize({ parts: twoBlocks(), links: [{ a: 'p1', b: 'p2', kind: 'weld' }] })
+    const result = normalize({ parts: twoBlocks(), links: [{ a: 'p1', b: 'p2', kind: 'glue' }] })
     assert.equal(result.ok, true)
     assert.equal(result.board.links[0].kind, 'bolt')
-    assert.ok(result.warnings.some((line) => line.includes('weld')), '认不出的 kind 要说一声')
+    assert.ok(result.warnings.some((line) => line.includes('glue')), '认不出的 kind 要说一声')
+    assert.ok(result.warnings.some((line) => line.includes('weld')), '告警里要把可写的 kind 列出来（含 weld）')
+  })
+
+  test('weld 是一等公民：焊死/一体的两件不再报穿模，kind 原样存下，也不告警', () => {
+    // 回归：weld 以前「认不出，按 bolt 记」——让模型给焊死的支臂写 bolt 是在撒谎。
+    const armBeam = [
+      { id: 'p29', label: '上内支臂', shape: 'box', dims: [40, 40, 60], at: [-55, -35, 95] },
+      { id: 'p80', label: '前门架 上梁', shape: 'box', dims: [40, 236, 40], at: [-55, 0, 118] },
+    ]
+    const before = inspectBoard(build({ parts: armBeam }).board)
+    assert.equal(before.counts.clash, 1, '夹具本身该是一处穿模（支臂插进梁 27mm）')
+    const result = normalize({ parts: armBeam, links: [{ a: 'p29', b: 'p80', kind: 'weld' }] })
+    assert.equal(result.ok, true, JSON.stringify(result.error))
+    assert.deepEqual(result.warnings, [], `weld 不该被告警：${result.warnings.join(' / ')}`)
+    assert.equal(result.board.links[0].kind, 'weld')
+    assert.notEqual(result.board.links[0].mech, true)
+    assert.equal(inspectBoard(result.board).counts.clash, 0, '声明了焊死，还当穿模报')
+  })
+
+  test('穿模提示指向走得通的写法：焊死写 kind:"weld"，不再让用 insert（那是死路）', () => {
+    // 真板子上照着旧提示做：insert:{on:"p80"} → DRAFT_INVALID「insert.host 需要 id」；
+    // insert:{host:"p80"} → DRAFT_INVALID「p80 上还没有孔，先给宿主加 bore」。
+    // 两个盒子/梁根本走不通 insert，模型照做一步就撞墙，再照一步就把梁钻个孔。
+    const armBeam = [
+      { id: 'p29', label: '上内支臂', shape: 'box', dims: [40, 40, 60], at: [-55, -35, 95] },
+      { id: 'p80', label: '前门架 上梁', shape: 'box', dims: [40, 236, 40], at: [-55, 0, 118] },
+    ]
+    const issue = inspectBoard(build({ parts: armBeam }).board).issues.find((item) => item.code === 'clash')
+    assert.match(issue.hint, /links:\[\{a:"p29", b:"p80", kind:"weld"\}/, `提示没给出可照抄的 links 写法：${issue.hint}`)
+    assert.doesNotMatch(issue.hint, /insert/, `提示又把人往 insert 上引：${issue.hint}`)
+    // 钉住「insert 是死路」这个前提——哪天 insert 能装盒子了，这条提示可以改回去。
+    assert.equal(normalize({ parts: armBeam.map((p, i) => i === 0 ? { ...p, insert: { on: 'p80' } } : p) }).ok, false)
+    assert.equal(normalize({ parts: armBeam.map((p, i) => i === 0 ? { ...p, insert: { host: 'p80' } } : p) }).ok, false)
+    // 照着提示做 → 消失
+    const fixed = normalize({ parts: armBeam, links: [{ a: 'p29', b: 'p80', kind: 'weld' }] })
+    assert.equal(inspectBoard(fixed.board).counts.clash, 0)
+  })
+
+  test('配合提示按形状给写法：贴面→weld，轴进孔→insert 且带孔 id', () => {
+    // 两块板叠着：以前说「同轴套装，用 insert」——板子没有轴，也没有孔。
+    const plates = inspectBoard(build({ parts: [
+      { id: 'a', label: '底板', shape: 'plate', dims: [100, 100, 10], at: [0, 0, 0] },
+      { id: 'b', label: '压板', shape: 'plate', dims: [100, 100, 10], at: [0, 0, 6] },
+    ] }).board).issues.find((item) => item.code === 'fitlike')
+    assert.match(plates.hint, /kind:"weld"/, plates.hint)
+    assert.doesNotMatch(plates.hint, /insert/, `贴面的板子被引去 insert：${plates.hint}`)
+    // 轴端坐进盲孔：这才是 insert 的地盘，而且要写出孔的 id，模型才不用猜。
+    const rod = inspectBoard(build({ parts: [
+      { id: 'seat', label: '轴承座', shape: 'box', dims: [60, 60, 40], at: [0, 0, 0], features: [{ kind: 'bore', dia: 20, depth: 10, at: [0, 0] }] },
+      { id: 'rod', label: '立柱', shape: 'rod', dims: [20, 100], at: [0, 0, 30] },
+    ] }).board).issues.find((item) => item.code === 'fitlike')
+    assert.match(rod.hint, /insert:\{host:"seat", feature:"f0"\}/, rod.hint)
   })
 
   test('传动副还是要写 kind：mesh 就是传动副', () => {
@@ -8633,18 +8702,20 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
   test('写了装配关系也不许把「整件埋在实心件里」盖掉', () => {
     // 回归：以前声明过的一对直接 continue，等于把检查器关掉。
     // 20mm 的垫块整件埋在 400mm 的实心机架里，写一条 bolt 就全绿了。
-    const board = build({
-      parts: [
-        { id: 'huge', label: '大机架', shape: 'box', dims: [400, 400, 400], at: [0, 0, 0] },
-        { id: 'tiny', label: '小垫块', shape: 'box', dims: [20, 20, 20], at: [0, 0, 0] },
-      ],
-      links: [{ a: 'huge', b: 'tiny', kind: 'bolt' }],
-    }).board
-    const report = inspectBoard(board)
-    const buried = report.issues.filter((issue) => issue.code === 'buried')
-    assert.equal(buried.length, 1, '埋进实心件必须报，不能因为写了 link 就不报')
-    assert.equal(buried[0].level, 'error')
-    assert.match(buried[0].message, /也一样装不进去/)
+    for (const kind of ['bolt', 'weld', 'press']) {
+      const board = build({
+        parts: [
+          { id: 'huge', label: '大机架', shape: 'box', dims: [400, 400, 400], at: [0, 0, 0] },
+          { id: 'tiny', label: '小垫块', shape: 'box', dims: [20, 20, 20], at: [0, 0, 0] },
+        ],
+        links: [{ a: 'huge', b: 'tiny', kind }],
+      }).board
+      const report = inspectBoard(board)
+      const buried = report.issues.filter((issue) => issue.code === 'buried')
+      assert.equal(buried.length, 1, `${kind}：埋进实心件必须报，不能因为写了 link 就不报`)
+      assert.equal(buried[0].level, 'error')
+      assert.match(buried[0].message, /也一样装不进去/)
+    }
   })
 
   test('写了装配关系也不许把「轮子缺内孔」盖掉', () => {

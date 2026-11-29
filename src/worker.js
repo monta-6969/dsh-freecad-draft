@@ -3265,7 +3265,12 @@ const CREASE_DOT = Math.cos((32 * Math.PI) / 180)
 const EDGE_WIDTH = 1.15
 const ALIGN_DOT = 0.9
 const FEATURE_KINDS = ['bore', 'boss', 'slot', 'tap']
-const LINK_KINDS = ['bolt', 'press', 'slide', 'pin', 'auto']
+// `links[].kind` 的装配接头（非传动副）。weld = 焊在一起 / 铸造一体 / 不可拆的固定连接：
+// 它和 bolt/press/slide/pin 的区别只是「可不可拆」，对检查器的作用相同——
+// 告诉 inspectBoard「这一对不是撞上了」。专门给它一个词，是因为真板子上最大的
+// 一类重叠（支臂压进轴承座、蜗杆肋顶进门架梁）恰恰是焊死的，让模型写 bolt 是在撒谎，
+// 而以前的提示让它写 insert——那是「轴套装进孔」，两个盒子里根本走不通（实测 DRAFT_INVALID）。
+const LINK_KINDS = ['bolt', 'press', 'slide', 'pin', 'weld', 'auto']
 
 /**
  * 传动副：a/b 直接写零件 id（不带 /端口）。画板会自动补出带、链、分度圆。
@@ -6929,12 +6934,35 @@ function inspectBoard(board, options) {
 
   /** 判为配合时给一句「它俩是怎么装在一起的」，帮用户把这层关系写进 board。 */
   function whatFitsHint(a, b) {
-    const A = axisOfPart(a)
-    const B = axisOfPart(b)
-    if (Math.abs(dot3(A, B)) > 0.995) {
-      return `${labelOf(a)} 与 ${labelOf(b)} 同轴套装；要让它从「几何上撞着」变成「声明过的配合」，用 insert 记下彼此`
+    // ⚠ 提示里的每个写法都必须真的走得通。这两条以前都让「用 insert」：
+    // insert 是「轴套装进宿主的孔」，宿主得先有 bore。真板子上照着给两个盒子写——
+    //   insert:{on:"p80"} → DRAFT_INVALID「insert.host 需要宿主零件的 id」
+    //   insert:{host:"p80"} → DRAFT_INVALID「p80 上还没有孔，先给宿主加 bore」
+    // 模型照做一步就撞墙，再照下一步就把本该焊在一起的梁钻个孔。
+    const pair = coaxialPair(a, b)
+    if (pair && pair.disc && pair.shaft) {
+      return `${labelOf(pair.disc)} 套在 ${labelOf(pair.shaft)} 上；要让它从「几何上撞着」变成「声明过的配合」，给 ${pair.disc.id} 写 mount:{on:"${pair.shaft.id}"}`
     }
-    return `${labelOf(a)} 与 ${labelOf(b)} 贴在一起；如果它们本来就是一体或焊在一起，用 insert 声明，避免以后被当成穿模`
+    // 装进孔里：一件是轴/套/回转件，另一件身上有个孔，孔轴和它的轴对得上、它就在孔口上。
+    // 孔轴是宿主的本地 +Z（holesOf 同款算式），不是宿主自己的「零件轴」——轴承座是盒子，
+    // 盒子的零件轴是 Z，孔却可能在顶面，拿零件轴去比会把「铜套装进座孔」说成「焊在一起」。
+    for (const [host, inner] of [[a, b], [b, a]]) {
+      if (!(isShaftLike(inner) || inner.shape === 'sleeve' || ROTARY.includes(inner.shape))) continue
+      const axis = axisOfPart(inner)
+      const rotation = rotationMatrix(host.rot || [0, 0, 0])
+      const worldAxis = applyMatrix(rotation, [0, 0, 1])
+      if (Math.abs(dot3(worldAxis, axis)) < 0.995) continue
+      const bore = (host.features || []).find((feature) => {
+        if (feature.derived || (feature.kind !== 'bore' && feature.kind !== 'tap')) return false
+        const offset = applyMatrix(rotation, [feature.at[0], feature.at[1], 0])
+        const c = [host.at[0] + offset[0], host.at[1] + offset[1], host.at[2] + offset[2]]
+        return distance(c, inner.at) <= inner.extent[2] / 2 + host.extent[2] / 2 + 1
+      })
+      if (bore) {
+        return `${labelOf(inner)} 装在 ${labelOf(host)} 的孔 ${bore.id} 里；要让它从「几何上撞着」变成「声明过的配合」，给 ${inner.id} 写 insert:{host:"${host.id}", feature:"${bore.id}"}`
+      }
+    }
+    return `${labelOf(a)} 与 ${labelOf(b)} 贴在一起；如果它们本来就是一体或焊在一起，写 links:[{a:"${a.id}", b:"${b.id}", kind:"weld"}]（栓接 bolt / 压配 press 同理），以后不再当穿模报`
   }
 
   const boxes = parts.map((part) => ({ part, box: obbOf(part) })).filter((entry) => !entry.part.hidden)
@@ -7110,7 +7138,7 @@ function inspectBoard(board, options) {
           hint: askew
             ? `先把 ${pair.disc.id} 挪到轴上（横向差 ${round2(offAxis)} mm，容差 ${round2(slack)} mm）——`
               + `光补内孔它还是转不起来，因为偏心这么大咬不到任何东西。挪正之后再看孔`
-            : `给 ${pair.disc.id} 加 features:[{kind:"bore", dia:轴径}]（建议 ⌀${Math.round(pair.shaft.extent[0])}），或用 insert 声明压配`,
+            : `给 ${pair.disc.id} 加 features:[{kind:"bore", dia:轴径}]（建议 ⌀${Math.round(pair.shaft.extent[0])}）；写了装配关系也消不掉这条——孔是必须加工出来的`,
         })
         continue
       }
@@ -7192,8 +7220,8 @@ function inspectBoard(board, options) {
             ? `${labelOf(nesting.inner)} 整件埋在 ${labelOf(nesting.outer)} 里，但外件的孔 ⌀${Math.round(hole)} 装不下 ⌀${Math.round(innerDia)}`
             : `${labelOf(nesting.inner)} 整件埋在 ${labelOf(nesting.outer)} 实体里（外件没有孔）`,
           hint: hole
-            ? `把 ${nesting.outer.id} 的孔放大到至少 ⌀${Math.round(innerDia)}，或者给这两件补 insert 声明压配`
-            : `给 ${nesting.outer.id} 加 features:[{kind:"bore", dia:${Math.round(innerDia)}}]，或者它们本来就是一体——那就用 insert 声明`,
+            ? `把 ${nesting.outer.id} 的孔放大到至少 ⌀${Math.round(innerDia)}；写了 press/weld 声明也消不掉这条——孔太小就是塞不进`
+            : `给 ${nesting.outer.id} 加 features:[{kind:"bore", dia:${Math.round(innerDia)}}]（实心件里开不出空间；写 weld/press 声明也消不掉这条）`,
         })
         continue
       }
@@ -7206,7 +7234,7 @@ function inspectBoard(board, options) {
         depth: round2(depth),
         pattern: overlap.kind,
         message: `${labelOf(a.part)} 与 ${labelOf(b.part)} 穿模约 ${round2(depth)} mm`,
-        hint: '要么挪开（给 at / place），要么它们本来就该配合——那就用 insert 或 links 声明关系',
+        hint: `要么挪开（改 at / place），要么它们本来就该在一起——焊死/一体写 links:[{a:"${a.part.id}", b:"${b.part.id}", kind:"weld"}]，栓接写 kind:"bolt"，压配写 kind:"press"`,
       })
     }
   }

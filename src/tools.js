@@ -786,16 +786,16 @@ export function apply(ctx, rawConfig) {
         links: {
           type: 'array',
           description:
-            '接头或传动副。接头写端口 "p1/f0"；传动副直接写零件 id（"p1","p2"）+ kind:"belt"/"chain"/"mesh"/"rack"/"worm"，几何自动补出来。',
+            '接头或传动副。接头直接写两件 id + kind；传动副也直接写零件 id + kind:"belt"/"chain"/"mesh"/"rack"/"worm"，几何自动补出来。',
           items: {
             type: 'object',
             properties: {
-              a: { type: 'string', description: '零件 id（传动副）或 端口引用 p1/f0（接头）。' },
+              a: { type: 'string', description: '零件 id（传动副 / 装配关系）或 端口引用 p1/f0（接头）。' },
               b: { type: 'string', description: '另一个零件 id 或端口。' },
               kind: {
                 type: 'string',
-                enum: ['bolt', 'press', 'slide', 'pin', 'belt', 'chain', 'mesh', 'rack', 'worm'],
-                description: '接头：栓接 / 压配 / 滑动 / 销。传动副：带 belt / 链 chain / 啮合 mesh / 齿条 rack / 蜗杆 worm。',
+                enum: ['bolt', 'press', 'slide', 'pin', 'weld', 'belt', 'chain', 'mesh', 'rack', 'worm', 'coaxial', 'idler'],
+                description: '装配关系：栓接 bolt / 压配 press / 滑动 slide / 销 pin / 焊死或一体 weld——写了两件之间的重叠就不再报穿模（整件埋进实心除外）。传动副：带 belt / 链 chain / 啮合 mesh / 齿条 rack / 蜗杆 worm / 同轴 coaxial / 惰轮 idler。',
               },
               crossed: { type: 'boolean', description: 'true = 交叉带（换向），只对 belt 有意义。' },
               remove: { type: 'boolean', description: 'true = 拆掉这处接头/传动副。' },

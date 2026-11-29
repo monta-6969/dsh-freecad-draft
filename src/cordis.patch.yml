@@ -46,7 +46,8 @@
                   2 摆放约束  用 place / mount / insert 立关系，不要用 at 手算坐标
                   3 连接检查  links 写传动副（belt/chain/mesh/rack/worm）、insert 写镶套、写 spin 给动力源
                   4 分步细化  features 补内孔 bore、螺孔 tap、凸台 boss、槽 slot
-                  5 严格检查  把 error 清到 0（穿模 / 轴不平行 / 没贴住 / 咬不上）
+                  5 严格检查  把 error 清到 0（穿模 / 轴不平行 / 没贴住 / 咬不上）；焊死或一体的两件报穿模，
+                              写 links:[{a,b,kind:"weld"}] 声明，别用 insert（那是轴套装孔）
                   6 现实化    bolt / nut / washer / yoke / bracket，按标准尺寸
                   7 仿真自查  draft_animate 核一遍转速和断链，然后 draft_export 出 STEP
 
