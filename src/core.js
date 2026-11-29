@@ -5333,6 +5333,71 @@ export function inspectBoard(board, options) {
  * 177 处穿模 → 0，听着完美，其实是连「刀轴穿过蜗轮」这种真错也一起放过了。
  * 能安全消掉的是**少数几类结构性重叠**，其余该由人去挪零件。
  */
+const SOCKET = ['bearing', 'sleeve', 'yoke', 'bracket']
+const SHAFTY = ['cylinder', 'rod', 'shaft']
+const ROUND = ['gear', 'helical', 'herringbone', 'pulley', 'sprocket', 'worm', 'bevel', 'cone', 'ratchet', 'geneva']
+/** 「这两个形状装在一起正常吗」。只列真的常见的组合；表外一律不给建议。 */
+const fitsPhysically = (shapeA, shapeB) => {
+  const pair = [shapeA, shapeB].sort().join('|')
+  const set = (x, y) => [x, y].sort().join('|')
+  // 座/套 ⟷ 轴类、座/套 ⟷ 轮盘、座 ⟷ 结构件
+  for (const socket of SOCKET) {
+    for (const other of [...SHAFTY, ...ROUND, 'box', 'bearing', 'sleeve', ...SOCKET]) {
+      if (socket === other && socket !== 'bearing') continue
+      if (pair === set(socket, other)) return true
+    }
+  }
+  // 轴类 ⟷ 轮盘
+  for (const shaft of SHAFTY) {
+    for (const disc of [...ROUND, 'bearing', 'sleeve', ...SHAFTY]) {
+      if (pair === set(shaft, disc)) return true
+    }
+  }
+  // 结构 ⟷ 结构
+  if (pair === set('box', 'box')) return true
+  return false
+}
+// 要转 / 要穿过的件：它们和别的件重叠，从来不是「焊在一起」。
+const MOVING = new Set([...ROUND, ...SHAFTY, 'cam', 'rack'])
+// 声明的 kind 按形状定：两件都是固定结构 → 焊死/一体 weld；有一边是轴/轮/套 → 压配 press。
+// 以前一律写 press——让「肋板焊在门架梁上」声明成压配，是在给模型一个说谎的模板。
+const PRESSISH = new Set([...ROUND, ...SHAFTY, 'sleeve'])
+export const jointKind = (shapeA, shapeB) => (PRESSISH.has(shapeA) || PRESSISH.has(shapeB) ? 'press' : 'weld')
+/**
+ * 一侧件名里**最长的那段公共子串**，再按首尾锚成通配模式。
+ *
+ * 以前的模式是 `*${strip 后的族名}`。strip 为了归族会把方位词剥掉
+ * （「A 角肋板 前上」→「肋板」），可真件名的方位**既在头也在尾**：`*肋板`
+ * 配不上任何一个真名，于是 6 个族、16 处实实在在的机架焊接搭接全被
+ * 「配不上任何一件」拒掉——而它们正是最该一句话声明掉的那一类。
+ *
+ * 改成从**真件名**里取公共段：「A 角肋板 前上 / D 角肋板 前下」→「角肋板 前」→ `*角肋板 前*`；
+ * 「A 角轴承座 前 / D 角轴承座 前」→「角轴承座 前」→ `*角轴承座 前`（不带尾星，
+ * 才不会把「内轴承座 前」也扫进来）。首尾能锚就锚——**宁可漏配不可错配**。
+ */
+export function patternFor(labels) {
+  // 没名字（测试板上不少件不写 label）就写不出模式——交给「件名不规整」去拒。
+  if (!labels.length) return ''
+  let core = labels[0]
+  for (const label of labels.slice(1)) {
+    let best = ''
+    for (let i = 0; i < core.length; i += 1) {
+      for (let j = 0; j < label.length; j += 1) {
+        let k = 0
+        while (i + k < core.length && j + k < label.length && core[i + k] === label[j + k]) k += 1
+        if (k > best.length) best = core.slice(i, i + k)
+      }
+    }
+    core = best
+    if (!core) break
+  }
+  core = core.trim()
+  if (!core) return ''
+  const head = labels.every((label) => label.startsWith(core)) ? '' : '*'
+  const tail = labels.every((label) => label.endsWith(core)) ? '' : '*'
+  return `${head}${core}${tail}`
+}
+
 function familiesOf(issues, byId) {
   // ⚠ 这里**不能**复用 stationOf。
   //
@@ -5393,32 +5458,6 @@ function familiesOf(issues, byId) {
     }
     return text || raw
   }
-  /**
-   * 「这两个形状装在一起正常吗」。只列真的常见的组合；表外一律不给建议。
-   */
-  const SOCKET = ['bearing', 'sleeve', 'yoke', 'bracket']
-  const SHAFTY = ['cylinder', 'rod', 'shaft']
-  const ROUND = ['gear', 'helical', 'herringbone', 'pulley', 'sprocket', 'worm', 'bevel', 'cone', 'ratchet', 'geneva']
-  const fitsPhysically = (shapeA, shapeB) => {
-    const pair = [shapeA, shapeB].sort().join('|')
-    const set = (x, y) => [x, y].sort().join('|')
-    // 座/套 ⟷ 轴类、座/套 ⟷ 轮盘、座 ⟷ 结构件
-    for (const socket of SOCKET) {
-      for (const other of [...SHAFTY, ...ROUND, 'box', 'bearing', 'sleeve', ...SOCKET]) {
-        if (socket === other && socket !== 'bearing') continue
-        if (pair === set(socket, other)) return true
-      }
-    }
-    // 轴类 ⟷ 轮盘
-    for (const shaft of SHAFTY) {
-      for (const disc of [...ROUND, 'bearing', 'sleeve', ...SHAFTY]) {
-        if (pair === set(shaft, disc)) return true
-      }
-    }
-    // 结构 ⟷ 结构
-    if (pair === set('box', 'box')) return true
-    return false
-  }
   const buckets = new Map()
   for (const issue of issues) {
     if (issue.code !== 'clash' && issue.code !== 'fitlike' && issue.code !== 'buried') continue
@@ -5460,19 +5499,62 @@ function familiesOf(issues, byId) {
     if (bucket.issues.length < 2) reasons.push('只出现 1 次，写成一条规则反而更难读')
     if (!bucket.a.name || !bucket.b.name) reasons.push('件名不规整，通配符写不准')
     if (!fitsPhysically(bucket.a.shape, bucket.b.shape)) {
-      reasons.push(`形状组合 ${bucket.a.shape} × ${bucket.b.shape} 不在「装在一起本来就该重叠」的表里`)
+      // 说清楚「为什么不在表里」：真板子上被这条拒掉的族，绝大多数一边是要转/要穿的件
+      // （刀轮 × 门架梁、刀轴 × 蜗轮、肋板 × 角轴）——那不是焊在一起，是缺孔或挡路。
+      // 以前只说「不在表里」，模型看完只知道「不能声明」，不知道该干什么。
+      const moving = [bucket.a.shape, bucket.b.shape].filter((shape) => MOVING.has(shape))
+      reasons.push(
+        `形状组合 ${bucket.a.shape} × ${bucket.b.shape} 不在「装在一起本来就该重叠」的表里`
+        + (moving.length
+          ? `——${moving.join(' / ')} 是要转或要穿的件，它和别的件重叠不是焊在一起：该开孔的开孔（features:[{kind:"bore", dia:…}]），否则挪开`
+          : ''),
+      )
+    }
+    // 轴类 ⟷ 轮盘/座套：表里有，但**得同轴**才算套装。轴横着穿过轮子的侧面
+    // 不是压配，是撞上了——以前照样给一条 press 建议，用户点了「接受」就把一处
+    // 真穿模声明成了配合。
+    if (reasons.length === 0) {
+      const shafty = SHAFTY.includes(bucket.a.shape) || SHAFTY.includes(bucket.b.shape)
+      // 只管天生同轴的（轮盘、轴承、套）；叉架/角码托的是轴端，本来就不要求同轴。
+      const round = [...ROUND, 'bearing', 'sleeve'].some((shape) => shape === bucket.a.shape || shape === bucket.b.shape)
+      if (shafty && round) {
+        const offAxis = bucket.issues.some((issue) => {
+          const pa = byId.get(issue.parts[0])
+          const pb = byId.get(issue.parts[1])
+          if (!pa || !pb) return true
+          const A = axisOfPart(pa)
+          const B = axisOfPart(pb)
+          if (Math.abs(dot3(A, B)) < 0.995) return true
+          const d = [pb.at[0] - pa.at[0], pb.at[1] - pa.at[1], pb.at[2] - pa.at[2]]
+          const along = dot3(d, A)
+          const perp = Math.hypot(d[0] - A[0] * along, d[1] - A[1] * along, d[2] - A[2] * along)
+          const discR = Math.min(pa.extent[0], pa.extent[1], pb.extent[0], pb.extent[1]) / 2
+          return perp > discR
+        })
+        if (offAxis) reasons.push('轴和轮不同轴——重叠不是套装，是撞上了：该挪到同轴再 mount，或者挪开')
+      }
     }
     // 深度门槛：蹭到 1~2mm 是草图误差，几十毫米是真重叠。声明只适合后者——
     // 前者真该做的是把位置调准，用声明盖掉等于把一个「位置没摆对」永久封存。
     if (!(minDepth >= 5)) reasons.push(`有的一处只重叠 ${round2(minDepth)} mm，更像位置没摆准，该挪而不是声明`)
     // 同工位：这一族的每一处都发生在同一工位内部？（上↔上、前↔前）
     // 跨工位的重叠几乎都是「A 工位的件戳到了 B 工位的件」，那不是配合。
-    const crossStation = bucket.issues.some((issue) => {
+    const crossed = bucket.issues.find((issue) => {
       const sa = stationOf((byId.get(issue.parts[0]) || {}).label)
       const sb = stationOf((byId.get(issue.parts[1]) || {}).label)
       return sa && sb && sa !== sb
     })
-    if (crossStation) reasons.push('族里有跨工位的重叠（A 工位的件戳到 B 工位的件），那更像装错位置')
+    if (crossed) {
+      // 真板子上被这条拒掉的是「上内支臂 × 前蜗杆肋 前」这类：相邻两个工位的固定件
+      // 在角上互相插进去 10~24mm，推不开（推到间隙要飞出 74mm）。这不是一条 batch
+      // 能替人决定的：一体就逐对声明，装错就挪——批量规则不猜设计意图。
+      const la = byId.get(crossed.parts[0])
+      const lb = byId.get(crossed.parts[1])
+      reasons.push(
+        `族里有跨工位的重叠（${labelOf(la)} 是 ${stationOf(la.label)} 工位、${labelOf(lb)} 是 ${stationOf(lb.label)} 工位），更像装错位置；`
+        + `若两件本来就是一体的机架，就逐对写 links:[{a:"${la.id}", b:"${lb.id}", kind:"weld"}]，别用 batch 一刀切`,
+      )
+    }
     // 这一族里有没有机架构件？有的话别加 sameStation。
     //
     // 机架梁横跨整台机器，stationOf 对它返回 ''（见那个函数的注释）。
@@ -5514,11 +5596,11 @@ function familiesOf(issues, byId) {
       const re = new RegExp(`^${pattern.split('*').map((chunk) => chunk.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`)
       return names.filter((name) => re.test(name)).length
     }
-    const patternA = bucket.a.name.startsWith('*') ? bucket.a.name : `*${bucket.a.name}`
-    const patternB = bucket.b.name.startsWith('*') ? bucket.b.name : `*${bucket.b.name}`
-    if (!reasons.length && (!patternHits(patternA, namesFor('a')) || !patternHits(patternB, namesFor('b')))) {
+    const patternA = patternFor(namesFor('a'))
+    const patternB = patternFor(namesFor('b'))
+    if (!reasons.length && (!patternA || !patternB || !patternHits(patternA, namesFor('a')) || !patternHits(patternB, namesFor('b')))) {
       reasons.push(
-        `族名「${bucket.a.name}」「${bucket.b.name}」是从件名里剥出来的，剥完之后配不上任何一件——`
+        `族名「${bucket.a.name}」「${bucket.b.name}」的件名里找不出一段共同的字，通配符写不准——`
         + `这条规则写下去不会生效，所以不给`,
       )
     }
@@ -5528,7 +5610,7 @@ function familiesOf(issues, byId) {
           batch: true,
           a: patternA,
           b: patternB,
-          kind: 'press',
+          kind: jointKind(bucket.a.shape, bucket.b.shape),
           // 有梁时不限工位；纯工位内的族仍然按同工位限定，别放宽。
           sameStation: !hasFrame,
         }

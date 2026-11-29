@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, metricSizeOf, metricDimsOf, hideRoles, partClasses, shapeLabel, holesOf, decodeMeshFile, axisOfPart, LINK_KINDS, MECH_KINDS } from './core.js'
+import { applyEdits, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, metricSizeOf, metricDimsOf, hideRoles, partClasses, shapeLabel, holesOf, decodeMeshFile, axisOfPart, LINK_KINDS, MECH_KINDS, jointKind, patternFor } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText, boardPaths } from './host.js'
 import { boardToStep, boardToStepDetailed, boardToStl, exportBoard, tessellatePart, triangulateFace, volumeOfTriangles } from './export.js'
 import { brepProbe, brepSolid } from './brep.js'
@@ -9549,6 +9549,103 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
         `建议 ${JSON.stringify(family.suggest)} 配不上任何一件：${JSON.stringify(failed)}`,
       )
     }
+  })
+
+  // ---- 真板子上卡最久的一条：6 个机架焊接族、16 处，全被「配不上任何一件」拒掉 ------
+  //
+  // 件名「A 角肋板 前上」的方位**既在头也在尾**，而 strip 只剥头、生成的模式只有 `*肋板`。
+  // 改成从真件名里取公共段之后，这 6 条全部能给、全部能用。
+  test('肋板 × 角轴承座：模式从真件名里取，给的建议能用、且不把同名的别类扫进来', () => {
+    const board = build({
+      parts: [
+        { id: 's1', label: 'A 角轴承座 前', shape: 'bearing', dims: [90, 20, 30], at: [0, 0, 40] },
+        { id: 's2', label: 'D 角轴承座 前', shape: 'bearing', dims: [90, 20, 30], at: [0, 200, 40] },
+        { id: 'r1', label: 'A 角肋板 前上', shape: 'box', dims: [40, 40, 60], at: [0, 0, 0] },
+        { id: 'r2', label: 'D 角肋板 前下', shape: 'box', dims: [40, 40, 60], at: [0, 200, 0] },
+        // 名字结尾一样、但不是一族：模式要是写成 `*轴承座 前` 就会把它也扫进去
+        { id: 's3', label: '内轴承座 前', shape: 'bearing', dims: [90, 20, 30], at: [600, 0, 40] },
+      ],
+      links: [],
+    }).board
+    const before = inspectBoard(board)
+    const family = before.families.find((item) => item.codes.includes('clash'))
+    assert.ok(family.suggest, `肋板焊在角轴承座上该给建议，实际被拒：${JSON.stringify(family.why)}`)
+    assert.equal(family.suggest.a, '*角轴承座 前')
+    assert.equal(family.suggest.b, '*角肋板 前*')
+    assert.equal(family.suggest.kind, 'weld', '两件都是固定结构，声明得写 weld，不是 press')
+    assert.equal(family.suggest.sameStation, false)
+    // 照做 → 消失；而且 s3 一条都没被扫进去
+    const applied = normalize({ ...board, links: [{ ...family.suggest }] })
+    assert.equal(inspectBoard(applied.board).counts.clash, 0)
+    const swept = applied.board.links.filter((link) => link.a === 's3' || link.b === 's3')
+    assert.equal(swept.length, 0, `*角轴承座 前 不该匹配到 内轴承座 前：${JSON.stringify(swept)}`)
+  })
+
+  test('声明的 kind 按形状定：固定结构 weld，轴/轮/套 press；模式从真件名里取', () => {
+    // 这两个映射都是纯函数，直接钉：同轴的轴 × 轮装对了根本不会出 clash，
+    // 走 board 够不到 press 这条路——只能在函数上验。
+    assert.equal(jointKind('box', 'box'), 'weld')
+    assert.equal(jointKind('bearing', 'box'), 'weld', '轴承座焊在机架上')
+    assert.equal(jointKind('yoke', 'box'), 'weld')
+    assert.equal(jointKind('rod', 'gear'), 'press', '轮子压在轴上')
+    assert.equal(jointKind('sleeve', 'box'), 'press', '套压进座里')
+    // 模式：方位在头也在尾 → 中缀；只有头不同 → 后缀锚住，别扫进同名的别类
+    assert.equal(patternFor(['A 角肋板 前上', 'A 角肋板 前下', 'D 角肋板 前下', 'D 角肋板 前上']), '*角肋板 前*')
+    assert.equal(patternFor(['A 角轴承座 前', 'B 角轴承座 前', 'D 角轴承座 前']), '*角轴承座 前')
+    assert.equal(patternFor(['上内支臂', '下内支臂', '前内支臂', '后内支臂']), '*内支臂')
+    assert.equal(patternFor(['前门架 上梁']), '前门架 上梁')
+    assert.equal(patternFor([]), '', '没名字就写不出模式')
+    assert.equal(patternFor(['上支臂', '下托架']), '', '没有公共段就写不出模式')
+  })
+
+  test('轴横穿轮子侧面：不同轴就不是套装，别给 press 建议', () => {
+    // 回归：表里写着「轴类 ⟷ 轮盘」，但不看同轴。一根轴 90° 横穿轮子，
+    // 照样给一条 press——用户点了「接受」，一处真穿模就被声明成了配合。
+    const board = build({
+      parts: [
+        { id: 'g1', label: '上刀轮', shape: 'gear', dims: [60, 16], teeth: 24, at: [0, 0, 0] },
+        { id: 'g2', label: '下刀轮', shape: 'gear', dims: [60, 16], teeth: 24, at: [0, 200, 0] },
+        { id: 'a1', label: '上进料轴', shape: 'rod', dims: [20, 100], at: [25, 0, 0], rot: [0, 90, 0] },
+        { id: 'a2', label: '下进料轴', shape: 'rod', dims: [20, 100], at: [25, 200, 0], rot: [0, 90, 0] },
+      ],
+      links: [],
+    }).board
+    const family = inspectBoard(board).families.find((item) => item.codes.includes('clash'))
+    assert.equal(family.suggest, null, '不同轴的轴 × 轮给了建议：' + JSON.stringify(family.suggest))
+    assert.ok(family.why.some((line) => /不同轴/.test(line)), family.why.join(' / '))
+  })
+
+  test('不给建议时说清楚该干什么：转的件要开孔或挪开，跨工位给出逐对声明的写法', () => {
+    const beamWheel = build({
+      parts: [
+        { id: 'w1', label: '上刀轮', shape: 'gear', dims: [60, 16], teeth: 24, at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'w2', label: '下刀轮', shape: 'gear', dims: [60, 16], teeth: 24, at: [0, 200, 0], rot: [90, 0, 0] },
+        { id: 'b1', label: '上横梁', shape: 'box', dims: [40, 40, 40], at: [0, 0, 25] },
+        { id: 'b2', label: '下横梁', shape: 'box', dims: [40, 40, 40], at: [0, 200, 25] },
+      ],
+      links: [],
+    }).board
+    const moving = inspectBoard(beamWheel).families.find((item) => item.codes.includes('clash'))
+    assert.equal(moving.suggest, null)
+    assert.ok(moving.why.some((line) => /不在/.test(line) && /开孔/.test(line) && /挪开/.test(line)), moving.why.join(' / '))
+
+    const crossed = build({
+      parts: [
+        { id: 'a1', label: '上内支臂', shape: 'box', dims: [40, 40, 60], at: [0, 0, 40] },
+        { id: 'a2', label: '下内支臂', shape: 'box', dims: [40, 40, 60], at: [0, 200, 40] },
+        { id: 'r1', label: '前蜗杆肋', shape: 'box', dims: [40, 40, 60], at: [0, 0, 0] },
+        { id: 'r2', label: '后蜗杆肋', shape: 'box', dims: [40, 40, 60], at: [0, 200, 0] },
+      ],
+      links: [],
+    }).board
+    const cross = inspectBoard(crossed).families.find((item) => item.codes.includes('clash'))
+    assert.equal(cross.suggest, null, '跨工位不给 batch——批量规则不替人猜设计意图')
+    assert.ok(cross.why.some((line) => /跨工位/.test(line)), cross.why.join(' / '))
+    // 但要说得出逐对怎么写：照着这一句写下去，这一对就该消掉
+    const line = cross.why.find((text) => /links:\[\{a:"a1", b:"r1", kind:"weld"\}/.test(text))
+    assert.ok(line, `跨工位的 why 里没有可照抄的逐对写法：${cross.why.join(' / ')}`)
+    const applied = normalize({ ...crossed, links: [{ a: 'a1', b: 'r1', kind: 'weld' }, { a: 'a2', b: 'r2', kind: 'weld' }] })
+    assert.equal(inspectBoard(applied.board).counts.clash, 0)
   })
 }
 
