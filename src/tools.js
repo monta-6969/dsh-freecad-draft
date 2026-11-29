@@ -57,6 +57,7 @@ import { measureText, probeLoad, probeLocate, probeMotion } from './measure.js'
 import { probeRealization } from './envelope.js'
 import { nextStep, nextStepText, completionOf } from './workflow.js'
 import { mergeOrder, ordersText, orderProgressOf, proposeCandidate, acceptCandidate } from './orders.js'
+import { recordOperation, readOperations, summarizeOperations, metricsText } from './metrics.js'
 
 export const name = 'draft-tools'
 // 只硬依赖 tools。subagents 用 ctx.get 按需取：没有它照样画草稿，只是没法把子代理
@@ -1000,6 +1001,63 @@ export function apply(ctx, rawConfig) {
     return board
   }
 
+  /**
+   * 记一笔度量。**只在几何真的变了**的地方调。
+   *
+   * 为什么不记在「工具被调用」上：调十次 `draft_peek` 不会让交付率变好也不会变坏，
+   * 记进去只会把分母做大、把指标冲淡。只有**改了板**的那几次才算数。
+   *
+   * 失败不抛：度量坏了不该让画图失败（见 metrics.js 的注释）。
+   * 而且这里**不 await**——一次 fs.appendFile 不该让画图慢几毫秒。
+   */
+  const noteMetrics = (dir, board, extra) => {
+    try {
+      const opts2 = extra && typeof extra === 'object' ? extra : {}
+      let ratio = null
+      let level = ''
+      let itemCode = ''
+      let phase = ''
+      let insufficient = 0
+      const checks = []
+      try {
+        const step = nextStep(board, { previous: opts2.previous })
+        ratio = step.completion && typeof step.completion.ratio === 'number' ? step.completion.ratio : null
+        level = (step.completion && step.completion.level) || ''
+        itemCode = (step.item && step.item.code) || ''
+        phase = step.phase || ''
+        insufficient = (step.completion && Array.isArray(step.completion.openList)
+          ? step.completion.openList.filter((item) => item && item.status === 'insufficient').length
+          : 0)
+        // 检查器快照：错误放行靠跨版本比对（一个检查器先过后坏）。
+        const report = inspectBoard(board)
+        for (const issue of Array.isArray(report.issues) ? report.issues : []) {
+          if (!issue || !issue.code) continue
+          if (checks.some((item) => item.id === issue.code)) continue
+          checks.push({ id: issue.code, status: issue.level === 'error' ? 'failed' : 'passed' })
+        }
+      } catch {
+        /* 调度/检查挂了也要把这一笔记下去：它本身就是个信号 */
+      }
+      void recordOperation(dir, {
+        rev: board.rev,
+        tool: opts2.tool || '',
+        operationId: opts2.operationId || '',
+        added: opts2.added === undefined ? null : opts2.added,
+        updated: opts2.updated === undefined ? null : opts2.updated,
+        removed: opts2.removed === undefined ? null : opts2.removed,
+        phase,
+        itemCode,
+        ratio,
+        level,
+        insufficient,
+        durationMs: opts2.durationMs === undefined ? null : opts2.durationMs,
+        checks,
+      })
+    } catch {
+      /* 记账是附带的 */
+    }
+  }
+
   const draftOutput = {
     schema: {
       type: 'object',
@@ -1214,6 +1272,7 @@ export function apply(ctx, rawConfig) {
       try {
         const target = await boardOf(exec)
         const dir = target.dir
+        const startedAt = Date.now()
         // 同一块板可能被主代理和几个子代理同时改：读—算—写整段串起来，别互相抹掉。
         return await withBoardLock(dir, async () => {
         const previous = await readBoard(dir)
@@ -1327,6 +1386,19 @@ export function apply(ctx, rawConfig) {
         } catch {
           /* 调度出错不影响这一版写盘：摘要里会说明 */
         }
+        // 度量：**这一版真的改了板**才记。
+        // 注意这一笔和上面那段各算各的——上面那个 step 在 try 里，
+        // 出错就没值；记账要独立，否则调度一崩度量就整段缺失，
+        // 而「调度崩了」恰恰是最该被记下来的信号。
+        noteMetrics(dir, board, {
+          tool: 'draft',
+          previous,
+          // 这一版真正变了几件：按 id 比，不看模型怎么说。
+          added: board.parts.filter((part) => !previous || !previous.parts.some((old) => old.id === part.id)).length,
+          updated: board.parts.filter((part) => (previous ? previous.parts.some((old) => old.id === part.id) : 0)).length,
+          removed: previous ? previous.parts.filter((old) => !board.parts.some((part) => part.id === old.id)).length : 0,
+          durationMs: Date.now() - startedAt,
+        })
         return value
         })
       } catch (error) {
@@ -1540,6 +1612,7 @@ export function apply(ctx, rawConfig) {
       try {
         const target = await boardOf(exec)
         const dir = target.dir
+        const startedAt = Date.now()
         return await withBoardLock(dir, async () => {
           const previous = await readBoard(dir)
           if (!previous) {
@@ -1625,6 +1698,20 @@ export function apply(ctx, rawConfig) {
           await writeDigest(dir, digest)
 
           const step = nextStep(board, { previous })
+          // 度量：**它不改几何，但它改分母。**
+          //
+          // 交付等级直接决定「该验什么」，也决定 `completion.ratio` 的分母。
+          // 不记它，「可用交付率」就不知道每个版本当时是按哪一档在评估——
+          // 构想级的 100% 和制造级的 100% 不是一回事。
+          noteMetrics(dir, board, {
+            tool: 'draft_design',
+            previous,
+            operationId: (args && args.approve && args.approve.id) || '',
+            added: 0,
+            updated: 0,
+            removed: 0,
+            durationMs: Date.now() - startedAt,
+          })
           return {
             ok: true,
             rev: board.rev,
@@ -1723,6 +1810,7 @@ export function apply(ctx, rawConfig) {
       try {
         const target = await boardOf(exec)
         const dir = target.dir
+        const startedAt = Date.now()
         return await withBoardLock(dir, async () => {
           const previous = await readBoard(dir)
           if (!previous) {
@@ -1768,6 +1856,15 @@ export function apply(ctx, rawConfig) {
             const digest = digestText(board, paths, { previous })
             await writeDigest(dir, digest)
             const state = ordersText(merged.orders, previous.rev)
+            noteMetrics(dir, board, {
+              tool: 'draft_order:draft',
+              previous,
+              operationId: merged.order.id,
+              added: 0,
+              updated: 0,
+              removed: 0,
+              durationMs: Date.now() - startedAt,
+            })
             return {
               ok: true,
               rev: board.rev,
@@ -1831,6 +1928,17 @@ export function apply(ctx, rawConfig) {
           await writeBoard(dir, board)
           const digest = digestText(board, paths, { previous })
           await writeDigest(dir, digest)
+          // 度量：交候选**没改几何**，但它是「等待」这个指标的结束点——
+          // 不记它，工单的平均等待就算不出来。
+          noteMetrics(dir, board, {
+            tool: 'draft_order:submit',
+            previous,
+            operationId: orderId,
+            added: 0,
+            updated: 0,
+            removed: 0,
+            durationMs: Date.now() - startedAt,
+          })
           return {
             ok: true,
             rev: board.rev,
@@ -1882,6 +1990,7 @@ export function apply(ctx, rawConfig) {
       try {
         const target = await boardOf(exec)
         const dir = target.dir
+        const startedAt = Date.now()
         return await withBoardLock(dir, async () => {
           const previous = await readBoard(dir)
           if (!previous) return errorValue({ code: 'DRAFT_EMPTY', message: '这块板还是空的：没有可合并的对象。' })
@@ -1974,6 +2083,17 @@ export function apply(ctx, rawConfig) {
           await writeDigest(dir, digest)
           const step = nextStep(board, { previous })
           const summary = summarize(board)
+          // 度量：外包回来的东西合进总板，也是一次真正的改动。
+          // `operationId` 用工单 id —— 同一张工单反复合并就是返工。
+          noteMetrics(dir, board, {
+            tool: 'draft_accept',
+            previous,
+            operationId: orderId,
+            added: merged.added.length,
+            updated: merged.updated.length,
+            removed: 0,
+            durationMs: Date.now() - startedAt,
+          })
           const value = {
             ok: true,
             rev: board.rev,
@@ -2209,6 +2329,7 @@ export function apply(ctx, rawConfig) {
       try {
         const target = await boardOf(exec)
         const dir = target.dir
+        const startedAt = Date.now()
         return await withBoardLock(dir, async () => {
           const previous = await readBoard(dir)
           if (!previous) return errorValue({ code: 'DRAFT_EMPTY', message: '这块板还是空的，先用 draft 画出第一版。' })
@@ -2281,6 +2402,18 @@ export function apply(ctx, rawConfig) {
           const digest = digestText(board, paths, { previous })
           await writeDigest(dir, digest)
           const step = nextStep(board, { previous })
+          // 度量：局部改也是改了板，同样要记。
+          // `operationId` 用 patch 自己带的那句话——「保留这个只改这里」的
+          // 同一处被反复改，就是返工。
+          noteMetrics(dir, board, {
+            tool: 'draft_patch',
+            previous,
+            operationId: (args && typeof args.why === 'string' ? args.why.slice(0, 64) : ''),
+            added: diff.filter((item) => item.kind === 'add').length,
+            updated: diff.filter((item) => item.kind === 'update').length,
+            removed: diff.filter((item) => item.kind === 'remove').length,
+            durationMs: Date.now() - startedAt,
+          })
 
           return {
             ok: true,
@@ -2299,6 +2432,59 @@ export function apply(ctx, rawConfig) {
               .join('\n'),
           }
         })
+      } catch (error) {
+        return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
+  // ---- draft_metrics：这套机制到底有没有让模型把机器做出来 --------------------
+  //
+  // R7 的正题。前六轮都在加「更好的判断」，但判断变好和**交付变好**是两件事：
+  // 一个判据可以更严谨，同时让模型多绕三圈。没有度量，优化就没有靶子。
+  //
+  // 只读：它不改板，也不改记录。记什么由各工具写（见 tools.js 的 noteMetrics）。
+  ctx.tools.register({
+    name: 'draft_metrics',
+    description: [
+      '看这套插件到底有没有**帮模型把机器做出来**：可用交付率、错误放行、返工、等待。',
+      '',
+      '为什么需要它：前几轮一直在加「更好的判断」，但判断更严和交付更好是两件事——',
+      '一个判据可以更严谨，同时让模型多绕三圈。没有数就没有靶子，每一版都能说服自己「更对了」。',
+      '',
+      '四个数都**由程序从操作记录里算**，不靠谁的说法：',
+      '- 可用交付率：结清率 1 且没有「证据不足」义务的版本占可评估版本的比例',
+      '- 错误放行：某个检查器在 rev N 报通过、之后 rev M 又坏了（那次「通过」放过了真问题）',
+      '- 返工：同一个断点连续出现多次（在同一个地方来回改，没真正解决）',
+      '- 等待：工单从下单到交回候选的平均墙钟秒数',
+      '',
+      '没有依据时给「—」并说明为什么，**不给 0**：',
+      '「还没定交付等级」和「全都没通过」是两件事，混成 0% 会让人去修一个不存在的问题。',
+    ].join('\n'),
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        limit: { type: 'number', description: '只看最近多少笔记录，默认全部。' },
+      },
+    },
+    output: draftOutput,
+    isConcurrencySafe: () => true,
+    timeoutMs: 15000,
+    async execute(args, exec) {
+      try {
+        const target = await boardOf(exec)
+        const dir = target.dir
+        const all = await readOperations(dir)
+        const limit = args && Number.isInteger(args.limit) && args.limit > 0 ? args.limit : 0
+        const rows = limit ? all.slice(-limit) : all
+        const summary = summarizeOperations(rows)
+        return {
+          ok: true,
+          text: metricsText(summary),
+          metrics: summary,
+          record: { file: path.join(dir, 'metrics.jsonl'), operations: all.length },
+        }
       } catch (error) {
         return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
       }

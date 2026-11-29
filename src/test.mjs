@@ -16,6 +16,7 @@ import * as envelope from './envelope.js'
 import { completionOf, nextStep, nextStepText } from './workflow.js'
 import { invariantViolations, mergeDesign, normalizeDesign } from './design.js'
 import { draftOrder, proposeCandidate, acceptCandidate } from './orders.js'
+import { summarizeOperations, metricsText } from './metrics.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -8301,6 +8302,12 @@ test('提示词：长度控制在预算内', () => {
   //
   // 净结果是变长了，但这笔钱花在「判据从哪来」上，而不是花在重复的操作教学上。
   // 真要再加内容，先想清楚能不能挪进工具输出。
+  //
+  // R6/R7 又逼近过上限，压回的过程里学到一条：
+  //   「同一处故障改两轮还没好就换个办法」那句**删掉了**，因为它和 `draft_metrics`
+  //   的「返工」是同一件事，而那个由程序算——它知道你在同一个断点上待了第几次，
+  //   而提示词只能靠你自己承认。**同一份判断写两处，一定是提示词这份先过时。**
+  //   这也说明上限本身是对的：它逼着每加一段之前先问「能不能挪进工具输出」。
   const persona = personaText()
   assert.ok(persona.length <= 6300, `提示词 ${persona.length} 字，超出 6300 的预算`)
 })
@@ -11870,5 +11877,148 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     board.rev = 3
     const step = nextStep(board)
     assert.notEqual(step.item.code, 'order-pending', '「在等」抢在了真正要动的事前面')
+  })
+}
+
+// ---- R7 度量：判断变好 ≠ 交付变好 --------------------------------------------
+{
+  /** 造一笔操作记录。 */
+  function op(rev, extra) {
+    return {
+      at: new Date(Date.UTC(2026, 10, 30, 0, 0, rev)).toISOString(),
+      rev,
+      tool: 'draft',
+      operationId: '',
+      phase: 'build',
+      itemCode: '',
+      ratio: 1,
+      level: 'concept',
+      insufficient: 0,
+      checks: [],
+      ...(extra || {}),
+    }
+  }
+
+  test('度量：没有记录时说「还没开始」，不说「交付率 0%」', () => {
+    // 这两件事完全不同：前者要去画，后者要去修。混成 0% 会让人修一个不存在的问题。
+    const empty = summarizeOperations([])
+    assert.equal(empty.empty, true)
+    assert.equal(empty.delivery, null, '没记录却给出了交付率')
+    assert.match(metricsText(empty), /没开始/, `没说清是什么状态：${metricsText(empty)}`)
+    // 关键：**文本里不许出现「交付率 0%」**——那是「全都没过」，不是「还没开始」。
+    assert.doesNotMatch(metricsText(empty), /交付率\s*0%/, `把没开始说成了 0%：${metricsText(empty)}`)
+  })
+
+  test('度量：交付率的分母只算**可评估**的版本', () => {
+    // 「还没定交付等级」的版本 ratio 是 null，不是 0。
+    // 把 null 当 0 塞进分母，会让一块刚建起来的板把交付率拖下去——
+    // 而它其实还没到该评估的时候。
+    const summary = summarizeOperations([
+      op(1, { ratio: 1 }),
+      op(2, { ratio: 1 }),
+      op(3, { ratio: null, itemCode: 'no-delivery' }),
+    ])
+    assert.equal(summary.delivery, 1, `未定等级的版本被算进了分母：${summary.delivery}`)
+    assert.match(summary.deliveryWhy, /2\/2/, `分母不对：${summary.deliveryWhy}`)
+  })
+
+  test('度量：结清了但有「证据不足」的义务 → 不算交付', () => {
+    // ratio 是 1 只说明"该做的都做了"，说不出"有没有真的查到"。
+    // 一条 insufficient 的义务在 ratio 里照样算没结清，但分母是 0 时它会隐身。
+    const summary = summarizeOperations([
+      op(1, { ratio: 1, insufficient: 0 }),
+      op(2, { ratio: 1, insufficient: 1 }),
+    ])
+    assert.equal(summary.delivery, 0.5, `把有证据不足的版本算成交付了：${summary.delivery}`)
+  })
+
+  test('度量：错误放行 = 某个检查器先报通过、后面又坏了', () => {
+    // 这不是模型作弊，是**检查器不够严**——它比"没检查"更危险，因为看起来验过了。
+    const summary = summarizeOperations([
+      op(1, { checks: [{ id: 'partition', status: 'passed' }] }),
+      op(2, { checks: [{ id: 'partition', status: 'passed' }] }),
+      op(3, { checks: [{ id: 'partition', status: 'failed' }] }),
+    ])
+    assert.equal(summary.wrongPass.length, 1, `没抓到先过后坏：${JSON.stringify(summary.wrongPass)}`)
+    assert.equal(summary.wrongPass[0].id, 'partition')
+    assert.equal(summary.wrongPass[0].passedAt, 2, '记错了是哪一版放过的')
+    assert.equal(summary.wrongPass[0].failedAt, 3)
+  })
+
+  test('度量：一直通过的检查器不算错误放行', () => {
+    // 它必须先"通过"、后来"失败"才算。一直通过是一台正常的机器。
+    // 把这两种算进放行，这个指标就永远不是 0，也就没用了。
+    const summary = summarizeOperations([
+      op(1, { checks: [{ id: 'clash', status: 'passed' }] }),
+      op(2, { checks: [{ id: 'clash', status: 'passed' }] }),
+      op(3, { checks: [{ id: 'clash', status: 'passed' }] }),
+    ])
+    assert.equal(summary.wrongPass.length, 0, `一直通过被算成放行了：${JSON.stringify(summary.wrongPass)}`)
+  })
+
+  test('度量：返工 = 同一个断点连续出现多次（在同一个地方来回改）', () => {
+    const summary = summarizeOperations([
+      op(1, { itemCode: 'obligation-open' }),
+      op(2, { itemCode: 'obligation-open' }),
+      op(3, { itemCode: 'obligation-open' }),
+      op(4, { itemCode: 'done' }),
+    ])
+    assert.ok(summary.rework > 0, `同一个断点改了三次却没算返工：${summary.rework}`)
+    assert.match(summary.reworkWhy, /反复/, `没说清是哪一种返工：${summary.reworkWhy}`)
+  })
+
+  test('度量：断点换了就不算返工（那是进展，不是打转）', () => {
+    const summary = summarizeOperations([
+      op(1, { itemCode: 'no-intent' }),
+      op(2, { itemCode: 'turns-unknown' }),
+      op(3, { itemCode: 'obligation-open' }),
+    ])
+    assert.equal(summary.rework, 0, `断点一直在换却算成了返工：${summary.rework}`)
+  })
+
+  test('度量：等待 = 工单从下单到交候选的墙钟时间', () => {
+    const summary = summarizeOperations([
+      op(1, { tool: 'draft_order:draft', operationId: 'impeller', at: '2026-11-30T00:00:00.000Z' }),
+      op(1, { tool: 'draft_order:submit', operationId: 'impeller', at: '2026-11-30T00:05:00.000Z' }),
+    ])
+    assert.equal(summary.waiting, 300, `没算出 5 分钟的等待：${summary.waiting}`)
+  })
+
+  test('度量：只下单没交候选 → 等待是「—」不是 0', () => {
+    // 一张还没回来的工单不是「等了 0 秒」，是「还在等」。
+    const summary = summarizeOperations([op(1, { tool: 'draft_order:draft', operationId: 'impeller' })])
+    assert.equal(summary.waiting, null, '还在等却给出了等待时间')
+    assert.match(summary.waitingWhy, /没有完成过/, `没说清为什么没有：${summary.waitingWhy}`)
+  })
+
+  test('度量：坏行不许让整份统计失败', () => {
+    // 写到一半断电会留下半行 JSON。跳过去就好——
+    // 一份统计因为一行坏了就整份读不出来，等于没有这份统计。
+    const rows = [
+      op(1, { ratio: 1 }),
+      { at: 'not-a-date', rev: 2, ratio: 1 },
+      op(3, { ratio: 0 }),
+    ]
+    const summary = summarizeOperations(rows)
+    assert.equal(summary.operations, 3)
+    assert.ok(typeof summary.delivery === 'number', '坏行把整份统计弄挂了')
+  })
+
+  test('度量：记账接在真正的提交点上，不是接在「工具被调用」上', () => {
+    // 调十次 draft_peek 不会让交付率变好也不会变坏。记进去只会把分母做大、
+    // 把指标冲淡。只有**改了板**的那几次才算数。
+    //
+    // 这条用源码守：noteMetrics 只该出现在那四个会写板的工具里。
+    const source = readFileSync(fileURLToPath(new URL('./tools.js', import.meta.url)), 'utf8')
+    const hits = [...source.matchAll(/noteMetrics\(\s*dir,\s*board/g)].length
+    assert.ok(hits >= 4, `记账点太少（${hits}）：draft / draft_patch / draft_accept / draft_order 都该记`)
+    // 只读的那几个不许记
+    for (const readOnly of ['draft_peek', 'draft_probe', 'draft_check', 'draft_animate']) {
+      const at = source.indexOf(`name: '${readOnly}'`)
+      assert.ok(at > 0, `找不到工具 ${readOnly}`)
+      const next = source.indexOf('ctx.tools.register({', at)
+      const body = source.slice(at, next > at ? next : at + 4000)
+      assert.doesNotMatch(body, /noteMetrics\(/, `只读工具 ${readOnly} 也在记账`)
+    }
   })
 }
