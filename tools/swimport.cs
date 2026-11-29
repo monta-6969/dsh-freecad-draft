@@ -16,6 +16,7 @@
  *   swimport.exe <file.step> --keep             # 导完不关（给人看）
  *   swimport.exe <file.step> --pid 21388        # 多个实例时指定哪一个；不给就要求只有一个
  *   swimport.exe --cleanup <标题片段> [--cleanup ...]   # 只关标题含片段的文档（收拾残留）
+ *   swimport.exe --quit --pid <pid>             # 让脚本自己起的那个实例退出（必须点名 pid）
  *
  * 退出码：0 通过 · 2 没连上 SW · 3 打不开 · 4 空壳（装配树在、几何没有）· 5 存盘失败
  * 最后会打一行 `SUMMARY: components=… withBodies=… bodies=… method=… saved=… sldasm=…` 给调用方读。
@@ -397,7 +398,11 @@ class SwImport
         int n = 0;
         if (!Directory.Exists(dir)) return 0;
         foreach (string f in Directory.GetFiles(dir))
-            if (!before.Contains(f) && f.EndsWith(".SLDPRT", StringComparison.OrdinalIgnoreCase)) n++;
+        {
+            // `~$x.SLDPRT` 是 SW 开着文档时放的锁文件，不是零件。
+            if (before.Contains(f) || Path.GetFileName(f).StartsWith("~$", StringComparison.Ordinal)) continue;
+            if (f.EndsWith(".SLDPRT", StringComparison.OrdinalIgnoreCase)) n++;
+        }
         return n;
     }
 
@@ -407,10 +412,11 @@ class SwImport
      * 三条路，按「纯 IDispatch、少类型信息」优先，哪条真把零件写出来了就用哪条：
      *   A  IModelDoc2::SaveAs4(name, 版本, Silent|SaveReferenced, ref err, ref warn)
      *   B  IModelDocExtension::SaveAs3(..., IAdvancedSaveAsOptions, ...)   ← 官方正路
-     *   C  每个零件 IModelDoc2::SaveAs3 存成 .sldprt，再存装配体（最老、最钝、纯 IDispatch）
+     *   C  自底向上：每个零件 IModelDoc2::SaveAs3 → 3D Interconnect 根装配 → 顶层装配（最老、最钝、纯 IDispatch）
      *
-     * 实测（2026-11-29，SW 2026 SP3.2）：B 在本机一律回 DISP_E_TYPEMISMATCH，
-     * 连 5 个参数的错写法都回同一个码——那是本机类型信息的问题（见文件头），不是参数的问题。
+     * 实测（2026-11-29，SW 2026 SP3.2，164 件真板子）：A 回 ok 但一个零件都不写（0/164）；
+     * B 一律 DISP_E_TYPEMISMATCH，连 5 个参数的错写法都回同一个码——是本机类型信息的问题（见文件头）；
+     * C 成了：164/164 零件 + 顶层 .sldasm + 根装配 _sub.SLDASM，重新 OpenDoc6 读回 164 件 / 389 实体。
      */
     static bool SaveNative(object sw, object doc, string path, string strategy, int expectedParts)
     {
@@ -492,9 +498,10 @@ class SwImport
                 + "  零件文件 " + parts + "/" + expectedParts + (complete ? "" : "  ← 不完整"));
             if (complete)
             {
-                Console.WriteLine("落盘文件（这次新写的）：");
+                Console.WriteLine("落盘文件（这次新写的，锁文件不算）：");
                 foreach (string f in Directory.GetFiles(dir))
-                    if (!before.Contains(f)) Console.WriteLine("  " + Path.GetFileName(f) + "  " + new FileInfo(f).Length + " B");
+                    if (!before.Contains(f) && !Path.GetFileName(f).StartsWith("~$", StringComparison.Ordinal))
+                        Console.WriteLine("  " + Path.GetFileName(f) + "  " + new FileInfo(f).Length + " B");
                 return true;
             }
             RemoveNewFiles(dir, before);
@@ -574,13 +581,14 @@ class SwImport
         string step = null, saveas = null, method = null, saveStrategy = null;
         string usedMethod = "";
         int pid = 0;
-        bool keep = false, list = false, docs = false;
+        bool keep = false, list = false, docs = false, quit = false;
         List<string> cleanup = new List<string>();
         for (int i = 0; i < argv.Length; i++)
         {
             string a = argv[i];
             if (a == "--list") list = true;
             else if (a == "--docs") docs = true;
+            else if (a == "--quit") quit = true;
             else if (a == "--cleanup") cleanup.Add(argv[++i]);
             else if (a == "--keep") keep = true;
             else if (a == "--method") method = argv[++i];
@@ -614,6 +622,16 @@ class SwImport
             Console.WriteLine("关掉了 " + n + " 个文档；现在还开着 " + OpenTitles(clean.App).Count + " 个");
             return 0;
         }
+        if (quit)
+        {
+            // 只许关「点名的那一个」：--quit 必须带 --pid，关的是本工具/脚本自己起的实例，不是用户的。
+            if (pid <= 0) { Console.WriteLine("--quit 必须带 --pid：不关没点名的实例"); return 1; }
+            Instance own = Attach(pid);
+            if (own == null) return 2;
+            Call(own.App, "ExitApp");
+            Console.WriteLine("已请 SOLIDWORKS pid " + pid + " 退出");
+            return 0;
+        }
         if (step == null)
         {
             Console.WriteLine("用法: swimport.exe <file.step> [--saveas <dir|.sldasm>] [--keep] [--pid N] | --list | --docs | --cleanup <片段>");
@@ -624,10 +642,9 @@ class SwImport
         if (saveas != null)
         {
             saveas = Path.GetFullPath(saveas);
-            if (Directory.Exists(saveas) || saveas.EndsWith("\\", StringComparison.Ordinal))
+            // 以 .SLDASM 结尾的是文件名；否则一律当目录（哪怕它还不存在），装配体按 STEP 的名字落进去。
+            if (!saveas.EndsWith(".SLDASM", StringComparison.OrdinalIgnoreCase))
                 saveas = Path.Combine(saveas, Path.GetFileNameWithoutExtension(step) + ".SLDASM");
-            else if (!saveas.EndsWith(".SLDASM", StringComparison.OrdinalIgnoreCase))
-                saveas = saveas + ".SLDASM";
         }
 
         Instance inst = Attach(pid);

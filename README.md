@@ -870,9 +870,9 @@ NONE（无曲面）                0     ← 之前是 56832
 
 ### SolidWorks 那边：到哪一步了，说清楚
 
-**一句话（2026-11-29）**：STEP 能被 SolidWorks 以**装配体**静默导入并读回真实体——这一步已经用
-`tools/swimport.cs` 从零复现，不再依赖「用户先手动打开」；原生 `.sldasm` 的存盘路径写好了，
-但**还没在 SW 里验到**（下面说清楚验到哪一步）。
+**一句话（2026-11-29）**：从草稿到 SW 装配体**整条通了**。164 件的真板子，`draft_export {format:'step', solidworks:true}`
+一步做完：导出 STEP → 导进 SolidWorks → 读回 164 件 / 389 个实体 → 存成原生 `.sldasm` + 164 个 `.sldprt`；
+存下来的装配体重新打开还是 164 件 / 389 个实体。全程 160 s，SW 里没留一个文档，没启动没关闭过用户的实例。
 
 #### 已经做到的
 
@@ -909,21 +909,31 @@ Windows PowerShell **5.1** 的 `Marshal.GetActiveObject` 一样报 `TYPE_E_ELEME
 不碰类型信息，所以没事。VBScript 能连上是同一个道理。
 所以规矩只有一条：**连接只走 IDispatch，别让宿主去要类型信息。**
 
-#### 还没做完的一步：原生 `.sldasm` 的存盘
+#### 原生 `.sldasm` 怎么存的（三条路，实测哪条行）
 
-| 存盘路 | 本机结果 |
+| 存盘路 | 本机结果（SW 2026 SP3.2） |
 |---|---|
-| `IModelDocExtension::SaveAs / SaveAs2 / SaveAs3`（官方正路，带 `IAdvancedSaveAsOptions`） | 一律 `DISP_E_TYPEMISMATCH`；故意写成 5 个参数也回同一个码——跟类型信息是同一类问题，不是参数的事 |
-| `IModelDoc2::SaveAs3(name, 0, 1)`（最老的三参） | 能写，但**只写装配体不写零件**（260 KB 一个 `.sldasm`，一个 `.sldprt` 都没有）——坏文件 |
-| `IModelDoc2::SaveAs4(name, 0, Silent\|SaveReferenced, ref e, ref w)`；或每个零件先 `SaveAs3` 再存装配体 | 已写进 `swimport.cs`（策略 A / C），**还没验**：写完 SW 被关了 |
+| A `IModelDoc2::SaveAs4(name, 0, Silent\|SaveReferenced, ref e, ref w)` | 回 ok=true、errors=0，但**一个零件都没写**（0/164）——老的 SaveAs4 不认 SaveReferenced，只写装配体 |
+| B `IModelDocExtension::SaveAs / SaveAs2 / SaveAs3`（官方正路，带 `IAdvancedSaveAsOptions`） | 一律 `DISP_E_TYPEMISMATCH`；故意写成 5 个参数也回同一个码——跟类型信息是同一类问题，不是参数的事 |
+| C 自底向上：每个零件 `IModelDoc2::SaveAs3` → 3D Interconnect 根装配 → 顶层装配（纯 IDispatch） | **成了**：164/164 个 `.sldprt` + `s955 真板.SLDASM`（86 MB）+ `s955 真板_sub.SLDASM` |
 
-所以 `swimport.exe <file.step> --saveas <dir>` 按 A → B → C 顺序试，**判据是
-「零件文件数 ≥ 带实体的构件数」**——哪条真把零件写出来了才算成；都不成就退出码 5，
-一句话「几何读对了，但没存成」。不拿「装配体文件写出去了」当成功。
+`swimport.exe <file.step> --saveas <dir>` 按 A → B → C 顺序试，**判据是「新写出的零件文件数 ≥ 带实体的构件数，
+且装配体文件是这次写的」**——哪条真把零件写出来了才算成；都不成就退出码 5，一句话「几何读对了，但没存成」。
+收尾只删这次新写的文件：目录是用户的，原有东西一个不碰。
 
-164 件那份真板子（59.5 MB，164/164 精确 BREP，OCP 读回全对）**还没在 SW 里走过这一遍**——
-它比 3 件那份重两个数量级。要等 SW 开着时跑一次 `draft_export {solidworks:true}` 或
-`swimport.exe <那份>.step --saveas <目录>`，把数读回来记在这里。
+164 件真板子那一遍的原始读数：
+
+```
+=== 导入 r41-big.step (60902 KB) ===  LoadFile4 errors=0x0 doc=ok  耗时 75 s
+components: 165   带实体的: 164   实体总数: 389      ← 165 = 1 个 3D Interconnect 根 + 164 件；389 和 OCP 数的一样
+存盘 C: ok  引用文件 165 个，零件 164/164
+RESULT: 有几何 —— 389 个实体 / 164 个构件（共 165 件），已存为 …\r41-big.SLDASM
+--- 用 OpenDoc6 重新打开存下来的 r41-big.SLDASM ---
+errors=0x0  components: 165   带实体的: 164   实体总数: 389   20 s
+```
+
+两处要解释的数：顶层装配 86 MB，是 3D Interconnect 把整份 STEP 的图形数据嵌进去了（`_sub` 那个 110 KB 的
+才是结构）；同一个 SW 会话里再导一次同样的件，零件名会带 `_1`——SW 记着关掉的文档标题，重开 SW 就干净了。
 
 #### 用法与规矩（`tools/swimport.cs`，随插件一起发布）
 
@@ -934,13 +944,15 @@ swimport.exe --docs                 # 顺带列出它开着的文档
 swimport.exe <file.step>            # 导入 → 读回 → 关掉不保存
 swimport.exe <file.step> --saveas <dir>   # 存成原生 .sldasm（零件落同目录）
 swimport.exe --cleanup <标题片段>    # 收拾残留：只关标题含片段的文档
+swimport.exe --quit --pid <pid>       # 让脚本自己起的实例退出（必须点名 pid）
 ```
 
 插件侧 `draft_export {format:'step', solidworks:true}` 用 .NET Framework 自带的 csc 把它编一次
 （按源码哈希缓存在 %TEMP%），跑完把 `SUMMARY:` 行读成 `solidworks:{components, withBodies, bodies, sldasm}`，
-摘要里多一句「SW 装配体：…（SolidWorks 读回 N 件带实体 / 共 M 个实体）」。不给 `solidworks` 时完全不碰 SW。
+摘要里多一句「SW 装配体：…（SolidWorks 读回 164 件带实体 / 共 389 个实体）」。不给 `solidworks` 时完全不碰 SW。
 
 - **不启动、不关闭 SolidWorks**。没开着就回 `SW_NOT_RUNNING`，STEP 照样导好——它的生命周期归用户。
+  要替用户启动也只在用户明确允许时（2026-11-29 这次验证就是这样），用完 `--quit --pid` 只关自己起的那个。
 - **多个实例不猜**：没给 `--pid` 就拒绝，列出 pid。绝不「跟着前台走」。
 - **只关自己打开的文档**，先关引用者再关被引用者——被开着的装配体引用着的文档，`CloseDoc` 对它无效，
   文档会留在内存里；`Cleanup` 会自己找那个关得动先关哪个。

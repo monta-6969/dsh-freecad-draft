@@ -421,9 +421,10 @@ export function parseSwimport(stdout, exitCode = 0) {
 export async function importToSolidWorks(stepFile, saveDir) {
   try {
     const exe = await ensureSwimport()
+    // 164 件的真板子实测 160 s（导入 75 s + 存盘 90 s）；工具超时 300 s，这里留够余量。
     const { stdout } = await runFile(exe, [stepFile, '--saveas', saveDir], {
       windowsHide: true,
-      timeout: 240000,
+      timeout: 270000,
       maxBuffer: 4 << 20,
     })
     return parseSwimport(stdout, 0)
