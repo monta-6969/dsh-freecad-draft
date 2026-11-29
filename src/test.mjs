@@ -9596,6 +9596,24 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     // 要把「几件同轴」说清楚，否则读者不知道这个 ⌀34 是从哪来的
     assert.match(issue.message, /4 件同轴件/, `该说明套在几件上：${issue.message}`)
     assert.match(issue.message, /夹盘/, '要点名最粗的那一件')
+
+    // ⚠ 两个不同的轮子，各一条——不能合并成一条。
+    // 少了这一组，一个「把所有缺孔报成一条」的实现照样通过上面所有断言。
+    const two = normalize({
+      parts: [
+        { id: 'shaft', label: '刀轴', shape: 'cylinder', dims: [15, 200], at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'tube', label: '进料套管', shape: 'sleeve', dims: [30, 90], at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'discA', label: '进料盘 A', shape: 'gear', dims: [95, 10], teeth: 50, at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'discB', label: '进料盘 B', shape: 'gear', dims: [90, 10], teeth: 48, at: [0, 0, 0], rot: [90, 0, 0] },
+      ],
+    }).board
+    const twoBores = inspectBoard(two).issues.filter((i) => i.code === 'bore')
+    assert.equal(twoBores.length, 2, `两个轮子各缺一个孔，该有两条提示，得到 ${twoBores.length}`)
+    assert.deepEqual(
+      twoBores.map((b) => b.parts[0]).sort(),
+      ['discA', 'discB'],
+      '两条提示要分别指向两个不同的轮子',
+    )
   })
 
   test('补孔之后不许冒出「轴没伸进去」——轮子的孔是给自己那根轴的', () => {
@@ -9613,8 +9631,11 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
         { id: 'shaft', label: '刀轴', shape: 'cylinder', dims: [30, 200], at: [0, 0, 0], rot: [90, 0, 0] },
         // 轮子开好孔，正常套在轴上
         { id: 'disc', label: '刀轮', shape: 'gear', dims: [106, 10], teeth: 24, hole: 30, at: [0, 0, 0], rot: [90, 0, 0] },
-        // 旁边一个比轮子薄的夹盘，同轴但离得远
-        { id: 'chuck', label: '夹盘', shape: 'cylinder', dims: [34, 7], at: [0, 120, 0], rot: [90, 0, 0] },
+        // 旁边一个比轮子薄的夹盘，同轴但离得远。
+        // ⚠ 这个距离是关键：它必须**超出**刀轴的长度，
+        // 否则「刀轴」自己就够得到它，那条判据根本不会触发。
+        // 刀轴 200mm 长（y 从 −100 到 100），夹盘摆在 y=140 —— 差 40mm。
+        { id: 'chuck', label: '夹盘', shape: 'cylinder', dims: [34, 7], at: [0, 140, 0], rot: [90, 0, 0] },
       ],
     }).board
     const reach = inspectBoard(board).issues.filter((i) => i.code === 'reach')
