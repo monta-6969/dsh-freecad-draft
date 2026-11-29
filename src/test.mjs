@@ -2678,24 +2678,27 @@ test('真干涉仍然报：两个一样大的方块各插进去一半', () => {
 //
 // 这比误报危险得多：「什么都没有」看起来像「检查通过」。
 test('薄件压进去一点算配合，插深了照样是穿模', () => {
-  // 卡簧压在轮毂端面上：重叠 1mm（比自己的厚度 1.6 还小）→ 配合
-  const pressed = build({
+  // 真板子上的原样：「顶盖（厚 2）」压在「顶盖铰链（厚 12）」上。
+  // 铰链 Z[-6,6]，2mm 厚的板下表面压进去多少就是 depth。
+  const mk = (depth) => build({
     parts: [
-      { id: 'hub', shape: 'cylinder', dims: [60, 40], at: [0, 0, 0] },
-      { id: 'ring', shape: 'cylinder', dims: [60, 1.6], at: [0, 0, 20.8] },  // 厚 1.6，压进去 1.0
+      { id: 'hinge', label: '顶盖铰链', shape: 'box', dims: [40, 40, 12], at: [0, 0, 0] },
+      { id: 'plate', label: '顶盖', shape: 'box', dims: [40, 40, 2], at: [0, 0, 7 - depth] },
     ],
   }).board
-  const fit = inspectBoard(pressed).issues.filter((i) => i.parts.includes('ring'))
+
+  // 压 2mm（比自己的厚度 2 还大一倍）：薄件贴合，算配合
+  const light = inspectBoard(mk(2))
   assert.equal(
-    fit.filter((i) => i.code === 'clash').length,
+    light.counts.clash,
     0,
-    `卡簧压在端面上 1mm，不该报穿模：${JSON.stringify(fit.map((i) => i.message))}`,
+    `厚 2 的板压在铰链上 2mm，不该报穿模：${JSON.stringify(light.issues.map((i) => i.message))}`,
   )
 
-  // 同一片「薄件」，扫进门架梁 —— 照真板子的真实几何：
+  // 同一个薄件，扫进门架梁 —— 照真板子的真实几何：
   // 刀轮 ⌀115 厚 2，rot[90,0,0]（盘面在 Y=0 的 XZ 平面），圆心 (0,0,69)
   // 梁 40×236×40，中心 (-55,0,118) → X[-75,-35] Y[-118,118] Z[98,138]
-  // 刀轮边缘在 X 到 -57.5、Z 到 126.5，正好扎进梁里
+  // 刀轮边缘在 X 到 -57.5、Z 到 126.5，正好扎进梁里 12mm
   const cut = build({
     parts: [
       { id: 'blade', label: '上刀轮', shape: 'cylinder', dims: [115, 2], at: [0, 0, 69], rot: [90, 0, 0] },
@@ -2705,7 +2708,7 @@ test('薄件压进去一点算配合，插深了照样是穿模', () => {
   const cutIssues = inspectBoard(cut).issues.filter((i) => i.code === 'clash')
   assert.ok(
     cutIssues.length > 0,
-    `厚 2 的刀轮扫进 40 厚的梁里，必须报穿模——「薄」不是免检牌：${JSON.stringify(inspectBoard(cut).counts)}`,
+    `厚 2 的刀轮扫进 40 厚的梁里 12mm，必须报穿模——「薄」不是免检牌：${JSON.stringify(inspectBoard(cut).counts)}`,
   )
 })
 
