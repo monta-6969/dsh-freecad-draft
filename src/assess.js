@@ -309,7 +309,28 @@ export function assess(board) {
   } else if (stage.key === 'strict') {
     const errors = report.issues.filter((issue) => issue.level === 'error')
     const first = errors[0]
-    if (first) {
+    // 重复的搭接先一句话声明掉，再逐条修剩下的。
+    //
+    // 真板子上 121 处 error 里 32 处是 9 族「肋板焊在门架上」这种重复的焊接关系，
+    // 一条 batch 就能消掉一族；以前「下一步」只报最深的那一条，模型就一处一处地写，
+    // 写了 16 条 links 还没碰到剩下的 89 处真干涉。
+    const suggestions = (report.families || []).filter((family) => family.suggest)
+    // 「剩下的」得真的剩：被建议盖住的那几处不该再被点名逐条修。
+    const coveredBy = (issue) => suggestions.some((family) => family.parts.includes(issue.parts[0]) && family.parts.includes(issue.parts[1]))
+    const rest = errors.filter((issue) => !coveredBy(issue))
+    if (suggestions.length && first) {
+      // 只数这些族里 error 级的那几处（族里可能还夹着 fitlike）。
+      const covered = errors.length - rest.length
+      const nextIssue = rest[0] || first
+      next = `先把 ${suggestions.length} 族重复的搭接一句话声明掉（共 ${covered} 处），照抄进 links：${JSON.stringify(suggestions[0].suggest)}`
+        + `${suggestions.length > 1 ? `（其余 ${suggestions.length - 1} 族见 draft_check 的 families）` : ''}；`
+        + (rest.length
+          ? `声明只消掉「本来就该在一起」的，剩下的逐条修：${nextIssue.message}${nextIssue.hint ? ` —— ${nextIssue.hint}` : ''}`
+          : '声明完这一步就干净了')
+      reasons.push(`可一句话声明 ${suggestions.length} 族 / ${covered} 处；其余 ${rest.length} 条 error 要逐条修`)
+      for (const issue of rest.slice(0, 3)) reasons.push(` · ${issue.message}`)
+      for (const issue of errors.slice(0, 3)) reasons.push(` · ${issue.message}`)
+    } else if (first) {
       next = `先修这条：${first.message}${first.hint ? ` —— ${first.hint}` : ''}`
       reasons.push(`还有 ${errors.length} 条 error；其余 ${report.issues.length - errors.length} 条是待细化/配合，先不管`)
       for (const issue of errors.slice(1, 4)) reasons.push(` · ${issue.message}`)

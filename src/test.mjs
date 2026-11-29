@@ -7158,6 +7158,45 @@ test('自评：文字版有进度条和下一步两行', () => {
   assert.match(lines[1], /下一步：/)
 })
 
+test('自评：严格检查这一步先教「一句话声明掉一族」，再点名剩下的真干涉', () => {
+  // 真板子上 121 处 error 里 32 处是 9 族重复的焊接搭接。以前「下一步」只报最深的那一条，
+  // 模型就一处一处地写，写了 16 条 links 还没碰到剩下的真干涉。
+  const arms = {
+    parts: [
+      { id: 'a1', label: '上内支臂', shape: 'box', dims: [40, 40, 60], at: [0, 0, 40] },
+      { id: 'a2', label: '下内支臂', shape: 'box', dims: [40, 40, 60], at: [0, 200, 40] },
+      { id: 'a3', label: '前内支臂', shape: 'box', dims: [40, 40, 60], at: [0, 400, 40] },
+      { id: 'a4', label: '后内支臂', shape: 'box', dims: [40, 40, 60], at: [0, 600, 40] },
+      { id: 'g1', label: '前门架 上梁', shape: 'box', dims: [40, 40, 40], at: [0, 0, 60] },
+      { id: 'g2', label: '前门架 下梁', shape: 'box', dims: [40, 40, 40], at: [0, 200, 60] },
+      { id: 'g3', label: '前门架 前撑', shape: 'box', dims: [40, 40, 40], at: [0, 400, 60] },
+      { id: 'g4', label: '前门架 后撑', shape: 'box', dims: [40, 40, 40], at: [0, 600, 60] },
+      // 真干涉：刀轮撞进梁里——这不是焊在一起，声明不掉。
+      // 只放一个刀轮：两个回转件会先把板子拉去「连接检查」。
+      { id: 'w1', label: '上刀轮', shape: 'gear', dims: [60, 16], teeth: 24, at: [0, 0, 60], rot: [90, 0, 0] },
+      // 两块贴着的板：算配合，让这块板不至于停在「摆放约束」
+      { id: 'p1', label: '底板', shape: 'plate', dims: [400, 100, 10], at: [500, 0, 0] },
+      { id: 'p2', label: '压板', shape: 'plate', dims: [400, 100, 10], at: [500, 0, 6] },
+    ],
+    links: [],
+  }
+  const value = assess(board(arms))
+  assert.equal(value.stage.key, 'strict', `应当进「严格检查」，实际 ${value.stage.key}`)
+  assert.match(value.next, /先把 1 族重复的搭接一句话声明掉（共 4 处）/, value.next)
+  assert.match(value.next, /"a":"\*内支臂","b":"前门架\*","kind":"weld"/, `下一步没给出可照抄的 batch：${value.next}`)
+  // 「剩下的」必须是真剩的：被建议盖住的「支臂 × 门架」四对不该再被点名
+  //（刀轮撞支臂是另一回事，那是真干涉，该点名）
+  const rest = value.next.split('剩下的逐条修：')[1] || ''
+  assert.match(rest, /刀轮/, `剩下的那条该是刀轮撞东西：${rest}`)
+  assert.doesNotMatch(rest, /门架/, `被建议盖住的支臂×门架又被点名了：${rest}`)
+  // 照做之后：没有族可声明了，下一步就该是刀轮那一条
+  const suggestion = inspectBoard(board(arms)).families.find((family) => family.suggest).suggest
+  const after = assess(board({ ...arms, links: [{ ...suggestion }] }))
+  assert.equal(after.stage.key, 'strict')
+  assert.doesNotMatch(after.next, /一句话声明/, `声明完还在教人声明：${after.next}`)
+  assert.match(after.next, /刀轮/, after.next)
+})
+
 test('自评：headline 和下一步必须说同一件事', () => {
   // 回归：headline 以前是 `${parts.length} 件，暂时没有可评的东西`。
   // 于是输出长这样：
