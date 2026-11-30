@@ -12998,3 +12998,45 @@ test('浏览器侧上报：变了才发、串行不打架、失败不炸', async
   }
   assert.equal(rejections.length, 0, `发失败变成了未处理的拒绝（${rejections.map(String).join('、')}）`)
 })
+
+// ---- 面板的门闩：坐在右栏标签页里也必须上报 ------------------------------
+//
+// 这一条是被真机打醒的。R13 交出去之后，用户开着面板，`gaze.json` 却压根没生成。
+//
+// 原因是上报前面那道门闩写成了 `if (!ui.open) return`。`ui.open` 只管**浮窗**，
+// 而画板平时住在 DSH 的右栏标签页里（`DraftTabBody` → `BoardPanel{inTab:true}`），
+// 右栏接手时还会显式 `setUi({ open: false })` 把浮窗收掉。
+// 于是：真实使用时一次都不上报，而 R13 那 14 条测试全绿——
+// 因为它们在测 `reportGaze` 本身，**从没经过面板的门闩**。
+//
+// 教训写成判据：测「某件事会不会发生」时，要覆盖它前面所有的开关，
+// 否则测的只是「开关之后那一段」。一段代码再对，前面关着就是没发生。
+test('面板的门闩：标签页里算「在用户面前」，浮窗关着也要上报', () => {
+  const source = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+
+  // 直接把门闩那一句抠出来验语义，不跑整个 React 组件（那要造一整套宿主）。
+  const gate = source.match(/const showing = ([^\n]+)\n\s*if \(!showing\) return/)
+  assert.ok(gate, 'client.js 里找不到上报的门闩（改名了？这一条要跟着改）')
+  const expr = gate[1].trim()
+  // 判据本身：必须同时认「浮窗开着」和「就是标签页正文」。
+  assert.match(expr, /ui\.open/, '门闩没看浮窗状态')
+  assert.match(expr, /inTab/, '门闩没看 inTab —— 右栏标签页里就永远不报（真机就是这么挂的）')
+
+  // 用一个最小环境真求值：四种组合都得对。
+  const evaluate = (uiOpen, inTab) => {
+    const fn = new Function('ui', 'inTab', `return (${expr})`)
+    return fn({ open: uiOpen }, inTab)
+  }
+  assert.equal(evaluate(true, false), true, '浮窗开着却不报')
+  assert.equal(evaluate(false, true), true, '★ 标签页打开着却不报（真机的 bug）')
+  assert.equal(evaluate(true, true), true, '两个座位都开着却不报')
+  assert.equal(evaluate(false, false), false, '什么都没开却在报')
+
+  // 关闭上报也不许挂在浮窗开关上：同一个坑会以另一种形式复现——
+  // 标签页里看了一整天，关页面时一句话都不说，Host 那边停在上一次，
+  // 模型会继续以为用户盯着那块板。
+  const closeBlock = source.slice(source.indexOf('const sayClosed'), source.indexOf('const sayClosed') + 400)
+  assert.ok(closeBlock.length > 0, '找不到 sayClosed（关闭上报那段改名了？）')
+  assert.doesNotMatch(closeBlock, /ui\.open/, '关闭上报还在看浮窗开关（标签页模式下会漏报）')
+  assert.match(closeBlock, /gazeStore\.last/, '关闭上报没看「到底上报过没有」')
+})

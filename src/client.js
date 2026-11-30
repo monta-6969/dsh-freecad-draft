@@ -16722,17 +16722,19 @@ window.__ModuleLoader__.load({
     // 而在过期之前，模型会一直以为用户盯着那块板。用户关掉窗口、第二天开新会话，
     // 系统提示词里还写着「用户正在右栏看 rev 85」——**一句听着很像事实的过期状态**。
     //
-    // 只报 `{board: ''}`（面板不再开着），不是报「没在看任何板」那一种空——
-    // 后者是「面板开着但没打开板」，两句话不一样。所以这里带一个显式的关闭标记。
+    // 只报 `{closed: true}`，不是报「面板开着但没打开板」那一种空——两句话不一样。
+    //
+    // 判据是**有没有上报过**，不是浮窗开没开：和上面那个 effect 同一个坑。
+    // 面板住在右栏标签页里的时候 `ui.open` 一直是 false，用它会发现
+    // 「一次都没上报过的人」要报关闭（多余），而**真正在看的标签页**反而不报（漏）。
+    // `gazeStore.last` 非空 = 这个页面确实上报过，那它关的时候才该说一声。
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('beforeunload', () => {
-        if (!ui.open) return
+      const sayClosed = () => {
+        if (!gazeStore.last) return
         postGaze({ closed: true }, true)
-      })
-      window.addEventListener('pagehide', () => {
-        if (!ui.open) return
-        postGaze({ closed: true }, true)
-      })
+      }
+      window.addEventListener('beforeunload', sayClosed)
+      window.addEventListener('pagehide', sayClosed)
     }
 
     // ------------------------------------------------------------------
@@ -17770,12 +17772,17 @@ window.__ModuleLoader__.load({
       const gazeRef = React.useRef(reportGaze)
       gazeRef.current = reportGaze
       React.useEffect(() => {
-        // 面板关着就不报。
+        // 面板**没显示**就不报。
         //
-        // 「不报」和「报一份空的」是两件事：前者让 Host 那份慢慢变旧，模型得到的是
-        // 「不知道」；后者是在明确地说「用户什么都没打开」。面板没开的时候，
-        // 这两句话哪句都不对——所以什么都不发，让状态自然过期。见 gaze.js 的三态。
-        if (!ui.open) return
+        // 判据必须看「这个面板是不是真的挂在用户面前」，不能看浮窗那个开关：
+        // `ui.open` 只管浮窗，而右栏标签页模式（`inTab`）下它被显式置成 false
+        // （见 attachSidebar：右栏接手后要把浮窗收掉）。**画板平时就住在标签页里**，
+        // 所以第一版写 `if (!ui.open) return` 的后果是：真实使用时一次都不上报，
+        // 而 14 条测试全绿——它们都是在测 reportGaze 本身，从没经过面板。
+        //
+        // 现在两个座位都算「在用户面前」：浮窗开着，或者这个实例本身就是标签页正文。
+        const showing = ui.open || inTab
+        if (!showing) return
         const ids = []
         const list = Array.isArray(shown.parts) ? shown.parts : []
         for (const id of picked) {
@@ -17784,7 +17791,7 @@ window.__ModuleLoader__.load({
           if (list.some((part) => part && part.id === id)) ids.push(id)
         }
         gazeRef.current({ view, explode, hidden: Object.keys(hiddenRoles), picked: ids })
-      }, [state.rev, state.board, view, explode, hiddenRoles, picked, shown.parts])
+      }, [state.rev, state.board, view, explode, hiddenRoles, picked, shown.parts, inTab])
 
       const cameraValue = camera || cameraOf(view)
       const isEmpty = !shown.parts || shown.parts.length === 0
