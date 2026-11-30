@@ -1165,6 +1165,14 @@ export function apply(ctx, rawConfig) {
               spin: { type: 'number', description: '转速 rpm（绕自身轴，右手定则，负数=反转）。给主动件写一个，下游每一件的转速与转向都由齿数/直径比算出来，摘要里有一行「转速：」。' },
               slots: { type: 'number', description: '槽数（geneva），默认 4。' },
               oblique: { type: 'boolean', description: 'true = 这一件是有意斜放的，角度检查不再提示它。' },
+              placeholder: {
+                type: 'boolean',
+                description:
+                  'true = **这件还没建模**：位置/尺寸只是照着图估的占位。'
+                  + '标了以后，它和另一件占位件之间的碰撞、孔位一律不判（两份估计算出来的数没有意义），'
+                  + '和实件之间的照判但摘要里标成「未定」。'
+                  + '件名里写了「未建模 / 待定 / 端视 / 占位 / 投影」的会被自动认出来，不用再写这个字段。',
+              },
               spec: {
                 type: 'string',
                 description:
@@ -2713,8 +2721,19 @@ export function apply(ctx, rawConfig) {
         const issues = only === 'all' ? report.issues : report.issues.filter((issue) => issue.code === only)
         const limit = args && Number.isInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, 200) : 20
         const lines = []
+        // 「有多少对数根本没判」——这一句必须说，而且要在最前面。
+        //
+        // 实测 rev71 那块板：跳过 345 对两边都没建模的零件以后，问题从 218 条
+        // 掉到 141 条，看着进步很大。可如果不报这个数，读者只会以为
+        // 「剩下的就是全部问题」，而真正的情况是**还有 345 对没有几何可比**。
+        // 一个更好看的数如果没解释它是怎么来的，它就比原来的数更误导。
+        const unjudged = report.counts.unjudged || 0
+        if (unjudged > 0) {
+          lines.push(`未建模件：有 ${unjudged} 对两边都还没建模，没判——它们的尺寸是估的，比较没有意义。`)
+        }
         if (!report.issues.length) {
           lines.push(`没查出问题：${report.counts.parts} 件，没穿模、角度都正、传动的轴都对得上、该贴的都贴住了。`)
+          if (unjudged > 0) lines.push('（上面那句只对「已建模的件」成立。）')
         } else if (!issues.length) {
           lines.push(`这一类没查出问题（这块板另有 ${report.issues.length} 条别的检查项）。`)
         } else {
@@ -2733,12 +2752,20 @@ export function apply(ctx, rawConfig) {
               fit: '贴合',
               drive: '传动',
               mesh: '咬不上',
+              // `reach` 以前没有映射，于是这几条在中文摘要里直接显示英文「reach」。
+              // 实测 92 件 / 30 件两块板的全部问题恰好都是这一类。
+              reach: '够不着',
             })[issue.code] || issue.code
           const dump = (list, title) => {
             if (!list.length) return
             lines.push(`${title} ${list.length} 处：`)
             for (const issue of list.slice(0, limit)) {
-              lines.push(` ${tagOf(issue)} · ${issue.message}`)
+              // 「未定」= 这一条是在**还没建模**的件上量的。仍然要说，
+              // 但必须一眼看得出来它跟「实件之间量出来的」不是一回事。
+              const provisional = Array.isArray(issue.provisional) && issue.provisional.length
+                ? `（未定：${issue.provisional.join('、')} 还没建模）`
+                : ''
+              lines.push(` ${tagOf(issue)} · ${issue.message}${provisional}`)
               if (issue.hint) lines.push(`   改法：${issue.hint}`)
             }
             if (list.length > limit) lines.push(` …另有 ${list.length - limit} 处，调 limit 参数看更多`)

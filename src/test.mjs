@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { applyEdits, planView, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, metricSizeOf, metricDimsOf, hideRoles, partClasses, shapeLabel, holesOf, decodeMeshFile, axisOfPart, LINK_KINDS, MECH_KINDS, jointKind, patternFor } from './core.js'
+import { applyEdits, planView, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, metricSizeOf, metricDimsOf, hideRoles, partClasses, shapeLabel, holesOf, decodeMeshFile, axisOfPart, LINK_KINDS, MECH_KINDS, jointKind, patternFor, isPlaceholder, provisionalPair } from './core.js'
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText, boardPaths, scheduleOf } from './host.js'
 import { boardToStep, boardToStepDetailed, boardToStl, exportBoard, tessellatePart, triangulateFace, volumeOfTriangles } from './export.js'
 import { brepProbe, brepSolid } from './brep.js'
@@ -3741,6 +3741,79 @@ test('draft_check 逐条给出原因和改法，干净时说干净', async () =>
   const done = await check.execute({}, exec)
   assert.equal(done.clean, true)
   assert.match(done.text, /没查出问题/)
+})
+
+test('未建模件：问题不消失，但要标「未定」；跳过的对数必须说出来', async () => {
+  // 一条守**读数诚实**，一条守**判定**。两条都要真调工具，不能只看源码文本：
+  // 先写的版本就是只 grep 源码，两个变异（⑧ 不报对数、⑩ 不打未定）都抓不住。
+  //
+  // 实测背景（rev71，122 件真实板）：跳过 345 对两边都没建模的零件以后，
+  // 问题从 218 条掉到 141 条。这是个更好看的数——如果摘要只报「141」，
+  // 读者会以为剩下的就是全部问题，而真相是还有 345 对没有几何可比。
+  // ⚠ 夹具形状选 plate 不选 box：两个 box 走 `draft` 工具时会被落位求解器
+  // 摆开（实测 at 从 [0,0,0] 变成 [5,0,5] 和 [23,0,5]，两件不再重叠），
+  // 于是粗筛判「分开」，这条用例就什么也没测到。plate 不会被摆开。
+  const both = await draft.execute(
+    {
+      reset: true,
+      title: '两件都没建模',
+      parts: [
+        { id: 'front', label: '前罩（未建模）', shape: 'plate', dims: [280, 280, 2], at: [0, 0, 0] },
+        { id: 'rear', label: '后罩（未建模）', shape: 'plate', dims: [280, 280, 2], at: [0, 0, 0] },
+      ],
+    },
+    exec,
+  )
+  assert.equal(both.ok, true)
+  const skipped = await check.execute({}, exec)
+  // 跳过多少对必须报出来，否则这个更好看的数就是个谎。
+  assert.match(skipped.text, /有 \d+ 对两边都还没建模，没判/, `跳过的对数没报：${skipped.text}`)
+  assert.equal(skipped.counts.unjudged, 1, `counts.unjudged 该是 1，得到 ${skipped.counts.unjudged}`)
+  assert.equal(skipped.counts.clash, 0, '两件都没建模不该判穿模')
+  // ⚠ 「没查出问题」这句要说清范围。一块 0 条问题、但有 1 对没判的板，
+  // 不能说得像「整块板都没事」。
+  assert.match(skipped.text, /上面那句只对「已建模的件」成立/, `要说清这句的范围：${skipped.text}`)
+
+  // 一边未建模：仍然要判（真件压在估出来的罩子上还算数），但条目要标「未定」，
+  // 而且不能继续算 error——否则真问题会跟它混在一起。
+  const mixed = await draft.execute(
+    {
+      reset: true,
+      title: '一件实一件估',
+      parts: [
+        { id: 'cover', label: '前罩（未建模）', shape: 'plate', dims: [280, 280, 2], at: [0, 0, 0] },
+        { id: 'beam', label: '横梁', shape: 'box', dims: [40, 240, 40], at: [0, 0, 0] },
+      ],
+    },
+    exec,
+  )
+  assert.equal(mixed.ok, true)
+  const reported = await check.execute({}, exec)
+  assert.ok(reported.counts.provisional > 0, `该有条目被标成未定：${JSON.stringify(reported.counts)}`)
+  assert.match(reported.text, /（未定：cover 还没建模）/, `条目上要标出是哪件没建模：${reported.text}`)
+  assert.equal(reported.counts.errors, 0, '在估计的几何上量的结果不该算 error')
+})
+
+test('未建模件：显式声明 placeholder:true 也认（名字起得正经也行）', async () => {
+  // 名字判定和显式声明各管一段：
+  //   名字判定  读**别人画的**板时用（真板上 81 件全靠名字认出来，不可能重标一遍）
+  //   显式声明  新写占位件时用，名字随便起也还在
+  // 只留一条都会漏，所以两条都要有测试。
+  const made = await draft.execute(
+    {
+      reset: true,
+      title: '显式占位',
+      parts: [
+        { id: 'x', label: '正经名字', shape: 'plate', dims: [20, 20, 2], at: [0, 0, 0], placeholder: true },
+        { id: 'y', label: '也是正经名字', shape: 'plate', dims: [20, 20, 2], at: [0, 0, 0], placeholder: true },
+      ],
+    },
+    exec,
+  )
+  assert.equal(made.ok, true)
+  const skipped = await check.execute({}, exec)
+  assert.equal(skipped.counts.unjudged, 1, `显式声明的两件也该跳过，得到 ${JSON.stringify(skipped.counts)}`)
+  assert.equal(skipped.counts.clash, 0, '显式声明为占位的两件不该判穿模')
 })
 
 test('draft 的 schema 暴露落位、参数表与螺孔', () => {
@@ -10949,15 +11022,21 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     //
     // 危险的地方不在啰嗦，在**孔该开多大**：四根里取最小（⌀15）的话，
     // 用户照着改完，夹盘 ⌀34 还是套不进去——一条提示修不好，还让人以为修好了。
+    //
+    // ⚠ 夹具必须**物理上成立**：套管、夹盘、隔套本来就是有孔的套件，
+    // 只是内径不同。早期夹具把它们全写成实心件，于是它们自己互相嵌套、
+    // 每件都缺孔——这条测试量到的就不是「合并逻辑」，而是「夹具画错了」。
+    // 加了同心套装判据以后测试立刻红，红得对：那 3 条缺孔是真的。
     const board = normalize({
       parts: [
-        // 一根轴上四件，直径递增。全部**穿过**那个 ⌀95 的盘，
+        // 一根轴上四件，直径递增，内孔逐级套在外一件的外径上。
+        // 全部**穿过**那个 ⌀95 的盘，
         // 否则某个件离得太远就不会进 candidates（第一版夹具里夹盘摆在 y=−10
         // 而盘在 y=15，中间的盘把夹盘挡住了 → 只报 3 根，漏掉最粗的那根）。
         { id: 'shaft', label: '刀轴', shape: 'cylinder', dims: [15, 200], at: [0, 0, 0], rot: [90, 0, 0] },
-        { id: 'tube', label: '进料套管', shape: 'sleeve', dims: [30, 90], at: [0, 0, 0], rot: [90, 0, 0] },
-        { id: 'chuck', label: '夹盘', shape: 'cylinder', dims: [34, 7], at: [0, 0, 0], rot: [90, 0, 0] },
-        { id: 'spacer', label: '隔套', shape: 'cylinder', dims: [21, 6], at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'spacer', label: '隔套', shape: 'cylinder', dims: [21, 6], at: [0, 0, 0], rot: [90, 0, 0], features: [{ kind: 'bore', dia: 15.2 }] },
+        { id: 'tube', label: '进料套管', shape: 'sleeve', dims: [30, 90], at: [0, 0, 0], rot: [90, 0, 0], features: [{ kind: 'bore', dia: 21.2 }] },
+        { id: 'chuck', label: '夹盘', shape: 'cylinder', dims: [34, 7], at: [0, 0, 0], rot: [90, 0, 0], features: [{ kind: 'bore', dia: 30.2 }] },
         // 缺孔的盘，套在整根轴上
         { id: 'disc', label: '进料盘', shape: 'gear', dims: [95, 10], teeth: 50, at: [0, 0, 0], rot: [90, 0, 0] },
       ],
@@ -10980,7 +11059,7 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     const two = normalize({
       parts: [
         { id: 'shaft', label: '刀轴', shape: 'cylinder', dims: [15, 200], at: [0, 0, 0], rot: [90, 0, 0] },
-        { id: 'tube', label: '进料套管', shape: 'sleeve', dims: [30, 90], at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'tube', label: '进料套管', shape: 'sleeve', dims: [30, 90], at: [0, 0, 0], rot: [90, 0, 0], features: [{ kind: 'bore', dia: 15.2 }] },
         { id: 'discA', label: '进料盘 A', shape: 'gear', dims: [95, 10], teeth: 50, at: [0, 0, 0], rot: [90, 0, 0] },
         { id: 'discB', label: '进料盘 B', shape: 'gear', dims: [90, 10], teeth: 48, at: [0, 0, 0], rot: [90, 0, 0] },
       ],
@@ -12020,5 +12099,136 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
       const body = source.slice(at, next > at ? next : at + 4000)
       assert.doesNotMatch(body, /noteMetrics\(/, `只读工具 ${readOnly} 也在记账`)
     }
+  })
+}
+
+// ---- 未建模件不能冒充实件 ---------------------------------------------------
+//
+// 来源是一块 122 件的真实板（竹管四刀分瓣机 rev71）。它 66 件自称「未建模 /
+// 待定」，81 件是占位或二维投影件；程序拿这些**照图估出来的尺寸**跑全套
+// 几何判据，218 条问题里 168 条（77%）牵涉占位件，其中 85 条两边都是。
+//
+// 「一个测不准的数比没有数更坏」——这里就是最典型的那个数。而且它还能
+// **被用来伪装**：占位件的尺寸随便写，写成不跟任何东西相交，检查立刻通过。
+//
+// 判据只用牌子上的原话（未建模/待定/端视/占位/投影），不看 confidence——
+// 实测 confidence 区分不出来：164 件板上 48 件真件（纵梁、电机、丝杠）
+// 也在 0.42–0.55，拿它当「未建模」会把真件一起判掉。
+{
+  test('未建模件：两边都未建模的一对不判，一边未建模要标出来', () => {
+    // 两件「未建模」的罩子，几何上叠在一起。这一对不该出现在问题清单里：
+    // 两份估计值算出来的「撞了 142.5 mm」没有对象。
+    const both = normalize({
+      parts: [
+        { id: 'front', label: '前罩（未建模）', shape: 'box', dims: [2, 280, 280], at: [0, 0, 0] },
+        { id: 'rear', label: '后罩（未建模）', shape: 'box', dims: [2, 280, 280], at: [0, 0, 0] },
+      ],
+    }).board
+    const rep = inspectBoard(both)
+    assert.equal(rep.issues.length, 0, `两件都没建模，不该判：${rep.issues.map((i) => i.message).join(' / ')}`)
+    // ⚠ 但**必须报出跳过了多少对**。默默跳过会让「穿模 0」看起来像这块板很干净，
+    // 实际是「根本没有几何可比」。不报这个数，读数就成了一个更好看的谎。
+    assert.equal(rep.counts.unjudged, 1, `要报出跳过的对数，得到 ${rep.counts.unjudged}`)
+
+    // 一边未建模：仍然要判（真件压在估出来的罩子上还算数），但要标 provisional。
+    const one = normalize({
+      parts: [
+        { id: 'cover', label: '前罩（未建模）', shape: 'box', dims: [2, 280, 280], at: [0, 0, 0] },
+        { id: 'real', label: '横梁', shape: 'box', dims: [40, 240, 40], at: [0, 0, 0] },
+      ],
+    }).board
+    const rep2 = inspectBoard(one)
+    assert.ok(rep2.issues.length > 0, '一边是实件，还是要判')
+    assert.equal(rep2.counts.provisional, rep2.issues.length, '这几条都该标成「在估计的几何上量的」')
+    assert.deepEqual(rep2.issues[0].provisional, ['cover'], '要点名是哪一件没建模')
+    // 标了 provisional 的不该继续吓人：真问题要能从清单里一眼挑出来。
+    assert.equal(rep2.counts.errors, 0, '在估计的几何上量的结果不该算 error')
+  })
+
+  test('未建模的判据只认牌子上的原话，不认 confidence', () => {
+    // 实测：164 件板的「纵梁 / 主电机 / 上蜗杆」confidence 是 0.42–0.55，
+    // 它们是真件。拿 confidence 当「未建模」用，会一次判掉 48 件真件。
+    const low = normalize({
+      parts: [{ id: 'beam', label: '上方纵梁 内', shape: 'box', dims: [40, 40, 900], at: [0, 0, 0], confidence: 0.42 }],
+    }).board
+    assert.equal(isPlaceholder(low.parts[0]), false, 'confidence 低不等于没建模')
+    // 反过来，牌子说了就算数——哪怕 confidence 写得很高。
+    for (const label of ['前罩（未建模）', '支座（待定·落点未定）', '【YZ 端视】竹管截面', '电机占位', '竹管截面投影']) {
+      const b = normalize({ parts: [{ id: 'x', label, shape: 'box', dims: [10, 10, 10], confidence: 0.9 }] }).board
+      assert.equal(isPlaceholder(b.parts[0]), true, `${label} 该认成未建模`)
+    }
+    // ⚠ 词表里刻意没有「中心线」：164 件板上唯一命中它的是 `入口导套`，
+    // 一件真件（desc 里写着「中心线」）。把真件判成占位件，比不判更坏。
+    const realPart = normalize({
+      parts: [{ id: 'x', label: '入口导套', desc: '依据 定版几何·切线中心线沿 Y', shape: 'sleeve', dims: [20, 40] }],
+    }).board
+    assert.equal(isPlaceholder(realPart.parts[0]), false, '真件的 desc 里提到中心线不算未建模')
+    // 显式声明也认：(placeholder:true) 比靠名字可靠，名字改了也还在。
+    const explicit = normalize({
+      parts: [{ id: 'x', label: '随便什么', shape: 'box', dims: [10, 10, 10], placeholder: true }],
+    }).board
+    assert.equal(isPlaceholder(explicit.parts[0]), true, '显式声明要认')
+    // 三态要分开：both / one / null，不能糊成一个布尔。
+    assert.equal(provisionalPair({ label: 'A（未建模）' }, { label: 'B（未建模）' }), 'both')
+    assert.equal(provisionalPair({ label: 'A（未建模）' }, { label: 'B' }), 'one')
+    assert.equal(provisionalPair({ label: 'A' }, { label: 'B' }), null)
+  })
+}
+
+// ---- 同心套装缺内孔：按半径分内外，不是按形状表 ------------------------------
+{
+  test('套装件没开孔：报「给外件开孔」，不是「挪开或焊死」', () => {
+    // 真板子上 37 处：上夹盘 ⌀34×7 ⊃ 上刀轴 ⌀15、联轴器 ⌀40 ⊃ 角轴 C ⌀20……
+    // 全都报成「穿模 24.5 mm」，提示「要么挪开，要么焊死」。**两条建议都是错的**：
+    // 挪开是错的（轴就该穿过夹盘中心），焊死更错（能焊死就不用开孔了）。
+    // 用户照着做，一套本来对的装配会被拆掉。
+    //
+    // 根因不是「孔数为 0 时走不到分支」，而是 coaxialPair 的形状表（ROTARY）
+    // **故意**不收 cylinder/rod/sleeve——它们同时能当轴，收了会挑错盘和轴。
+    // 那个担心是对的；解法不是「不收」，而是**别靠形状挑**：
+    // 同轴、同心、半径差得开时，半径大的必是外面那件，这跟形状叫什么无关。
+    const board = normalize({
+      parts: [
+        { id: 'shaft', label: '刀轴', shape: 'cylinder', dims: [15, 125], at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'chuck', label: '夹盘', shape: 'cylinder', dims: [34, 7], at: [0, 0, 0], rot: [90, 0, 0] },
+      ],
+    }).board
+    const rep = inspectBoard(board)
+    const bores = rep.issues.filter((i) => i.code === 'bore')
+    assert.equal(bores.length, 1, `该有一条缺孔提示，得到 ${JSON.stringify(rep.counts)}`)
+    assert.equal(rep.counts.clash, 0, '「轴穿过夹盘中心」不是穿模')
+    const issue = bores[0]
+    assert.deepEqual(issue.parts, ['chuck', 'shaft'], '缺孔的是外件夹盘')
+    assert.match(issue.hint, /加 features/, `该建议开孔：${issue.hint}`)
+    assert.match(issue.hint, /别把它挪开/, '要明确说别挪——那是最容易被照做的错建议')
+    assert.doesNotMatch(issue.hint, /焊死/, '焊死是错的建议')
+
+    // ⚠ 外件**已经开好孔**时一条都不该报。这是正常轴孔配合，报它就是把对的判成错的。
+    const bored = normalize({
+      parts: [
+        { id: 'shaft', label: '刀轴', shape: 'cylinder', dims: [15, 125], at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'chuck', label: '夹盘', shape: 'cylinder', dims: [34, 7], at: [0, 0, 0], rot: [90, 0, 0], features: [{ kind: 'bore', dia: 15.2 }] },
+      ],
+    }).board
+    assert.equal(inspectBoard(bored).issues.filter((i) => i.code === 'bore').length, 0, '开了孔就是正常配合，不该报')
+
+    // ⚠ 半径差不出来的时候不许报。两根同规格的轴恰好对齐、或者一件只是贴着另一件，
+    // 都不是「套装」。判据要求外半径 − 内半径 ≥ 2 mm 就是挡这个。
+    const flush = normalize({
+      parts: [
+        { id: 'a', label: '轴 A', shape: 'cylinder', dims: [15, 100], at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'b', label: '轴 B', shape: 'cylinder', dims: [15, 100], at: [0, 0, 0], rot: [90, 0, 0] },
+      ],
+    }).board
+    assert.equal(inspectBoard(flush).issues.filter((i) => i.code === 'bore').length, 0, '同规格的轴不是套装')
+
+    // 偏心超差的不算套装：真板子上四个 ⌀50 蜗轮套在 ⌀30 套管上，偏心 7 mm。
+    const off = normalize({
+      parts: [
+        { id: 'shaft', label: '刀轴', shape: 'cylinder', dims: [15, 125], at: [0, 0, 0], rot: [90, 0, 0] },
+        { id: 'chuck', label: '夹盘', shape: 'cylinder', dims: [34, 7], at: [7, 0, 0], rot: [90, 0, 0] },
+      ],
+    }).board
+    assert.equal(inspectBoard(off).issues.filter((i) => i.code === 'bore').length, 0, '偏了 7 mm 就不是套装')
   })
 }

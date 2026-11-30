@@ -4076,6 +4076,54 @@ window.__ModuleLoader__.load({
 
     const LOW_CONFIDENCE = 0.4
 
+    /**
+     * 「这件还没建模」——牌子自己写下的那句话，程序照读，不猜。
+     *
+     * 为什么这必须是一个显式的判定：一块 122 件的真实板上，**66 件**的件名里
+     * 带着「（未建模）」「（待定·落点未定）」「【YZ 端视】」，81 件是占位件或
+     * 二维投影件。它们的 `dims` 是**照着图估出来填的**，不是设计出来的尺寸。
+     *
+     * 而检查器照样拿它们跑全套几何判据，于是：
+     *   218 条问题里 **168 条（77%）** 牵涉占位件，其中 85 条两边都是占位件。
+     *   摘要里「穿模 170」这个数，剥掉占位件以后只剩几十条。
+     * 「一个测不准的数比没有数更坏」——这里就是最典型的那个数。
+     *
+     * 更坏的是它**能被用来伪装**：占位件的尺寸本来就能随便写，
+     * 写成一个不跟任何东西相交的数，检查器立刻通过，而机构根本没建出来。
+     *
+     * 判据只用**牌子上的原话**，不看 `confidence`：
+     * 实测 `confidence` 区分不出来——真件也有 0.42 / 0.5（纵梁、电机、丝杠），
+     * 拿它当「未建模」用，会把 48 件真件一起判掉（164 件板上）。信度说的是
+     * 「这个数有多准」，不是「这件建没建」。
+     *
+     * 词表是拿四块真板逐个词量出来的，不是凑的：
+     *
+     *   未建模 23 · 待定 29 · 未定 11 · 端视 34 · 占位 15 · 投影 1   → rev71 共 81/122 件
+     *   92 件板与 30 件板：六个词**全部 0 命中**，零误判。
+     *
+     * ⚠ 刻意**没有**收「中心线」：164 件板上唯一命中的是 `入口导套`（它的 desc 里
+     * 写着「中心线」），是件真件。一个会把真件判成占位件的词，比不收更坏——
+     * 它让人以为那件没建，于是不去查它。
+     */
+    const PLACEHOLDER_MARK = /未建模|待定|未定|端视|占位|投影/
+    function isPlaceholder(part) {
+      if (!part) return false
+      if (part.placeholder === true) return true
+      return PLACEHOLDER_MARK.test(`${part.label || ''} ${part.desc || ''}`)
+    }
+    /**
+     * 两边都是未建模件的一对，连比较的意义都没有——它们的坐标本来就是估的。
+     * 一边是未建模件时仍然要比（真件压在一个估计出来的罩子上还算数），
+     * 但结果要标 `provisional`，让摘要能说清「这些数里有多少是在估的东西上量的」。
+     */
+    function provisionalPair(a, b) {
+      const pa = isPlaceholder(a)
+      const pb = isPlaceholder(b)
+      if (pa && pb) return 'both'
+      if (pa || pb) return 'one'
+      return null
+    }
+
     /** 等级标签：板上自动算，模型不需要声明。 */
     const LEVEL_LABEL = ['L0 构想', 'L1 构造', 'L2 装配']
 
@@ -5837,6 +5885,15 @@ window.__ModuleLoader__.load({
           color,
           confidence,
           alpha: alphaOf(confidence),
+          // 「这件还没建模」的**显式**声明。
+          //
+          // 这条路和名字判定并存，因为两者各有各的用：
+          //   显式声明  模型主动标一件占位件时用。名字随便写，改图不改名也还在。
+          //   名字判定  读**别人画的**板时用（真板子上 81 件全靠名字里的
+          //             「未建模 / 待定 / 端视」认出来，那批板不可能重标一遍）。
+          // 只留显式声明，读旧板时 81 件占位件一件都认不出；只留名字判定，
+          // 新写的占位件一旦把名字起成正经名字就漏了。两条都要。
+          placeholder: raw.placeholder === true || undefined,
           features,
           ports,
           declaredPorts,
@@ -7690,6 +7747,47 @@ window.__ModuleLoader__.load({
       const ROTARY = ['gear', 'helical', 'herringbone', 'bevel', 'sprocket', 'pulley', 'ratchet', 'geneva', 'bearing',
         // 下面这些同样会「套在轴上」，只是不常带齿：
         'cone', 'capsule', 'torus']
+      /**
+       * 两边都是回转体、但不是「盘套轴」——谁套谁要按**半径**分，不能按形状表分。
+       *
+       * 这是上表那条约束（不能放 cylinder/rod/sleeve）留下的洞，实测有多大：
+       * 两块真实板上 **37 处**同心套装全部漏判，报成 `穿模 24.5 mm`，
+       * 提示是「要么挪开，要么焊死」——两条建议**都是错的**，真事是给外件开孔。
+       *
+       *   上夹盘 ⌀34×7   ⊃ 上刀轴 ⌀15×125      （刀轴要穿过夹盘中心）
+       *   联轴器 ⌀40×30  ⊃ 角轴 C ⌀20×265
+       *   刀盘夹盘 Ø70×8 ⊃ 刀轴 Ø15×125
+       *
+       * 为什么当初不敢收：形状表里两类都有的形状会让 `coaxialPair` 挑错盘和轴。
+       * 那个担心是对的，解法不是「不收」，而是**不靠形状挑**——
+       * 同轴且半径差得开时，半径大的必是外面那件，这跟形状叫什么无关。
+       *
+       * 判据刻意收紧（三条同时成立），因为误报的代价是把一个**装得对的**配合说成错：
+       *   1. 两轴共线（|dot| ≥ 0.995）
+       *   2. 同心：偏心 ≤ max(1, 外半径 6%)——套装件的偏差是配合间隙，不是布局错误
+       *   3. 径向明显嵌套：外半径 − 内半径 ≥ 2 mm
+       * 第 3 条同时挡住了「两根同规格的轴刚好对在一起」（半径相等，不是套装）。
+       */
+      function concentricNesting(a, b) {
+        const aRound = DISC_SHAPES.includes(a.shape)
+        const bRound = DISC_SHAPES.includes(b.shape)
+        if (!aRound || !bRound) return null
+        const A = axisOfPart(a)
+        const B = axisOfPart(b)
+        if (Math.abs(dot3(A, B)) < 0.995) return null
+        const rA = Math.max(a.extent[0], a.extent[1]) / 2
+        const rB = Math.max(b.extent[0], b.extent[1]) / 2
+        const rOuter = Math.max(rA, rB)
+        const rInner = Math.min(rA, rB)
+        if (rOuter - rInner < 2) return null
+        const d = [b.at[0] - a.at[0], b.at[1] - a.at[1], b.at[2] - a.at[2]]
+        const along = dot3(d, A)
+        const off = Math.hypot(d[0] - A[0] * along, d[1] - A[1] * along, d[2] - A[2] * along)
+        if (off > Math.max(1, rOuter * 0.06)) return null
+        const outer = rA >= rB ? a : b
+        const inner = outer === a ? b : a
+        return { outer, inner, rOuter, rInner, off }
+      }
       // 「轴类」不只是 cylinder/rod：套管、丝杠、蜗杆同样是贯穿件。
       // 漏掉 sleeve 的后果很具体——φ30 的进料套管穿过 φ106 的刀轮，
       // 本该报「刀轮缺中心孔」，却被报成「穿模 35mm」，于是真问题被引到「挪零件」上去。
@@ -8091,6 +8189,14 @@ window.__ModuleLoader__.load({
       const buried = []
       const fits = []
       /**
+       * 有多少对零件**两边都还没建模**，因此被跳过没判。
+       *
+       * 这个数要报出来，不能默默跳过：跳过 85 对以后，摘要里「穿模 50」看着像
+       * 这块板很干净，实际是「50 条在实件之间量出来的，另外 85 对根本没有几何可比」。
+       * 不报出来，读数就成了一个**看起来更好看**的谎。
+       */
+      let provisionalPairs = 0
+      /**
        * 「整件埋在另一件里」的硬证据：内件整个在外件内部，而外件身上
        * 又没有装得下它的孔。这不是「零件撞了」，是「这块材料里不该有东西」——
        * 螺栓拧进实心铁里、齿轮嵌进没有孔的座里，全是这个形状。
@@ -8185,6 +8291,18 @@ window.__ModuleLoader__.load({
           // 先粗筛：中心距大于两个外接球半径之和就一定分开。
           const reach = Math.hypot(...a.box.h) + Math.hypot(...b.box.h)
           if (distance(a.box.c, b.box.c) > reach) continue
+          // 两件都还没建模：这一对**不判**。
+          //
+          // 它们的 dims 是照着图估出来填的。拿两份估计去算「撞了多少毫米」，
+          // 算出来的数是准的（算术没错），但它回答的问题没有对象。
+          // 实测 rev71 那块 122 件的板上，218 条问题里 **85 条**两边都是占位件——
+          // 这些条目不但没用，还会把真问题挤到看不见的地方。
+          //
+          // 放在这里（粗筛之后、`obbPenetration` 之前）顺带省掉这笔计算。
+          if (provisionalPair(a.part, b.part) === 'both') {
+            provisionalPairs += 1
+            continue
+          }
           // 传零件（不是盒子）：圆盘类要按圆柱判，否则「轴穿过齿轮中心」会报成几十毫米的重叠。
           const depth = obbPenetration(a.part, b.part)
           if (depth === null || depth <= clashTol) continue
@@ -8258,6 +8376,41 @@ window.__ModuleLoader__.load({
                 ? `先把 ${pair.disc.id} 挪到轴上（横向差 ${round2(offAxis)} mm，容差 ${round2(slack)} mm）——`
                   + `光补内孔它还是转不起来，因为偏心这么大咬不到任何东西。挪正之后再看孔`
                 : `给 ${pair.disc.id} 加 features:[{kind:"bore", dia:轴径}]（建议 ⌀${Math.round(pair.shaft.extent[0])}）；写了装配关系也消不掉这条——孔是必须加工出来的`,
+            })
+            continue
+          }
+
+          // ---- 两个回转体同心套装：按半径分内外，缺的是外面那件的内孔 --------------
+          //
+          // 这一段补的是 `coaxialPair` 够不到的那类：盘本身也是 cylinder / rod。
+          // 上表（ROTARY）故意不收这些形状，因为它们同时能当轴；可真实板子上
+          // 「夹盘 / 联轴器 / 套筒」全是用 cylinder 画的，于是它们套在轴上时
+          // 一件都认不出来，37 处全落到下面那条 generic clash 上。
+          //
+          // 那条 generic 提示是「挪开或焊死」。挪开是错的（轴就该穿过它），
+          // 焊死更错（能焊死就不用开孔了）。用户照着做，一套本来对的装配会被拆掉。
+          const nest = concentricNesting(a.part, b.part)
+          if (nest) {
+            const {
+              outer, inner, rOuter, rInner,
+            } = nest
+            const innerDia = rInner * 2
+            const existing = holeDiaOf(outer)
+            // 外件已经有装得下的孔 = 正常轴孔配合，一条都不报。
+            if (existing >= innerDia * 0.9) continue
+            const boreAt = round2(innerDia + 0.2)
+            missingBore.push({
+              code: 'bore',
+              level: 'warn',
+              parts: [outer.id, inner.id],
+              depth: round2(depth),
+              message: existing
+                ? `${labelOf(outer)} 套在 ${labelOf(inner)} 外面，但它的孔 ⌀${round2(existing)} 装不下 ⌀${round2(innerDia)}——套不进去`
+                : `${labelOf(outer)}（⌀${round2(rOuter * 2)}）套在 ${labelOf(inner)}（⌀${round2(innerDia)}）外面，但这件没有内孔`,
+              hint: existing
+                ? `把 ${outer.id} 的孔放大到至少 ⌀${boreAt}（现在是 ⌀${round2(existing)}）`
+                : `给 ${outer.id} 加 features:[{kind:"bore", dia:${boreAt}}]（内孔要 ≥ ⌀${boreAt} 才套得进去）。`
+                  + `**别把它挪开**——两件同轴是对的，缺的是外面这件身上的孔`,
             })
             continue
           }
@@ -9254,6 +9407,22 @@ window.__ModuleLoader__.load({
       }
 
       const all = missingBore.concat(buried, fits, issues)
+      // 「这一条里有一件还没建模」——如实标出来，不改变判据本身。
+      //
+      // 为什么要标而不是直接丢：真件压在一个**估出来的**罩子上，这句话仍然
+      // 值得听（罩子早晚要按真尺寸让开），但读者得知道这个数有一半是估的。
+      // 实测 rev71 上 83 条是这种「一边未建模」，跟纯实件之间的 50 条混在一起时，
+      // 没人分得清哪条要动手、哪条等模型细化完就自己消失了。
+      const byId = new Map(parts.map((part) => [part.id, part]))
+      for (const issue of all) {
+        if (!Array.isArray(issue.parts)) continue
+        const marked = issue.parts.map((id) => byId.get(id)).filter(Boolean)
+        const names = marked.filter((part) => isPlaceholder(part)).map((part) => part.id)
+        if (names.length) {
+          issue.provisional = names
+          issue.level = issue.level === 'error' ? 'warn' : issue.level
+        }
+      }
       all.sort((x, y) => {
         const rank = rankOf(x) - rankOf(y)
         if (rank !== 0) return rank
@@ -9280,6 +9449,10 @@ window.__ModuleLoader__.load({
         // 要改的总数：warn 级里有几条是「补个特征」而不是「挪零件」，
         // 摘要里分开报，用户才知道这版是「装歪了」还是「还没细化」。
         errors: all.filter((issue) => issue.level === 'error').length,
+        // 上一段那个「一边未建模」的标记：这几条是**在估计的几何上量的**。
+        provisional: all.filter((issue) => issue.provisional).length,
+        // 两边都未建模、因此整对没判的零件对数。
+        unjudged: provisionalPairs,
       }
       return { ok: true, counts, issues: all, families: familiesOf(all, new Map(parts.map((part) => [part.id, part]))) }
     }
