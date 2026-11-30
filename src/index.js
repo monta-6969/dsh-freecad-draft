@@ -24,7 +24,7 @@ import { normalizeGaze, writeGaze } from './gaze.js'
 
 export const name = 'freecad-draft'
 
-export const inject = ['webServer']
+export const inject = ['webServer', 'connection']
 
 const ROUTES = '/api/freecad-draft'
 const WORKER_FILE = new URL('./worker.js', import.meta.url)
@@ -42,6 +42,25 @@ function hostnameOf(hostHeader) {
   }
   const colon = text.indexOf(':')
   return colon === -1 ? text : text.slice(0, colon)
+}
+
+/**
+ * 宿主准入：把 `ctx.connection.requestRejection(req)` 当作第一道栅栏。
+ *
+ * 它做的是 DSH 自己的 Host/Origin 校验（挡 DNS rebinding 与跨站调用）加上浏览器
+ * 登录态校验，官方 open-in-app 的每条路由都先问它一次。返回 `undefined` 表示放行，
+ * 返回数字就是该回的状态码。`connection` 服务在旧版宿主上可能不存在，那种情况下
+ * 退回下面的 `isTrusted`，不把插件变成装不上。
+ */
+function hostRejection(ctx, request) {
+  const connection = ctx && ctx.connection
+  if (!connection || typeof connection.requestRejection !== 'function') return undefined
+  try {
+    return connection.requestRejection(request)
+  } catch {
+    // 栅栏自己炸了：按拒绝处理，不按放行。
+    return 403
+  }
 }
 
 /** 同源环回校验：只接受本机页面发起的请求。 */
@@ -242,6 +261,7 @@ export function apply(ctx, rawConfig) {
         kind: 'exact',
         path: `${ROUTES}/state`,
         handler: async (request, response) => {
+          if (hostRejection(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
           const url = new URL(request.url || '/', 'http://localhost')
@@ -289,6 +309,7 @@ export function apply(ctx, rawConfig) {
         kind: 'exact',
         path: `${ROUTES}/worker.js`,
         handler: async (request, response) => {
+          if (hostRejection(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
           // 渲染 Worker 的源码：由 build.mjs 从 core.js 生成，改了内核跑一次 node build.mjs 就生效。
@@ -314,6 +335,7 @@ export function apply(ctx, rawConfig) {
         kind: 'exact',
         path: `${ROUTES}/events`,
         handler: (request, response) => {
+          if (hostRejection(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
           response.writeHead(200, {
@@ -342,6 +364,7 @@ export function apply(ctx, rawConfig) {
         kind: 'exact',
         path: `${ROUTES}/remove`,
         handler: async (request, response) => {
+          if (hostRejection(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'POST') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
           let body = ''
@@ -381,6 +404,7 @@ export function apply(ctx, rawConfig) {
         kind: 'exact',
         path: `${ROUTES}/board`,
         handler: async (request, response) => {
+          if (hostRejection(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
           const url = new URL(request.url || '/', 'http://localhost')
@@ -410,6 +434,7 @@ export function apply(ctx, rawConfig) {
         kind: 'exact',
         path: `${ROUTES}/image`,
         handler: async (request, response) => {
+          if (hostRejection(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
           const url = new URL(request.url || '/', 'http://localhost')
@@ -465,6 +490,7 @@ export function apply(ctx, rawConfig) {
         kind: 'exact',
         path: `${ROUTES}/gaze`,
         handler: async (request, response) => {
+          if (hostRejection(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'POST') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
           let body = ''

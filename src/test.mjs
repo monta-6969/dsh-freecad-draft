@@ -642,7 +642,7 @@ test('icon is a small valid svg', () => {
 test('host halves export apply and index does not register tools', async () => {
   const index = await import('./index.js')
   assert.equal(typeof index.apply, 'function')
-  assert.deepEqual(index.inject, ['webServer'])
+  assert.deepEqual(index.inject, ['webServer', 'connection'])
   const tools = await import('./tools.js')
   assert.equal(typeof tools.apply, 'function')
   assert.ok(existsSync(path.join(root, 'core.js')))
