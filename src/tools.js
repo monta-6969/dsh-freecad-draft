@@ -19,6 +19,7 @@ import {
   adoptLegacyBoard,
   authorshipText,
   boardDirFor,
+  boardKey,
   cameraOf,
   describeView,
   digestText,
@@ -37,6 +38,7 @@ import {
   writeDraftFile,
   writeRender,
 } from './host.js'
+import { GAZE_ABSENT, gazeOf, gazeText, readGazeSync } from './gaze.js'
 import {
   applyEdits,
   decodeMeshFile,
@@ -954,6 +956,84 @@ export function apply(ctx, rawConfig) {
     const owner = ownerOf(exec)
     return { dir: boardDirFor(root, owner.sessionId), owner }
   }
+
+  // ---- 「用户在右栏看什么」进每一轮的运行时上下文 -------------------------
+  //
+  // 用户的原话：「当我这样打开草稿板同时和 ta 说话时，它的上下文要感知到
+  // 我在看的项目」「我隐藏和展示的部件分类」「我点中的部件」。
+  //
+  // 用 `systemPrompt.context()` 而不是塞进 persona：persona 是**静态**的
+  // （每加一句都吃预算，而且所有人共用一份），而这是**每轮都在变**的运行时事实。
+  // context 每次组装重新求值，正好是它的用途。
+  //
+  // 三条必须守住的：
+  //
+  // ① 注册在**预设作用域**（这个 apply 就是预设行），不是全局行。
+  //    否则所有会话的提示词里都会多一段「用户在看什么草稿」——包括从没打开过面板的人。
+  //
+  // ② `text` 必须**同步**返回字符串。DSH 里 `resolveContext` 是同步调的，
+  //    返回 Promise 会被渲染成字面的 `[object Promise]`：不报错、不抛，
+  //    只是每轮系统提示词里多一行乱码，模型永远收不到这段话。所以读盘用
+  //    `readGazeSync`（文件只有几 KB，就在本机）。
+  //
+  // ③ 返回 `null` = 这一轮不说话。从来没收到过上报、上报太旧（浏览器关了），
+  //    都属于「不知道」。**不许把「不知道」说成「没有」**——那正是这一轮要修的
+  //    那个 bug 的镜像：模型说「板是空的」，而用户正看着一块 164 件的板。
+  //
+  // 会话身份从 `context.agent` 来（DSH 的 assembleContextFor 会带上它）。
+  // 拿不到就当「不知道是哪块板」——这时绝不能说「这块板就是你看的那块」。
+  ctx.effect(() => {
+    const service = typeof ctx.get === 'function' ? ctx.get('systemPrompt') : undefined
+    if (!service || typeof service.context !== 'function') return () => {}
+    return service.context({
+      name: 'freecad-draft:gaze',
+      // 排在 WEB_SURFACE（210）之后：同属「当前这些路径/界面是什么样」这一类事实，
+      // 而且它是插件自己的补充，不该挡在 DSH 自家的运行事实前面。
+      order: 220,
+      text: (context) => {
+        let record
+        try {
+          record = readGazeSync(root)
+        } catch {
+          return null
+        }
+        let myKey = ''
+        try {
+          const agent = context && context.agent
+          const selfId = agent && agent.id ? String(agent.id) : ''
+          if (selfId) {
+            // 和 ownerOf 同一套判据：子代理和它的树根共用一块板，
+            // 所以这里也要落到树根，否则子代理会被告知「你看的是另一块板」。
+            const service2 = subagents()
+            let rootId = ''
+            if (service2 && agent && typeof service2.rootOf === 'function') {
+              try {
+                const treeRoot = service2.rootOf(agent)
+                rootId = treeRoot && treeRoot.id ? String(treeRoot.id) : ''
+              } catch {
+                rootId = ''
+              }
+            }
+            myKey = boardKey(rootId || selfId)
+          }
+        } catch {
+          // 算不出自己是哪块板 → `myKey` 留空，下面走「不知道是哪块」那一支。
+          //
+          // 这里**不许**把异常咽掉然后假装算出来了：一开始 `boardKey` 忘了 import，
+          // 这个 catch 把 ReferenceError 吃了，于是每一轮都说「程序拿不到本次会话的身份」——
+          // 一句话都不错，但每一轮都说错，而且没有任何一处报错。
+          // 现在的写法保证「留空」只发生在真的算不出来的时候。
+          myKey = ''
+        }
+        // 拿不到会话身份时 myKey 是空串，gazeText 会走「另一块板」那一支——
+        // 但那时它说的是「不是这一块」，而其实**我们不知道**是哪一块。
+        const state = gazeOf(record, myKey)
+        if (state === GAZE_ABSENT) return null
+        return gazeText(state, { myKey, unknownSelf: !myKey })
+      },
+    })
+  }, 'freecad-draft: gaze context')
+
 
   /**
    * 把用户说过的话**从会话日志抄进板里**（不经手模型）。

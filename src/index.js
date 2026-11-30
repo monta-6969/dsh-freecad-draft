@@ -20,6 +20,7 @@ import {
   scheduleOf,
   SCHEDULE_UNSET,
 } from './host.js'
+import { normalizeGaze, writeGaze } from './gaze.js'
 
 export const name = 'freecad-draft'
 
@@ -446,5 +447,49 @@ export function apply(ctx, rawConfig) {
         },
       }),
     'freecad-draft: image route',
+  )
+
+  // 右栏报「用户在看什么」：钉住哪块板、藏了哪些层/分类、选中了哪几件、什么视角。
+  //
+  // 为什么是浏览器主动 POST 而不是 Host 主动问：这些状态全在浏览器里
+  // （localStorage + React state），Host 侧一个字都看不见。POST 上来落成
+  // `$DSH_HOME/draft/gaze.json`，工具的提示词那一跳再去读——
+  // 插件的两个 Cordis 行（全局行的画板 / 预设行的工具）不是一个实例，
+  // 落盘是它们之间唯一可靠的交接面。详见 gaze.js 顶上那段。
+  //
+  // 这份数据**不写进板**：板是设计内容，会跟着 `.draftboard` 出门；
+  // 「这台机器上这个人现在开着面板看哪块」不该跟着走，换个人打开是另一回事。
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: `${ROUTES}/gaze`,
+        handler: async (request, response) => {
+          if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
+          if (request.method !== 'POST') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
+          let body = ''
+          for await (const chunk of request) {
+            body += chunk
+            if (body.length > 65536) return writeJson(response, 413, { ok: false, message: 'body too large' })
+          }
+          let raw
+          try {
+            raw = JSON.parse(body || '{}')
+          } catch {
+            return writeJson(response, 400, { ok: false, message: 'body 不是 JSON' })
+          }
+          const gaze = normalizeGaze(raw)
+          // 没有 board 字段 = 这条上报本身不成立。**不回 200**：
+          // 悄悄收下一条形状不对的上报，等于让「用户在看什么」变成半个真相。
+          if (!gaze) return writeJson(response, 400, { ok: false, message: '缺少 board 字段' })
+          try {
+            await writeGaze(root, gaze)
+          } catch (error) {
+            return writeJson(response, 500, { ok: false, message: `存不下来：${error.message}` })
+          }
+          return writeJson(response, 200, { ok: true })
+        },
+      }),
+    'freecad-draft: gaze route',
   )
 }

@@ -16311,6 +16311,7 @@ window.__ModuleLoader__.load({
     const STATE_URL = '/api/freecad-draft/state'
     const EVENTS_URL = '/api/freecad-draft/events'
     const REMOVE_URL = '/api/freecad-draft/remove'
+    const GAZE_URL = '/api/freecad-draft/gaze'
     const VIEW_LABELS = [
       ['iso', '等轴'],
       ['front', '正视'],
@@ -16587,6 +16588,154 @@ window.__ModuleLoader__.load({
     }
 
     // ------------------------------------------------------------------
+    // 「用户在右栏看什么」上报给 Host
+    //
+    // 用户的原话：「当我这样打开草稿板同时和 ta 说话时，它的上下文要感知到
+    // 我在看的项目」，以及「我隐藏和展示的部件分类」「我点中的部件」。
+    //
+    // 这份状态原本只活在浏览器里（钉住哪块板在 localStorage，隐藏层也在
+    // localStorage，点选只在 React state），Host 侧一个字都看不见，于是模型
+    // 只能靠猜——截图那次它猜成了「当前草稿板是空的」，而用户正看着一块
+    // 164 件的板。这不是模型笨，是**面板从来没长过一条通向模型的线**。
+    //
+    // 三个设计要点：
+    //
+    // ① **变化才发**。画板每秒会重渲染几十次（悬停、拖动、动画），每次都发
+    //    一轮 POST 是白白烧网络。所以只在「看着哪块板 / 藏了什么 / 选中了什么
+    //    / 视角 / 爆炸」这几个字段真的变了才发，而且串行化，避免连发乱序。
+    //
+    // ② **发不出去不许报错弹窗**。这只是给模型的补充信息，失败了不能影响
+    //    看图和画图。静默重试下一轮就够了。
+    //
+    // ③ **关掉页面时要说一声**。不然 Host 那份会停在最后一次上报上，
+    //    模型会以为用户一直盯着这块板。用 sendBeacon，页面卸载时也能发出去。
+    // ------------------------------------------------------------------
+    const gazeStore = {
+      last: '',
+      inflight: false,
+      pending: null,
+      timer: 0,
+    }
+
+    /** 把这一轮想说的话摊成一份可比较的快照。顺序固定，不然每次都不相等。 */
+    function gazePayload() {
+      const state = store.state || {}
+      const boards = Array.isArray(state.boards) ? state.boards : []
+      // 这块板属于哪个对话：右栏是全局的，用户完全可能正看着**别的对话**的板。
+      // 不带这个，模型就分不出「这是我正在写的板」和「那是隔壁会话的板」，
+      // 于是会拿别人的进度当自己的。
+      const target = boards.find((entry) => entry && entry.key === (store.pinned || state.board))
+      return {
+        board: store.pinned || '',
+        rev: Number(state.rev) || 0,
+        sessionId: target && typeof target.sessionId === 'string' ? target.sessionId : '',
+      }
+    }
+
+    function postGaze(payload, beacon) {
+      const body = JSON.stringify(payload)
+      if (beacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        try {
+          // sendBeacon 只能发 Blob/字符串；页面卸载时用它是唯一还能发出去的办法。
+          if (navigator.sendBeacon(GAZE_URL, new Blob([body], { type: 'application/json' }))) return
+        } catch {
+          /* 落到下面的 fetch 兜底 */
+        }
+      }
+      void fetch(GAZE_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        credentials: 'same-origin',
+        body,
+        // 卸载路径上 keepalive 能让请求活着出港。
+        keepalive: beacon,
+      }).catch(() => {
+        /* 静默：这是补充信息，发不出去不该影响画图 */
+      })
+    }
+
+    /**
+     * 上报「用户在看什么」。
+     *
+     * `extra` 是当前这一拍的完整状态（板 / 视角 / 爆炸 / 隐藏 / 选中）。
+     * 只在快照真的变了的时候才发——拖动视角的时候画板每秒重绘几十次，
+     * 每次都 POST 一轮就是在拿网络换噪声。
+     */
+    function reportGaze(extra, beacon) {
+      const base = gazePayload()
+      const next = {
+        board: base.board,
+        rev: base.rev,
+        sessionId: base.sessionId,
+        view: extra && typeof extra.view === 'string' ? extra.view : '',
+        explode: !!(extra && extra.explode),
+        hidden: extra && Array.isArray(extra.hidden) ? extra.hidden : [],
+        picked: extra && Array.isArray(extra.picked) ? extra.picked : [],
+      }
+      // 比较用固定顺序的 JSON：`{a,b}` 和 `{b,a}` 是同一份状态，不该算变化。
+      const signature = JSON.stringify([
+        next.board,
+        next.rev,
+        next.sessionId,
+        next.view,
+        next.explode,
+        next.hidden.join('|'),
+        next.picked.join('|'),
+      ])
+      if (signature === gazeStore.last) return
+      gazeStore.last = signature
+      if (beacon) {
+        postGaze(next, true)
+        return
+      }
+      // 串行化：上一发还没回来就记住最新的一发，回来后补上。
+      // 不排队、不并发——并发会让「先发的后到」把新状态写成旧的。
+      gazeStore.pending = next
+      if (gazeStore.inflight) return
+      const flush = () => {
+        const payload = gazeStore.pending
+        gazeStore.pending = null
+        if (!payload) {
+          gazeStore.inflight = false
+          return
+        }
+        gazeStore.inflight = true
+        void fetch(GAZE_URL, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify(payload),
+        })
+          .catch(() => {})
+          .then(() => {
+            // 期间又有新的：接着发最新那一份（中间的旧状态直接丢掉）。
+            if (gazeStore.pending) flush()
+            else gazeStore.inflight = false
+          })
+      }
+      flush()
+    }
+
+    // 页面卸载时说一声「这边关了」。
+    //
+    // 不说的后果很具体：Host 那份会停在最后一次上报上，超过 GAZE_STALE_MS 才过期；
+    // 而在过期之前，模型会一直以为用户盯着那块板。用户关掉窗口、第二天开新会话，
+    // 系统提示词里还写着「用户正在右栏看 rev 85」——**一句听着很像事实的过期状态**。
+    //
+    // 只报 `{board: ''}`（面板不再开着），不是报「没在看任何板」那一种空——
+    // 后者是「面板开着但没打开板」，两句话不一样。所以这里带一个显式的关闭标记。
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('beforeunload', () => {
+        if (!ui.open) return
+        postGaze({ closed: true }, true)
+      })
+      window.addEventListener('pagehide', () => {
+        if (!ui.open) return
+        postGaze({ closed: true }, true)
+      })
+    }
+
+    // ------------------------------------------------------------------
     // 小工具
     // ------------------------------------------------------------------
     function ago(iso) {
@@ -16787,6 +16936,7 @@ window.__ModuleLoader__.load({
 
     function DraftCanvas(props) {
       const { compiled, source, camera, zoom, hover, onCamera, onZoom, onHover, animation } = props
+      const onPick = props.onPick
       const canvasRef = React.useRef(null)
       const overlayRef = React.useRef(null)
       const overlayFrameRef = React.useRef(null)
@@ -17111,7 +17261,23 @@ window.__ModuleLoader__.load({
           onCamera(viewRef.current.camera)
           // 松手补一帧全细节（拖动时是粗档）。
           schedule()
+          return
         }
+        // 没拖动就是一次点击 = 选中/取消选中。
+        //
+        // 为什么点选要单独做：在这之前画板只有「悬停」——鼠标移开就没了，
+        // 所以「我点中的部件」这个说法在代码里根本不存在。而用户要的正是它：
+        // 点一下留住那一件，模型才知道「把这件改小」指的是哪一件。
+        //
+        // 拾取复用 hover 那一路的实现（Worker 里是 hitAt，主线程也是），
+        // 不另写一套——两套拾取迟早会对不上，而「我看的和它算的不是一件」是最难查的 bug。
+        if (!onPick) return
+        const rect = event.currentTarget.getBoundingClientRect()
+        const x = event.clientX - rect.left
+        const y = event.clientY - rect.top
+        const frame = frameRef.current
+        const part = frame ? hitAt(frame, x, y) : -1
+        onPick(part)
       }
 
       const onPointerLeave = () => {
@@ -17433,6 +17599,11 @@ window.__ModuleLoader__.load({
         writeDetail(detail)
       }, [detail])
       const [hover, setHover] = React.useState(-1)
+      // 点选：用户点中的那几件（存 id）。和悬停不同，悬停移开就没了，点选要留住。
+      //
+      // 为什么存 id 而不是下标：板每提交一版都会重新编号，下标会漂；
+      // 而用户说的是「这件」，跨版本指的仍是同一件东西。
+      const [picked, setPicked] = React.useState([])
       const [scrub, setScrub] = React.useState(0)
       const [past, setPast] = React.useState(null)
       const [pastError, setPastError] = React.useState('')
@@ -17585,6 +17756,35 @@ window.__ModuleLoader__.load({
           return { parts: [], links: [], open: [] }
         }
       }, [drawSource])
+
+      // ---- 上报「用户在看什么」 ------------------------------------------
+      //
+      // 放在 `shown` 之后：依赖数组在**渲染期**求值，写在前面对 `shown` 就是
+      // 一时区死锁（TDZ），而这个文件跑在浏览器里，报错只会表现成「面板白屏」。
+      //
+      // 依赖里刻意带上了 hiddenRoles / picked / view / explode：
+      // 用户点一下「藏掉传动层」、点中一件、拧一下视角，模型下一轮就该知道。
+      // 这正是用户原话里点名的两件事（隐藏/显示的分类、点中的部件）。
+      //
+      // 用 ref 兜住 reportGaze：它每次渲染都是新函数，进依赖会让效应无限重跑。
+      const gazeRef = React.useRef(reportGaze)
+      gazeRef.current = reportGaze
+      React.useEffect(() => {
+        // 面板关着就不报。
+        //
+        // 「不报」和「报一份空的」是两件事：前者让 Host 那份慢慢变旧，模型得到的是
+        // 「不知道」；后者是在明确地说「用户什么都没打开」。面板没开的时候，
+        // 这两句话哪句都不对——所以什么都不发，让状态自然过期。见 gaze.js 的三态。
+        if (!ui.open) return
+        const ids = []
+        const list = Array.isArray(shown.parts) ? shown.parts : []
+        for (const id of picked) {
+          // 选中的件可能已经被删了（改了一版）：报上去会让模型指着一件不存在的件。
+          // 只在它还在板上时才报。
+          if (list.some((part) => part && part.id === id)) ids.push(id)
+        }
+        gazeRef.current({ view, explode, hidden: Object.keys(hiddenRoles), picked: ids })
+      }, [state.rev, state.board, view, explode, hiddenRoles, picked, shown.parts])
 
       const cameraValue = camera || cameraOf(view)
       const isEmpty = !shown.parts || shown.parts.length === 0
@@ -18019,6 +18219,18 @@ window.__ModuleLoader__.load({
               },
               onZoom: setZoom,
               onHover: setHover,
+              // 点一下选中，点空白取消。
+              //
+              // 点同一件再点一次 = 取消（不然选中了就再也去不掉，只能点空白——
+              // 而空白在密集的装配图上并不好点）。
+              onPick: (index) => {
+                const part = index >= 0 && shown.parts ? shown.parts[index] : null
+                if (!part || !part.id) {
+                  setPicked([])
+                  return
+                }
+                setPicked((current) => (current.includes(part.id) ? current.filter((id) => id !== part.id) : [part.id]))
+              },
             }),
           ),
           isEmpty

@@ -16,11 +16,11 @@ import { completionOf, nextStep, nextStepText } from './workflow.js'
 import { invariantViolations, mergeDesign, normalizeDesign, emptyDesign, designIsEmpty } from './design.js'
 import { draftOrder, proposeCandidate, acceptCandidate } from './orders.js'
 import { summarizeOperations, metricsText } from './metrics.js'
+import { GAZE_ABSENT, GAZE_STALE_MS, gazeOf, gazeText, hiddenWord, normalizeGaze, readGazeSync, writeGaze, gazePath, withGaze } from './gaze.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
-
 /** 归一化并断言成功；返回整块板。跨段共用，所以放在最外层。 */
 function build(spec) {
   const result = normalize(spec)
@@ -12559,3 +12559,440 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     assert.equal(none.board.prompts, undefined, '没有原话却造了一个空数组')
   })
 }
+
+// ---- R13 目光所及：用户在看哪块板、藏了什么、点中了哪一件 ------------------
+//
+// 这一轮的起点是一次真实的对话。用户右栏开着 164 件的《竹管四刀分瓣机》，
+// 问「看得到现在有哪些草稿吗」，模型回答「当前草稿板是空的 —— 这个会话里还没有
+// 加载或画出任何东西」，还建议用户「把文件名告诉我，我 @ 引入进来」。
+//
+// **用户就看着那张图，模型却说板是空的。**
+//
+// 根因不是模型笨：右栏那份状态（钉住哪块板在 localStorage、隐藏层也在
+// localStorage、点选只在 React state 里）从来没有一条路通向模型。
+// 面板是只写不读的。这一块补的就是那条路。
+//
+// 判据有两条，缺一条都不算做到：
+//   ① 用户在看的时候，模型必须知道
+//   ② 用户**没在看**的时候，模型不许以为他在看
+// ② 和 ① 一样重要：一句凭空多出来的「用户正盯着 rev 85」比不说话更坏。
+{
+  const NOW = 1750000000000
+
+  test('上报的形状：不认识的字段一律不进状态', () => {
+    // 这是从浏览器来的输入。localStorage 里的东西可以被手改，
+    // 原样转发给模型等于把一段没有形状的字符串当成事实。
+    const gaze = normalizeGaze({
+      board: 'sess-A',
+      sessionId: 'sess-A',
+      rev: 12,
+      view: 'iso',
+      explode: true,
+      hidden: ['drive:gear', 'drive:gear', '', '   ', 42, 'x'.repeat(200)],
+      picked: ['p3', 'p3', null],
+      // 下面这些都是噪音，不许带进状态
+      __proto__: { evil: 1 },
+      whatever: 'x',
+    }, { now: NOW })
+    assert.equal(gaze.board, 'sess-A')
+    assert.deepEqual(gaze.hidden, ['drive:gear'], '重复/空/超长/非字符串的隐藏键漏进去了')
+    assert.deepEqual(gaze.picked, ['p3'], '重复/非字符串的选中件漏进去了')
+    assert.equal(gaze.evil, undefined, '原型上的键漏进来了')
+    assert.equal(gaze.whatever, undefined, '不认识的字段漏进来了')
+    assert.equal(gaze.atMs, NOW)
+  })
+
+  test('上报不给 board 字段 = 这条上报不成立（不是「用户没在看」）', () => {
+    // 两者要能分开：前者是「收到一条坏消息」，后者是「明确知道他没打开板」。
+    // 合并成一个的话，一条打错的请求会被当成「用户什么都没看」。
+    assert.equal(normalizeGaze({ rev: 3 }, { now: NOW }), null, '缺 board 的上报被收下了')
+    assert.equal(normalizeGaze(null, { now: NOW }), null)
+    assert.equal(normalizeGaze('x', { now: NOW }), null)
+    // 显式的「面板开着但没打开板」是成立的
+    const empty = normalizeGaze({ board: '' }, { now: NOW })
+    assert.ok(empty, '「面板开着但没板」被当成了坏消息')
+    assert.equal(empty.board, '')
+  })
+
+  test('「面板关了」和「面板开着但没板」是两句话', () => {
+    // 合并的后果实测过：关掉页面之后，模型仍然被告知「用户打开着草稿面板」，
+    // 只是里面没板——多一句没用的话，而且它会以为自己该处理这个输入。
+    const closed = normalizeGaze({ closed: true }, { now: NOW })
+    assert.equal(closed.closed, true)
+    assert.equal(gazeText(closed, { myKey: 'sess-A' }), null, '页面关了还在跟模型说话')
+
+    const open = normalizeGaze({ board: '' }, { now: NOW })
+    const text = gazeText(open, { myKey: 'sess-A' })
+    assert.ok(text, '面板空着（用户正对着它问话）却不说话')
+    assert.match(text, /没有打开任何一块板/)
+  })
+
+  test('用户的视线要说成人话，不是内部键名', () => {
+    // `drive:gear` 对模型是黑话——它得先猜这套编码规则。
+    // 翻译用 core 里的同一份表（ROLES / shapeLabel），不在这里手抄：
+    // 手抄的层名表一定会和板上新增的层分家。
+    assert.match(hiddenWord('drive'), /传动/)
+    assert.match(hiddenWord('drive:gear'), /传动.*直齿轮/)
+    assert.match(hiddenWord('p42'), /p42/)
+    // 认不出来**不许丢**：丢一个键等于告诉模型「他没藏那个」。
+    assert.match(hiddenWord('weird:thing:xyz'), /xyz/)
+    assert.equal(hiddenWord(''), '')
+  })
+
+  test('三态必须分得开：没上报 ≠ 没在看 ≠ 在看', () => {
+    // 这一条是这一轮的核心判据。三种情况说错任何一种，
+    // 模型就会在用户明明看着板的时候说「板是空的」——正是要修的那个 bug。
+    //
+    // ① 从来没收到过上报：**什么都不知道**，所以不说话。
+    assert.equal(gazeOf(null, 'sess-A', { now: NOW }), GAZE_ABSENT)
+    assert.equal(gazeText(GAZE_ABSENT, { myKey: 'sess-A' }), null, '不知道却说了一句话')
+
+    // ② 上报太旧（浏览器关了）：不许拿旧状态当现状。
+    const stale = normalizeGaze({ board: 'sess-A', rev: 9 }, { now: NOW - GAZE_STALE_MS - 1000 })
+    assert.equal(gazeText(gazeOf(stale, 'sess-A', { now: NOW }), { myKey: 'sess-A' }), null, '拿十分钟前的状态当现状')
+
+    // ③ 正在看：必须说话，而且要说对是哪块板。
+    const live = normalizeGaze({ board: 'sess-A', rev: 12 }, { now: NOW })
+    const mine = gazeText(gazeOf(live, 'sess-A', { now: NOW }), { myKey: 'sess-A' })
+    assert.match(mine, /这块板/, '在看我这块板却没说')
+    assert.match(mine, /rev 12/)
+  })
+
+  test('看的是别的对话的板：必须明说，不许把别人的板当成自己的', () => {
+    // 右栏是**全局**的：所有对话共用「钉住哪块板」这一个状态。
+    // 于是 A 对话里完全可能看着 B 对话的板。这时如果不说，
+    // 模型会把 B 板上的进度当成自己的——比「不知道」坏得多。
+    const live = normalizeGaze({ board: 'sess-B', sessionId: 'sess-B', rev: 85 }, { now: NOW })
+    const text = gazeText(gazeOf(live, 'sess-A', { now: NOW }), { myKey: 'sess-A' })
+    assert.match(text, /另一块板/, '看着别的会话的板却没说清')
+    assert.match(text, /sess-B/)
+    // 反方向：不许说成「就是这块」
+    assert.doesNotMatch(text, /正在右栏看\*\*这块板\*\*/)
+  })
+
+  test('不知道自己是哪块板时，两个方向都不许猜', () => {
+    // 拿不到会话身份（比如组装时没有 agent）→ 既不能说「就是这块」，
+    // 也不能说「不是这块」。两句话都是在编。
+    const live = normalizeGaze({ board: 'sess-B', sessionId: 'sess-B', rev: 3 }, { now: NOW })
+    const text = gazeText(gazeOf(live, '', { now: NOW }), { myKey: '', unknownSelf: true })
+    assert.match(text, /没法确认/, '拿不到身份却给出了确定结论')
+    assert.doesNotMatch(text, /不是这一块/)
+    assert.doesNotMatch(text, /正在右栏看\*\*这块板\*\*/)
+  })
+
+  test('藏起来 ≠ 板上没有：这句话必须跟着视线一起说', () => {
+    // 不说的话，模型看到「藏了传动层」很可能理解成「传动那些件被删了」，
+    // 于是跳过对它们的检查——那正好把最该查的东西放过去了。
+    const live = normalizeGaze({ board: 'sess-A', hidden: ['drive'] }, { now: NOW })
+    const text = gazeText(gazeOf(live, 'sess-A', { now: NOW }), { myKey: 'sess-A' })
+    assert.match(text, /藏起来不等于板上没有/)
+    assert.match(text, /传动/)
+  })
+
+  test('点中的件要能落成「他说的这件就是它」', () => {
+    const live = normalizeGaze({ board: 'sess-A', picked: ['p12', 'p13'] }, { now: NOW })
+    const text = gazeText(gazeOf(live, 'sess-A', { now: NOW }), { myKey: 'sess-A' })
+    assert.match(text, /他点中了/)
+    assert.match(text, /p12/)
+    assert.match(text, /p13/)
+  })
+
+  test('落盘是原子的：读到半截不许当成「没上报过」', async () => {
+    // 这个文件被每一轮提示词组装同步读到，而写入可能正好撞上读。
+    // 半截 JSON → 解析失败 → null → 被当成「从来没上报过」→ 模型这一轮失忆。
+    // 一次撕裂换一次失忆，不值得。
+    const home = mkdtempSync(path.join(tmpdir(), 'r13-atomic-'))
+    try {
+      await writeGaze(home, normalizeGaze({ board: 'sess-A', rev: 4 }, { now: NOW }))
+      // 并发写 30 次，中间穿插读：任何一次读到半截都算失败。
+      //
+      // 注意这里**要等写完再清理**：一开始没 await，测试先结束了、rmSync 把目录删了，
+      // 后台那些写就抛 ENOENT —— 报成 unhandledRejection，看着像原子写坏了，
+      // 其实是测试自己在收尸的时候砍到了还活着的写。
+      const writes = []
+      for (let index = 0; index < 30; index += 1) {
+        writes.push(writeGaze(home, normalizeGaze({ board: `sess-${index}` }, { now: NOW })))
+      }
+      let reads = 0
+      let broken = 0
+      for (let index = 0; index < 40; index += 1) {
+        const got = readGazeSync(home)
+        reads += 1
+        if (!got || typeof got.board !== 'string') broken += 1
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      }
+      await Promise.all(writes)
+      assert.equal(broken, 0, `${reads} 次读里有 ${broken} 次读到了半截/空（原子写没生效）`)
+      // 收尾：文件里是最后写进去的那一份，格式完整
+      const final = readGazeSync(home)
+      assert.ok(final && typeof final.board === 'string')
+      assert.ok(existsSync(gazePath(home)))
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  test('上报是全量覆盖，不是增量合并（和 prompts 的判据相反）', () => {
+    // prompts 是「用户说过的话」，说过就不会变 → 只增不改。
+    // 目光是「此刻在看什么」，下一秒就可能变 → 后到的整份覆盖，旧的就是过期的。
+    // 拿增量合并去处理一个状态量，只会得到一个谁都不认识的混合态。
+    const first = normalizeGaze({ board: 'sess-A', hidden: ['drive'], picked: ['p1'] }, { now: NOW })
+    const second = normalizeGaze({ board: 'sess-A', hidden: [], picked: [] }, { now: NOW + 1 })
+    const merged = withGaze(first, second)
+    assert.deepEqual(merged.hidden, [], '旧的隐藏项被合并进了新状态')
+    assert.deepEqual(merged.picked, [], '旧的选中件被合并进了新状态')
+    assert.equal(merged.atMs, NOW + 1)
+  })
+
+  test('提示词那一跳必须是同步的（返回 Promise 会静默变成 [object Promise]）', () => {
+    // DSH 里 `resolveContext` 是**同步**调的：`entry.text(context)`。
+    // 返回 Promise 的话渲染出来就是字面的 `[object Promise]` ——
+    // 不报错、不抛异常，只是每轮系统提示词里多一行乱码，模型永远收不到这段话。
+    // 所以这条测的是「同步返回字符串」，不是「有没有这段话」。
+    const entry = {
+      name: 'freecad-draft:gaze',
+      order: 220,
+      text: () => {
+        const live = normalizeGaze({ board: 'sess-A', rev: 2 }, { now: NOW })
+        return gazeText(gazeOf(live, 'sess-A', { now: NOW }), { myKey: 'sess-A' })
+      },
+    }
+    const out = entry.text({ agent: { id: 'sess-A' } })
+    assert.equal(typeof out, 'string', 'text() 不是同步返回字符串')
+    assert.equal(out.includes('[object Promise]'), false)
+  })
+}
+
+// ---- R13 工具级：视线要真的进到每一轮的提示词里 --------------------------
+//
+// 上面那一块测的是「一份状态 → 一段话」这个纯函数。这里测的是**它到底有没有被接上**：
+// 真实的 apply()、真实的 systemPrompt 注册、真实的 HTTP 路由、真实的落盘。
+//
+// 为什么非要单独测这一层：R13 的实现自己撞到过两次「纯函数全绿、链路是断的」——
+//   ① `boardKey` 忘了 import，异常被一个 catch 吃掉，于是每一轮都说
+//      「程序拿不到本次会话的身份」。纯函数测不出来，因为纯函数拿到的是
+//      已经算好的 myKey；断的是**算 myKey 那一跳**。
+//   ② `text` 写成 async，DSH 里 `resolveContext` 是同步调的，
+//      渲染出来是字面的 `[object Promise]`。不报错、不抛，只是模型永远收不到。
+// 这两条都只有「真的走一遍组装」才抓得住。
+test('视线要真的进到每一轮：真实 apply + 真实组装，三态一个都不许错', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'r13-live-'))
+  const before = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    const contexts = []
+    const routes = new Map()
+    const ctx = {
+      get(name) {
+        if (name === 'systemPrompt') {
+          return {
+            context(entry) {
+              contexts.push(entry)
+              return () => {}
+            },
+          }
+        }
+        if (name === 'workingDirectory') return { get: () => home, ensure: async () => home }
+        return undefined
+      },
+      effect(fn) {
+        const out = typeof fn === 'function' ? fn() : undefined
+        return () => {
+          if (typeof out === 'function') out()
+        }
+      },
+      webServer: {
+        register(route) {
+          routes.set(route.path, route)
+          return () => {}
+        },
+      },
+      tools: { register: () => () => {} },
+      attachments: { saveImage: async () => ({ path: '' }) },
+    }
+    const globalHalf = await import('./index.js')
+    globalHalf.apply(ctx, {})
+    const toolsHalf = await import('./tools.js')
+    toolsHalf.apply(ctx, {})
+
+    // 注册上了没有
+    const entry = contexts.find((item) => item.name === 'freecad-draft:gaze')
+    assert.ok(entry, 'systemPrompt.context 没注册（视线根本进不了提示词）')
+    assert.equal(typeof entry.text, 'function')
+    const route = routes.get('/api/freecad-draft/gaze')
+    assert.ok(route, '/gaze 路由没注册（浏览器报不上来）')
+
+    /** 走真实 handler 发一条上报。 */
+    const post = async (payload) => {
+      const text = JSON.stringify(payload)
+      let body = ''
+      const request = {
+        method: 'POST',
+        headers: { host: '127.0.0.1:61988' },
+        socket: { remoteAddress: '127.0.0.1' },
+        async *[Symbol.asyncIterator]() {
+          yield text
+        },
+      }
+      const response = {
+        statusCode: 0,
+        payload: '',
+        writeHead(code) {
+          this.statusCode = code
+          return this
+        },
+        end(value) {
+          this.payload = value || ''
+        },
+      }
+      await route.handler(request, response)
+      body = response.payload
+      return { status: response.statusCode, body: body ? JSON.parse(body) : {} }
+    }
+
+    const me = { agent: { id: 'sess-me' } }
+
+    // ① 从来没上报过：不许说话（说了就是在编）
+    assert.equal(entry.text(me), null, '从没上报过却说了话')
+
+    // ② 在看别的对话的板：必须说清「不是这一块」
+    assert.equal((await post({ board: 'sess-other', sessionId: 'sess-other', rev: 85 })).status, 200)
+    const other = entry.text(me)
+    assert.ok(other, '用户在看板，模型却什么都不知道')
+    assert.match(other, /另一块板/, '没说是另一块板')
+    assert.equal(other.includes('[object Promise]'), false, 'text() 返回了 Promise')
+
+    // ③ 在看我这块板：说「就是这块」
+    await post({ board: 'sess-me', sessionId: 'sess-me', rev: 12, hidden: ['drive'], picked: ['p7'] })
+    const mine = entry.text(me)
+    assert.match(mine, /这块板/)
+    assert.match(mine, /rev 12/)
+    assert.match(mine, /传动/, '隐藏的分类没翻成人话')
+    assert.match(mine, /p7/, '点中的件没进上下文')
+
+    // ④ 上报太旧：不许拿旧状态当现状
+    const file = path.join(home, 'draft', 'gaze.json')
+    const stored = JSON.parse(readFileSync(file, 'utf8'))
+    stored.atMs = Date.now() - 10 * 60 * 1000
+    writeFileSync(file, JSON.stringify(stored), 'utf8')
+    assert.equal(entry.text(me), null, '十分钟前的上报还在当现状说')
+
+    // ⑤ 形状不对的上报必须被拒，而且不许把上一条冲掉
+    await post({ board: 'sess-me', sessionId: 'sess-me', rev: 3 })
+    const rejected = await post({ rev: 9 })
+    assert.equal(rejected.status, 400, '缺 board 的上报被收下了')
+    assert.match(entry.text(me), /rev 3/, '被拒的上报把已有状态冲掉了')
+
+    // ⑥ 面板关了：不说话
+    await post({ closed: true })
+    assert.equal(entry.text(me), null, '页面关了还在说话')
+
+    // ⑦ 提示词里不许混进别的会话的身份
+    await post({ board: 'sess-me', sessionId: 'sess-me', rev: 5 })
+    const noAgent = entry.text({})
+    assert.ok(noAgent, '拿不到身份时一句话都不说（这时该说「我不知道」）')
+    assert.match(noAgent, /没法确认/, '拿不到身份却给出了确定结论')
+  } finally {
+    if (before === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = before
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+// ---- R13 浏览器侧：上报真的按「变了才发、串行、不发垃圾」来 ----------------
+//
+// 上面那些测的是 Host 侧。浏览器那一半（reportGaze / postGaze / 点选）没有
+// 任何测试盯着过——而这一轮改动的一半就在那里。
+//
+// 为什么不写成源码文本匹配（assert.match(source, /reportGaze/)）：
+// 「提到了某个东西」是最弱的断言。真要验的是三件事，只有**跑起来**才知道：
+//   ① 同样的状态重复报，只发一次（不然画板每帧重绘都会 POST 一轮）
+//   ② 上一发没回来时改状态，不许并发发出去（并发会让旧状态后到、覆盖新的）
+//   ③ 发失败不许抛到调用方（这是补充信息，不能影响画图和输入）
+test('浏览器侧上报：变了才发、串行不打架、失败不炸', async () => {
+  const source = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+  // 把这一小段从真文件里切出来跑。
+  //
+  // 切真文件而不是在测试里重写一份：重写的那份永远和真的不一样，
+  // 到时候测的是测试自己的实现，不是插件的。
+  const from = source.indexOf('    const gazeStore = {')
+  const to = source.indexOf('    // 页面卸载时说一声', from)
+  assert.ok(from > 0 && to > from, 'client.js 里找不到上报那一小段（改名了？）')
+  const snippet = source.slice(from, to)
+  assert.match(snippet, /function reportGaze/, '切出来的那一段里没有 reportGaze')
+
+  const posted = []
+  const pending = []
+  const sandbox = {
+    GAZE_URL: '/api/freecad-draft/gaze',
+    store: { pinned: 'sess-A', state: { rev: 7, boards: [{ key: 'sess-A', sessionId: 'sess-A' }] } },
+    JSON,
+    Blob: class { constructor(parts) { this.parts = parts } },
+    fetch(url, init) {
+      const record = { url, body: JSON.parse(init.body), init }
+      posted.push(record)
+      // 让每个请求挂在那里，由测试决定什么时候完成——这样才能验串行。
+      return new Promise((resolve) => {
+        pending.push(() => resolve({ ok: true }))
+      })
+    },
+    navigator: { sendBeacon: () => false },
+  }
+  const context = vm.createContext(sandbox)
+  vm.runInContext(`${snippet}\n;this.reportGaze = reportGaze; this.gazeStore = gazeStore`, context)
+  const reportGaze = context.reportGaze
+  /** 把挂着的请求全放行，并等两条微任务让 .then 链走完。 */
+  const settle = async () => {
+    while (pending.length) pending.shift()()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+
+  // ① 同一份状态报两遍：只发一次
+  //
+  // 这里必须**先让第一发落地**再重复报，两次是分开验的。
+  // 一开始写在一条挂着的请求后面，所以「不比快照」这个变异根本没被抓到：
+  // 因为 `inflight` 那道闸本来就会把第二次调用挡回去——两个判据互相遮掩，
+  // 改坏其中一个看不出区别。分开验，两条各自都有意义。
+  reportGaze({ view: 'iso', explode: false, hidden: [], picked: [] })
+  assert.equal(posted.length, 1, '第一次上报就该发出去')
+  assert.equal(posted[0].body.board, 'sess-A')
+  assert.equal(posted[0].body.sessionId, 'sess-A', '没带上这块板属于哪个对话')
+  await settle()
+  // 现在没有在飞的请求了，再报两次一模一样的：一次都不该发。
+  reportGaze({ view: 'iso', explode: false, hidden: [], picked: [] })
+  reportGaze({ view: 'iso', explode: false, hidden: [], picked: [] })
+  assert.equal(posted.length, 1, `同样的状态又发了两轮（共 ${posted.length} 次）`)
+
+  // ② 上一发还在飞时改状态：不许并发
+  reportGaze({ view: 'front', explode: false, hidden: ['drive'], picked: ['p1'] })
+  assert.equal(posted.length, 2, '状态变了却没发')
+  reportGaze({ view: 'top', explode: false, hidden: ['drive'], picked: ['p2'] })
+  assert.equal(posted.length, 2, '上一发没回来就并发发了（可能旧状态后到、覆盖新的）')
+  // 让请求回来：应该接着发**最新那一份**，而且只有一份
+  await settle()
+  assert.equal(posted.length, 3, `排队的最新状态没被补发（只发了 ${posted.length} 次）`)
+  assert.equal(posted[2].body.view, 'top', '补发的不是最新那一份')
+  assert.deepEqual(posted[2].body.picked, ['p2'], '补发的是中间那份旧状态')
+
+  // ③ 发失败不许抛到调用方，也不许变成未处理的 Promise 拒绝
+  //
+  // 只写 assert.doesNotThrow 是不够的：那个变异（删掉 `.catch`）产生的是
+  // **未处理的拒绝**，不会同步抛出来，doesNotThrow 照样绿。
+  // 所以盯住 unhandledRejection 事件本身。
+  const rejections = []
+  const onRejection = (reason) => rejections.push(reason)
+  process.on('unhandledRejection', onRejection)
+  try {
+    const failing = vm.createContext({
+      ...sandbox,
+      fetch: () => Promise.reject(new Error('网络断了')),
+    })
+    vm.runInContext(`${source.slice(from, to)}\n;this.reportGaze = reportGaze`, failing)
+    assert.doesNotThrow(() => failing.reportGaze({ view: 'top', explode: true, hidden: [], picked: [] }))
+    await new Promise((resolve) => setTimeout(resolve, 30))
+  } finally {
+    process.off('unhandledRejection', onRejection)
+  }
+  assert.equal(rejections.length, 0, `发失败变成了未处理的拒绝（${rejections.map(String).join('、')}）`)
+})
