@@ -4242,6 +4242,90 @@ test('每次提交都要刷新交付文件：改了板却不动 .draftboard 就�
   }
 })
 
+test('用户原话：不经手模型抄进板，日志读不出来时一条都不许丢', async () => {
+  // 这条守的是这个功能唯一真正危险的地方：**丢用户的数据**。
+  //
+  // 实测踩到过：假 sessionQuery 的 readSession 抛异常，提交一次之后
+  // 板上 1 条原话变成 0 条，而工具返回 `ok: true`、一个字都没说。
+  //
+  // 根因不是「读不到日志要不要保留」那句话写错了，而是更早一步：
+  // `applyEdits(previous, …)` 造 spec 时**不带 prompts**（它是程序自己抄的区，
+  // 不在模型的写入面里），于是 normalize 出来的新板这里永远是空的。
+  // 单靠「日志读不到时保留」是补不住的——能读到时也只是拿日志补，补不全的历史就没了。
+  // 所以上一版要先原样带过来，再追加日志里的新的。
+  const ownHome = mkdtempSync(path.join(tmpdir(), 'draft-prompt-home-'))
+  const ws = mkdtempSync(path.join(tmpdir(), 'draft-prompt-ws-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = ownHome
+  try {
+    const log = [
+      { type: 'user/message', seq: 1, time: Date.UTC(2026, 10, 30), data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '电机别超过 200W，去年那台烧过' }] } },
+      { type: 'user/message', seq: 2, time: Date.UTC(2026, 10, 30), data: { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: '<system-reminder>工作目录…</system-reminder>' }] } },
+    ]
+    const query = {
+      broken: false,
+      async readSession() {
+        if (this.broken) throw new Error('日志读不出来')
+        return { events: log }
+      },
+    }
+    const tools5 = new Map()
+    const baseCtx = {
+      tools: { register(d) { tools5.set(d.name, d); return () => {} } },
+      get(name) {
+        if (name === 'attachments') return { async saveImage() { return { attachmentId: 'a', mediaType: 'image/png', bytes: 1, width: 1, height: 1 } } }
+        if (name === 'workingDirectory') return { async ensure() { return ws } }
+        if (name === 'sessionQuery') return query
+        return undefined
+      },
+      effect(cb) { const d = cb(); return typeof d === 'function' ? d : () => {} },
+    }
+    apply(baseCtx, { inlineImages: 'never' })
+    const sess = 'sess-prompt'
+    const run = (name, args) => tools5.get(name).execute(args, { agent: { id: sess } })
+    const promptsTool = tools5.get('draft_prompt')
+    assert.ok(promptsTool, 'draft_prompt 没注册')
+
+    await run('draft', {
+      title: '原话',
+      parts: [{ id: 'base', label: '底座', shape: 'box', dims: [160, 120, 12], at: [0, 0, 6], role: 'fix' }],
+      links: [],
+    })
+
+    // 1. 收进来的只有用户本人说的那一条
+    let got = await promptsTool.execute({}, { agent: { id: sess } })
+    assert.equal(got.count, 1, `收错了条数：${got.count}`)
+    assert.match(got.prompts[0].text, /200W/, '用户的原话没进来')
+    assert.ok(!got.text.includes('system-reminder'), '注入的消息漏进板里了')
+
+    // 2. 日志读不出来时再提交：原话必须还在
+    query.broken = true
+    const second = await run('draft', { parts: [{ id: 'slider', label: '滑台', shape: 'plate', dims: [80, 60, 10], at: [0, 0, 22], role: 'act' }] })
+    assert.equal(second.ok, true, JSON.stringify(second.error))
+    got = await promptsTool.execute({}, { agent: { id: sess } })
+    assert.equal(got.count, 1, '日志读不出来就把用户原话删了——这是丢用户的数据')
+
+    // 3. 交付文件里也还在（不然换个会话照样丢）
+    const file = (() => {
+      const dir = path.join(ws, 'drafts')
+      const name = readdirSync(dir).find((entry) => entry.endsWith('.draftboard'))
+      assert.ok(name, '交付文件没生成')
+      return JSON.parse(readFileSync(path.join(dir, name), 'utf8'))
+    })()
+    assert.equal(file.prompts ? file.prompts.length : 0, 1, '交付文件里的原话被清空了')
+
+    // 4. 日志恢复：一个新句子要能追加进来，旧的仍在
+    query.broken = false
+    log.push({ type: 'user/message', seq: 3, time: Date.UTC(2026, 10, 30), data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '导轨用两根圆光杆' }] } })
+    await run('draft_patch', { note: '再改一版' })
+    got = await promptsTool.execute({}, { agent: { id: sess } })
+    assert.equal(got.count, 2, '新说的话没追加进来')
+    assert.deepEqual(got.prompts.map((item) => item.seq), [1, 3], '顺序不对或旧的那条被改写了')
+  } finally {
+    process.env.DSH_HOME = savedHome
+  }
+})
+
 /** 上一条测试的收尾：拿交付文件当输入重建一块板，确认意图跟着文件回来了。 */
 async function run2Rebuild(file) {
   const { normalize: norm } = await import('./core.js')
@@ -12218,5 +12302,260 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     // 文件真没了才算退休。留着空文件等于留了个「随时可以 import 回来」的入口。
     const exists = await import('node:fs').then((fs) => fs.existsSync(fileURLToPath(new URL('./assess.js', import.meta.url))))
     assert.equal(exists, false, 'src/assess.js 还在——退休就要删掉，不然它随时会被 import 回来')
+  })
+}
+
+// ---- R12 用户原话：不经手模型，抄进板里，换个会话还在 -----------------------
+{
+  const { promptFromUser, promptTextOf, promptsFromEvents, mergePrompts, normalizePrompt, promptsText, PROMPT_MAX_CHARS, PROMPT_MAX_COUNT } = await import('./prompts.js')
+
+  /** 造一条 user/message 事件。`kind` 是 source.kind —— 判据就在它上面。 */
+  function userEvent(seq, kind, text, extra) {
+    return {
+      type: 'user/message',
+      seq,
+      time: Date.UTC(2026, 10, 30, 2, 0, seq),
+      data: {
+        role: 'user',
+        source: kind === null ? undefined : { kind },
+        content: [{ type: 'text', text }],
+        ...(extra || {}),
+      },
+    }
+  }
+
+  test('只收用户本人说的：注入的消息一条都不许进板', () => {
+    // **这一条是整个功能的门槛。** 会话日志里的 `user/message` 有四种来源，
+    // 只有一种是用户本人打的字。实测某次会话 4 条 user/message 里只有 1 条是用户的，
+    // 而 `eplan-bootstrap` 那条的正文开头自己就写着「这条不是用户说的话」。
+    //
+    // 全收下的后果很具体：板里会堆满用户**从没说过**的话，而这个功能的用途正是
+    // 「别让新会话重新问一遍」——到时候模型会把插件写的环境说明当作用户要求去执行，
+    // 而真正的原话被埋在里面。
+    const events = [
+      userEvent(1, 'user', '电机别超过 200W，去年那台烧过'),
+      userEvent(2, 'runtime-context', '<system-reminder>工作目录是 …</system-reminder>'),
+      userEvent(3, 'video-digest', '录屏 8:03 · 2880×1800'),
+      userEvent(4, 'eplan-bootstrap', '这条不是用户说的话：是本机在开工前代你查好的环境事实'),
+      userEvent(5, null, '没有 source 的消息'),
+      userEvent(6, 'user', '导轨用两根圆光杆'),
+    ]
+    const got = promptsFromEvents(events)
+    assert.equal(got.length, 2, `收错了：${got.map((item) => item.text.slice(0, 20)).join(' / ')}`)
+    assert.deepEqual(got.map((item) => item.id), ['seq-1', 'seq-6'])
+    // 反向断言：那三条注入的话一条都不许出现。
+    const joined = got.map((item) => item.text).join('\n')
+    for (const banned of ['system-reminder', '录屏', 'eplan-bootstrap', '没有 source']) {
+      assert.ok(!joined.includes(banned), `注入的内容漏进板里了：${banned}`)
+    }
+  })
+
+  test('判据是白名单：认不出来源的当「不是用户说的」处理', () => {
+    // 宁可少收一条，不可收错一条。错收一条注入消息的代价，
+    // 比少收一条用户消息大得多——前者会让模型去执行插件写的说明。
+    assert.equal(promptFromUser({ source: { kind: 'user' } }), true)
+    assert.equal(promptFromUser({ source: { kind: 'runtime-context' } }), false)
+    assert.equal(promptFromUser({ source: {} }), false, '没有 kind 就不认，不许当默认值')
+    assert.equal(promptFromUser({}), false, '没有 source 就不认')
+    assert.equal(promptFromUser(null), false)
+    // 大小写不许含糊：只认小写 'user'
+    assert.equal(promptFromUser({ source: { kind: 'User' } }), false)
+  })
+
+  test('非文字块只记个数，不许假装提示词就这么短', () => {
+    // 用户可能只说一句话 + 甩十张图。只存那句话、不提图，
+    // 读的人会以为「他就说了这么点」，而实际上有一整批图没被记下来。
+    const event = {
+      type: 'user/message',
+      seq: 7,
+      time: Date.UTC(2026, 10, 30),
+      data: {
+        role: 'user',
+        source: { kind: 'user' },
+        content: [
+          { type: 'text', text: '照这几张图做' },
+          { type: 'image' },
+          { type: 'image' },
+          { type: 'file' },
+        ],
+      },
+    }
+    const [got] = promptsFromEvents([event])
+    assert.equal(got.text, '照这几张图做')
+    assert.equal(got.blocks, 3, '没说清还有几个非文字块')
+    // 输出里要把这件事说出来
+    assert.match(promptsText([got], {}), /3 个非文字块/, `输出里没提没存进来的块：${promptsText([got], {})}`)
+  })
+
+  test('空消息不占位置：只有图没有字的不算一条提示词', () => {
+    const only = userEvent(8, 'user', '')
+    only.data.content = [{ type: 'image' }]
+    assert.deepEqual(promptsFromEvents([only]), [], '只有图没有字也存了一条空提示词')
+    assert.equal(promptTextOf({ content: [] }).text, '')
+  })
+
+  test('合并是只增不改：同一份日志同步两次不许翻倍，也不许改写已有的', () => {
+    // 「只增不改」不是随手定的：板是**要比日志活得久**的那一份（它跟着 .draftboard 出门）。
+    // 整份替换等于让板变成日志的投影——日志一没了，用户说过的原话跟着没。
+    const fresh = promptsFromEvents([
+      userEvent(1, 'user', '第一次说的话'),
+      userEvent(2, 'user', '第二次说的话'),
+    ])
+
+    const once = mergePrompts([], fresh)
+    assert.equal(once.prompts.length, 2)
+
+    // 同一份再同步一次：不许变成 4 条
+    const twice = mergePrompts(once.prompts, fresh)
+    assert.equal(twice.prompts.length, 2, '同一份日志同步两次翻倍了')
+
+    // 日志没了（读不出来 / 被归档）：已有的不许因为「这次没读到」就消失
+    const gone = mergePrompts(once.prompts, [])
+    assert.equal(gone.prompts.length, 2, '日志读不到就把原话删了')
+
+    // 用户改口再发一条：**旧的留着，新的追加**。历史被改写就等于伪造他没说过的轨迹。
+    const later = mergePrompts(once.prompts, promptsFromEvents([userEvent(3, 'user', '改成 400W 了')]))
+    assert.equal(later.prompts.length, 3, '新的一条没追加进去')
+    assert.equal(later.prompts[0].text, '第一次说的话', '最早那条被改写了')
+    assert.equal(later.prompts[2].text, '改成 400W 了')
+    // 按 seq 排：日志里的位置是唯一不会撞的编号，顺序要跟着它。
+    assert.deepEqual(later.prompts.map((item) => item.seq), [1, 2, 3])
+  })
+
+  test('超长的原话截断要标出原长，不许让人以为用户就说这么点', () => {
+    const long = 'x'.repeat(PROMPT_MAX_CHARS + 500)
+    const one = normalizePrompt({ id: 'seq-9', seq: 9, text: long })
+    assert.equal(one.text.length, PROMPT_MAX_CHARS)
+    assert.equal(one.fullLength, long.length, '截断了却没记原长')
+    assert.match(promptsText([one], {}), new RegExp(`原话 ${long.length} 字`), '输出里没标原长')
+    // 没超长的不许凭空多一个 fullLength（那会让「原话 300 字，这里截到 300」这种废话出现）
+    const short = normalizePrompt({ id: 'seq-10', seq: 10, text: '短的一句' })
+    assert.equal(short.fullLength, undefined)
+  })
+
+  test('条数上限：超了丢最老的，但要把「丢了几条」说出来', () => {
+    // 静默丢最老的会很坏：板上写着「共 60 条」，用户记得自己说过 80 句，
+    // 却没有任何一处告诉他前 20 句已经不在了。
+    const many = []
+    for (let index = 1; index <= PROMPT_MAX_COUNT + 5; index += 1) {
+      many.push({ id: `seq-${index}`, seq: index, text: `第 ${index} 句` })
+    }
+    const merged = mergePrompts([], many)
+    assert.equal(merged.prompts.length, PROMPT_MAX_COUNT)
+    assert.equal(merged.dropped, 5, '丢了 5 条却没说')
+    assert.equal(merged.prompts[0].seq, 6, '应当丢最老的')
+  })
+
+  test('翻页要真的翻得动：照着它给的 from 走，一条都不许漏也不许重', () => {
+    // 这一条是被实测打醒的：第一版 `promptsText` 写成
+    //   `list.slice(list.length - 1 - from).slice(-limit)`
+    // 第一个 slice 取的是「从第 N 条到末尾」——永远包含最后一条，
+    // 于是 `from:2, limit:1` 返回的还是最新那条，**翻页完全没用**。
+    //
+    // 更坏的是第二版：正文写着「from:6 接着往更早看」，而正确的值是 4（limit:2 时）。
+    // 照着它翻会一次跳过整整一页，而且 from 超过总数时算出一个空页，
+    // 显示成「第 1–0 条」——看着像「一条都没有」。
+    //
+    // **指引写错比不给指引更坏**：没有指引时人会自己试，写错了人会以为功能是坏的。
+    // 所以这条测试不是断言「from 参数能用」，而是**照着输出里给的指引走一遍**，
+    // 确认真的能一条不漏地走完。源码文本匹配测不出这类错。
+    const list = []
+    for (let index = 1; index <= 6; index += 1) {
+      list.push({ id: `seq-${index}`, seq: index, at: '', text: `第 ${index} 句` })
+    }
+    // 从最新那页出发，只跟「往更早」这一个指针，一路翻到最早端。
+    //
+    // 不能跟输出里所有出现过的 from：列表是双向的，每页都给「往更早」和「往回一页」
+    // 两个指针，随便跟一个会在两页之间来回打转——那是**测试**在乱走，不是功能循环。
+    // 真正要验的是「顺着同一条指引一直走，能不能一条不漏地走完」。
+    const pages = []
+    let from = 0
+    for (let hop = 0; hop < 20; hop += 1) {
+      const out = promptsText(list, { from, limit: 2 })
+      const ids = [...out.matchAll(/\[(seq-\d+)\]/g)].map((match) => match[1])
+      assert.ok(ids.length > 0, `from:${from} 翻出了一个空页（翻页走不到底）：${out}`)
+      pages.push(ids)
+      const next = out.match(/再往更早看用 from:(\d+)/)
+      if (!next) {
+        // 走到最早端必须**明确说出来**，不能只是不给指引。
+        // 实测第一版走到这里时只说「没显示的：更新的 4 条。」，
+        // 照着读的人会以为还有更早的没给，于是停在这里、以为翻页断了。
+        assert.match(out, /已经是最早一条/, `翻到最早端却没说明白：${out}`)
+        break
+      }
+      const value = Number(next[1])
+      assert.ok(value > from, `翻页指针没往前走：from ${from} → ${value}`)
+      from = value
+    }
+    const seen = pages.flat()
+    // 一条不落、一条不重
+    assert.deepEqual([...seen].sort(), list.map((item) => item.id).sort(), `照着指引翻没走完：${seen.join(',')}`)
+    assert.equal(new Set(seen).size, list.length, `翻页翻出了重复：${seen.join(',')}`)
+    // 每页内部仍是从旧到新
+    for (const ids of pages) {
+      assert.deepEqual(ids, [...ids].sort(), `某一页的顺序不是从旧到新：${ids.join(',')}`)
+    }
+    // 再验一遍**往回翻**也走得通：从最早端顺着「往回一页」回到最新，同样一条不漏。
+    //
+    // 两个方向都要能走，是因为人不会只看一个方向；而且「翻到最早端 → 照着指引跳回最新」
+    // 这条路正是循环发生的地方（第一版的 from:0 指引会让人在最早端和最新端之间反复弹）。
+    const back = []
+    from = list.length - 2 // 最早那页
+    for (let hop = 0; hop < 20; hop += 1) {
+      const out = promptsText(list, { from, limit: 2 })
+      back.push(...[...out.matchAll(/\[(seq-\d+)\]/g)].map((match) => match[1]))
+      const next = out.match(/往回一页（更新些的）用 from:(\d+)/)
+      if (!next) break
+      const value = Number(next[1])
+      assert.ok(value < from, `往回翻的指针没往回走：from ${from} → ${value}`)
+      from = value
+    }
+    assert.deepEqual([...back].sort(), list.map((item) => item.id).sort(), `往回翻没走完：${back.join(',')}`)
+
+    // 翻过头不许装成「一条都没有」
+    const over = promptsText(list, { from: 99, limit: 2 })
+    assert.match(over, /超过总数/, `翻过头了却没说明：${over}`)
+    assert.doesNotMatch(over, /第 1–0 条/, '翻过头时显示了一个空页区间')
+    assert.match(over, /from:0/, '翻过头了没说怎么回去')
+  })
+
+  test('板上的 prompts 要跟着 .draftboard 出门（R11 的默认转发覆盖到它）', async () => {
+    // 这个区放在 board 顶层就是为了这一条：R11 把交付文件改成「板上有的区默认转发」，
+    // 放顶层就自动带出去了，不用再教一遍那个函数。
+    const board = build({
+      parts: [{ id: 'p', shape: 'plate', dims: [50, 40], at: [0, 0, 0] }],
+      links: [],
+    }).board
+    board.prompts = [{ id: 'seq-1', seq: 1, text: '电机别超过 200W' }]
+    const file = JSON.parse((await import('./host.js')).draftFileText(board))
+    assert.ok(file.prompts, '交付文件里没有 prompts——换个会话就读不到用户原话了')
+    assert.equal(file.prompts[0].text, '电机别超过 200W')
+
+    // 没有 prompts 的板不许凭空多一行 `prompts: []`（老板子读回来/写回去一字不该变）
+    const bare = build({ parts: [{ id: 'q', shape: 'plate', dims: [50, 40], at: [0, 0, 0] }], links: [] }).board
+    const bareFile = JSON.parse((await import('./host.js')).draftFileText(bare))
+    assert.equal(bareFile.prompts, undefined, '老板子凭空多了一个 prompts 键')
+  })
+
+  test('normalize 要保住 prompts：它不在模型的写入面里，但也不许被丢掉', () => {
+    // `normalize` 是每次提交的必经之路。它要是把 prompts 丢了，
+    // 上面所有「只增不改」的保证都白写——每次提交都会清一次。
+    const once = normalize({
+      parts: [{ id: 'p', shape: 'plate', dims: [50, 40], at: [0, 0, 0] }],
+      links: [],
+      prompts: [{ id: 'seq-1', seq: 1, text: '用户说过的话' }],
+    })
+    assert.equal(once.ok, true)
+    assert.equal(once.board.prompts.length, 1, 'normalize 把用户原话丢了')
+    // 再跑一遍（第二次提交）也不许丢
+    const twice = normalize({
+      parts: once.board.parts,
+      links: once.board.links,
+      prompts: once.board.prompts,
+    })
+    assert.equal(twice.board.prompts.length, 1, '第二次 normalize 就丢了')
+    // 没有就一直不该有
+    const none = normalize({ parts: [{ id: 'p', shape: 'plate', dims: [50, 40], at: [0, 0, 0] }], links: [] })
+    assert.equal(none.board.prompts, undefined, '没有原话却造了一个空数组')
   })
 }

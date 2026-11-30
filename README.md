@@ -7,7 +7,7 @@
 
 顶层只有三样：`package.json`、`README.md`、`src/`。
 
-## 十三个工具
+## 十四个工具
 
 前七个是画和查；往后是「一次机械动作」这条链上补的环节：
 **要做什么**（`draft_design`）、**到底动没动**（`draft_probe`）、**只改这里**（`draft_patch`）、
@@ -23,6 +23,7 @@
 | `draft_order` | **把不属于形状库的零件外包**给干净子代理。`action:"draft"` 下单（点名 `parts` / `frame` / `bounds` / `ports` / `checks`，返回只含它需要的东西的 `handoff`）；`action:"submit"` 交候选（**只校验，不写总板**）。螺旋叶轮、异形机架别用 box/cylinder 硬凑——那是假几何，尺寸是编的，下游全建在那个数上。 |
 | `draft_accept` | **把候选合并进总板**。全流程里唯一会改总板的一步。先比 `baseRev`：过期就拒并说清差多少——你等它的十分钟里可能又改了三版，它交回的是旧世界坐标。只动工单点名的那几件，其余一个字段都不碰。 |
 | `draft_metrics` | **这套机制到底有没有帮模型把机器做出来**：可用交付率、错误放行、返工、等待。四个数都由程序从操作记录算，不看谁的说法。没依据时给「—」不给 0——「还没开始」和「全都没通过」是两件事。只读。 |
+| `draft_prompt` | **用户在这块板上的原话**（不是要点）。由程序从会话日志里抄，**不经手模型**——模型既不用记得写，也改不了。`design.requirements.source.user` 是转述的摘要，丢掉的往往正是理由（「别超过 200W，去年那台烧过」只剩「200W」）。问用户之前先看这里。只读。 |
 | `draft_check` | 只读检查装得对不对：穿模、摆放角度、传动的两轴不平行、该贴的没贴住。逐条给原因和改法。 |
 | `draft_mech` | 机构目录：怎么写直齿/斜齿/人字/锥齿轮、带、链、凸轮、槽轮、丝杠、轴承、轴套、螺孔……以及传动比公式。 |
 | `draft_animate` | 只读仿真：从动力源沿同轴、啮合、蜗杆副、带链把转速推下去，算出每一件转多快、多久到稳态、会不会堵转，并报出「谁没被带起来」。 |
@@ -1049,6 +1050,59 @@ format kind title rev level levelLabel view updatedAt note parts links
 阶段：还没登记设计意图（调 draft_design 说清要做什么、量谁相对谁）
 ```
 
+## 用户原话：不经手模型，换个会话说接着做
+
+板里一直记着 `design.requirements.source.user`，但那是**模型转述的要点**，每条还截到 200 字。
+用户说「电机别超过 200W，去年那台烧过」，要点里往往只剩「功率 200W」——
+**后半句是理由**，而理由正是后面所有取舍的依据。新会话的模型看到「200W」，
+会把 250W 的方案也当成合格：它不知道有个「烧过」。
+
+所以另起一路：**直接从会话日志抄用户本人的原话进板，模型碰不到这条链路**。
+
+```
+板顶层 prompts: [
+  { id: "seq-42", seq: 42, at: "2026-02-11T09:14:03Z",
+    text: "电机别超过 200W，去年那台烧过" },
+  ...
+]
+```
+
+模型既不需要记得写，也没法改写——`prompts` 停在 board 顶层，**不在 `applyEdits` 的写入面里**。
+同步挂在提交点上：**任何一次工具调用**提交时都顺带同步，不依赖模型记得调。
+
+### 只收 `source.kind === 'user'`
+
+会话日志里的 `user/message` 事件**不都是用户说的话**：
+
+| `source.kind` | 是什么 |
+|---|---|
+| `user` | 用户本人打的字 |
+| `runtime-context` | 运行时塞的 `<system-reminder>`（工作目录、技能表） |
+| `video-digest` | 插件把录屏转成文字后投进来的 |
+| `eplan-bootstrap` | 插件开工前代查的环境事实 |
+
+实测某次真实会话：4 条 `user/message` 里只有 **1 条**是用户本人打的。
+全部收下的后果很具体：板里会堆满用户**从没说过**的话，而这个功能的用途正是「别让新会话重新问一遍」——
+到时候模型会把插件写的环境说明当成用户的要求去执行。所以是白名单，认不出来源的一律不收。
+
+### 读：`draft_prompt`
+
+```jsonc
+{ "from": 0, "limit": 10 }   // 从最近往前数第 from 条起，往前 limit 条
+```
+
+返回全文，**不做摘要**——在这里再总结一遍就等于又经过一次转述。
+板上只增不改：已有的不覆盖（用户说过的话不该被后来的版本改写），新的按 seq 追加，
+超过 60 条丢最老的并记下丢了几条。
+
+### 「取不到」不是「没有」
+
+实测踩到的 bug：日志读不出来时提交一次，板上 1 条原话变成 **0 条**，还返回 `ok: true`。
+根因是 `applyEdits` 产出的新板里 `prompts` 是空的，`syncPrompts` 把「日志里的（空的）」合并进「空的」。
+
+**程序把你给的东西丢了，再回头报你没给**——这是本仓库列为判据级别最坏的一种。
+现在先把 `previous.prompts` 原样带过来再追加；日志读不到就只是「没有新的」。
+
 ## 装上
 
 ```
@@ -1063,9 +1117,10 @@ dsh plugin install link:C:\Users\mota\Desktop\工程自动化\dsh插件\dsh-free
 
 ```
 index.js            Host 半边：HTTP 路由（state / events / worker.js / board / image）+ 文件监视 + SSE
-tools.js            十个工具的 schema 与行为（只在预设作用域注册）
+tools.js            十四个工具的 schema 与行为（只在预设作用域注册）
 core.js             内核：几何（形状 / 投影 / 装配 / 落位 / 检查）+ 传动推断 + 仿真 + 渲染 + 右栏面板判断。三处共用的唯一真源
 design.js           设计状态：requirements / modules / ports / relations / decisions / obligations / evidence，以及不变量
+prompts.js          用户原话：从会话日志挑 `source.kind==='user'` 的正文，只增不改地并进板，模型碰不到
 workflow.js         调度：这一步该做什么（一次只给一条）、义务派生、检查器分派、结清率
 measure.js          独立量测：该动的相对谁动了多少、该固定的有没有跟着动、第一处失效关系
 envelope.js         现实化：装配序列、全行程碰撞、工具伸得进去吗
@@ -1109,7 +1164,7 @@ node src/bundle.mjs           # 改了 meshio.js / glb.js 之后跑：重写 mes
 node src/build.mjs           # 改了 src/core.js 之后必须跑：重写 client.js 与 worker.js
 node src/bundle.mjs --check  # 只校验合并产物
 node src/build.mjs --check   # 只校验注入产物，不一致退出码 1
-node --test src/test.mjs     # 321 个测试
+node --test src/test.mjs     # 498 个测试
 ```
 
 `src/client.js`、`src/worker.js`、`src/meshcodec.js` 都是**产物**，不要手改——

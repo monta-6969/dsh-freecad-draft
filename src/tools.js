@@ -58,6 +58,7 @@ import { probeRealization } from './envelope.js'
 import { nextStep, nextStepText, completionOf } from './workflow.js'
 import { mergeOrder, ordersText, orderProgressOf, proposeCandidate, acceptCandidate } from './orders.js'
 import { recordOperation, readOperations, summarizeOperations, metricsText } from './metrics.js'
+import { mergePrompts, promptsFromEvents, promptsText, PROMPT_MAX_CHARS } from './prompts.js'
 
 export const name = 'draft-tools'
 // 只硬依赖 tools。subagents 用 ctx.get 按需取：没有它照样画草稿，只是没法把子代理
@@ -955,7 +956,65 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
-   * 提交一版：写会话板 **并且刷新工作区里的 `.draftboard`**。
+   * 把用户说过的话**从会话日志抄进板里**（不经手模型）。
+   *
+   * 每次提交前调一次：日志里新出现几条 `source.kind === 'user'` 的消息，就追加几条。
+   * 见 prompts.js 顶上那段——只认 `kind === 'user'`，
+   * 因为日志里的 `user/message` 有四种来源，只有一种是用户本人打的字。
+   *
+   * 为什么挂在提交点上而不是让模型调一个工具来记：
+   * 「不经手模型」如果只对**内容**成立、对**时机**不成立，就不算成立——
+   * 模型完全可能整轮都不调那个工具，于是用户说的话一条都没留下来，
+   * 而下一轮它还以为「没人说过」。挂在提交点上，模型做什么都会带上。
+   *
+   * 读不到就**什么都不做**，不抛、不清空：
+   *   · 没装 sessionQuery（比如单测环境、别的宿主）→ 静静跳过
+   *   · 日志读失败 → 静静跳过，板上已有的原话原样留着
+   * 「取不到」绝不能被当成「没有原话」而把已有的删掉——那是丢用户的数据。
+   *
+   * ## 为什么要 `previous` 这一份
+   *
+   * 这个函数拿到的 `board` 是**刚 normalize 出来的新板**，而 `applyEdits(previous, …)`
+   * 造 spec 时不带 `prompts`（那是程序自己抄的区，不在模型的写入面里）。
+   * 于是新板上的 `prompts` 永远是空的——单靠「日志读不到时保留」这句话是不够的，
+   * 因为**能读到日志的时候**它也只是拿日志去补，补不全的历史就没了。
+   *
+   * 实测踩过：日志读不出来时提交一次，板上 1 条原话变成 0 条，而且 `ok: true`。
+   * 用户的东西被悄悄删了，还没有一处报错。所以上一版的 `prompts` 要**先带过来**，
+   * 再往上追加日志里的新的；日志读不到就只是「没有新的」，不是「一条都没有」。
+   */
+  const syncPrompts = async (board, owner, previous) => {
+    // 先把上一版的原话原样带过来。这是「只增不减」的底：
+    // 后面无论日志读得到读不到，这一份都不会丢。
+    const carried = previous && Array.isArray(previous.prompts) ? previous.prompts : []
+    if (carried.length) {
+      const merged = mergePrompts(carried, Array.isArray(board.prompts) ? board.prompts : [])
+      board.prompts = merged.prompts
+    }
+    const sessionId = owner && owner.sessionId ? String(owner.sessionId) : ''
+    if (!sessionId) return { added: 0, total: Array.isArray(board.prompts) ? board.prompts.length : 0 }
+    const service = typeof ctx.get === 'function' ? ctx.get('sessionQuery') : undefined
+    if (!service || typeof service.readSession !== 'function') {
+      return { added: 0, total: Array.isArray(board.prompts) ? board.prompts.length : 0 }
+    }
+    let events
+    try {
+      const snapshot = await service.readSession(sessionId)
+      events = snapshot && Array.isArray(snapshot.events) ? snapshot.events : []
+    } catch {
+      // 读不到日志不是「用户没说话」。已有的原话保持原样。
+      return { added: 0, total: Array.isArray(board.prompts) ? board.prompts.length : 0, unreadable: true }
+    }
+    const before = Array.isArray(board.prompts) ? board.prompts.length : 0
+    const merged = mergePrompts(board.prompts, promptsFromEvents(events))
+    board.prompts = merged.prompts
+    // 空列表不落键：老板读回来/写回去不该凭空多一行 `prompts: []`。
+    if (!merged.prompts.length) delete board.prompts
+    return { added: merged.prompts.length - before, total: merged.prompts.length, dropped: merged.dropped }
+  }
+
+  /**
+   * 提交一版：同步用户原话 → 写会话板 **并且刷新工作区里的 `.draftboard`**。
    *
    * R11 实测到的 bug：`.draftboard` 是用户手上唯一能带走的东西，persona 里写着
    * 「能重开接着做」。但有 **7 处** `writeBoard`、只有 2 处跟着写交付文件——
@@ -973,6 +1032,9 @@ export function apply(ctx, rawConfig) {
    * 文件写不了不该让整次调用失败）。
    */
   const commitBoard = async (dir, board, exec, previous) => {
+    // 用户原话先同步：它要进这一版，不能等下一版才到。
+    // `previous` 要传：新板上这个区是空的（applyEdits 不带它），只靠日志补不全。
+    await syncPrompts(board, ownerOf(exec), previous)
     let draftFile = previous && typeof previous.workspaceFile === 'string' ? previous.workspaceFile : ''
     const workdir = ctx.get('workingDirectory')
     if (!workdir || typeof workdir.ensure !== 'function' || !exec || !exec.agent) {
@@ -2459,6 +2521,99 @@ export function apply(ctx, rawConfig) {
               .join('\n'),
           }
         })
+      } catch (error) {
+        return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
+  // ---- draft_prompt：用户原话（不是要点）-------------------------------
+  //
+  // 板里 `design.requirements.source.user` 记的是**模型转述的要点**，每条截到 200 字。
+  // 那和原话是两回事：转述会漏掉理由（「别超过 200W，去年那台烧过」只剩「200W」），
+  // 而且换个会话之后，新任看到的是上一任模型的摘要——同一句话越传越少。
+  //
+  // 这个工具读的是 `board.prompts`：那一份由**程序自己**从会话日志抄进来
+  // （见 prompts.js / syncPrompts），模型碰不到写入面。
+  //
+  // 只读。它不改板——原话是用户说的，不该由模型编、改、删。
+  ctx.tools.register({
+    name: 'draft_prompt',
+    description: [
+      '看用户在这块板上**原话怎么说的**（不是要点、不是摘要）。',
+      '',
+      '为什么要看原话：`design.requirements.source.user` 里是转述过的要点，',
+      '丢掉的往往正是理由——「电机别超过 200W，去年那台烧过」，要点里只剩「200W」。',
+      '而理由是后面所有取舍的依据。',
+      '',
+      '这份东西是**程序从会话日志抄的，不经手模型**：每次调工具时自动追加，',
+      '只收用户本人打的字（插件塞进来的环境说明、录屏转写一律不收）。',
+      '所以它是能信的——也是「换个会话说接着做」时唯一不会走样的那一份。',
+      '',
+      '拿不准用户当初到底要什么、或者一条要求找不到依据时，先看这里再动手。',
+      // 把上限说出来，模型才知道「一条只有这么多字」是存的限制还是用户就说这么点。
+      `超长的一条会截到 ${PROMPT_MAX_CHARS} 字，但会标出原话多长。`,
+    ].join('\n'),
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        from: { type: 'number', description: '从最近往前跳过几条（翻页用），默认 0。' },
+        limit: { type: 'number', description: '看几条，默认 10。' },
+        id: { type: 'string', description: '只看某一条（比如 "seq-42"）。给了它就忽略 from/limit。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          count: { type: 'number' },
+          prompts: { type: 'array', items: { type: 'object' } },
+          text: { type: 'string' },
+          error: { type: 'object' },
+        },
+      },
+      render(args, value) {
+        return [{ type: 'text', text: String((value && value.text) || '') }]
+      },
+    },
+    isConcurrencySafe: () => true,
+    timeoutMs: 15000,
+    async execute(args, exec) {
+      try {
+        const target = await boardOf(exec)
+        const board = await readBoard(target.dir)
+        if (!board) {
+          return {
+            ok: true,
+            count: 0,
+            prompts: [],
+            text: '这块板还是空的。用户说过的话会在第一次调 draft 之后开始记。',
+          }
+        }
+        const list = Array.isArray(board.prompts) ? board.prompts : []
+        const wanted = args && typeof args.id === 'string' ? args.id.trim() : ''
+        if (wanted) {
+          const one = list.find((item) => item && item.id === wanted)
+          if (!one) {
+            return {
+              ok: false,
+              count: list.length,
+              prompts: [],
+              error: { code: 'DRAFT_PROMPT', message: `没有 id="${wanted}" 这一条。现有：${list.slice(-8).map((item) => item.id).join('、') || '（一条都没有）'}` },
+              text: `没有 id="${wanted}" 这一条。现有 ${list.length} 条。`,
+            }
+          }
+          return { ok: true, count: 1, prompts: [one], text: promptsText([one], {}) }
+        }
+        const text = promptsText(list, { from: args && args.from, limit: args && args.limit })
+        return {
+          ok: true,
+          count: list.length,
+          prompts: list,
+          text,
+        }
       } catch (error) {
         return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
       }

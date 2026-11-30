@@ -15,6 +15,7 @@ const here = path.dirname(fileURLToPath(import.meta.url))
 const corePath = path.join(here, 'core.js')
 const codecPath = path.join(here, 'meshcodec.js')
 const designPath = path.join(here, 'design.js')
+const promptsPath = path.join(here, 'prompts.js')
 const clientPath = path.join(here, 'client.js')
 const workerPath = path.join(here, 'worker.js')
 
@@ -64,12 +65,19 @@ function buildClient(core) {
   // 但 design.js 里的顶层 `const`（DESIGN_SCHEMA / DELIVERY_LEVELS…）不会——
   // 顺序必须排在 core 前面，和 codec 同一个理由。
   const design = plain(readFileSync(designPath, 'utf8'))
+  // prompts.js 同理，也必须排在 core **之前**：core 的 `normalize()` 会调
+  // `mergePrompts()` 保留板上的 `prompts` 区，而它里面的 `PROMPT_MAX_COUNT`
+  // 是顶层 const。不注入的话，浏览器侧 `normalize()` 会在同一处抛
+  // `mergePrompts is not defined`，而 node 侧全绿——和 design.js 那次一模一样的坑。
+  const prompts = plain(readFileSync(promptsPath, 'utf8'))
   return (
     client.slice(0, start + START.length)
     + '\n'
     + indent(codec, '    ')
     + '\n'
     + indent(design, '    ')
+    + '\n'
+    + indent(prompts, '    ')
     + '\n'
     + indent(plain(core), '    ')
     + '\n'
@@ -258,6 +266,7 @@ function buildWorker(core) {
 'use strict'
 ${plain(readFileSync(codecPath, 'utf8'))}
 ${plain(readFileSync(designPath, 'utf8'))}
+${plain(readFileSync(promptsPath, 'utf8'))}
 ${plain(core)}
 
 ${WORKER_ENTRY}`

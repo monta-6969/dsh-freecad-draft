@@ -16,6 +16,7 @@
 import { sniffMeshFormat, decodeStl, decodeObj } from './meshcodec.js'
 import { decodeGlb, decode3mf, decodePly } from './meshcodec.js'
 import { mergeDesign, normalizeDesign, emptyDesign } from './design.js'
+import { mergePrompts } from './prompts.js'
 
 /**
  * 草稿板的几何内核：归一化 → 网格 → 特征边 → 正交投影 → 可绘制列表。
@@ -2700,6 +2701,19 @@ export function normalize(input, options) {
     // 这里不收 normalize 的 warnings——design 的告警在工具层单列，
     // 混进纯几何告警里会让人以为「形状算错了」。
     design: designResult.design,
+    // 用户原话：**从会话日志抄进来的，不经手模型**（见 prompts.js）。
+    //
+    // 放在板顶层而不是 design 里面，有两个具体理由：
+    //   1. 它要跟着 `.draftboard` 出门，而交付文件的投影是「板上有的区默认转发」
+    //      （R11 改的）。放顶层就自动带出去了，不用再教一遍那个函数。
+    //   2. 它不是模型能编的东西。放进 design 就等于放进了模型的写入面，
+    //      而这一份的全部意义是「模型没碰过」。
+    //
+    // 老板没有这个区：`mergePrompts` 收到空就是空，不凭空造一行。
+    ...(() => {
+      const merged = mergePrompts(input.prompts, [])
+      return merged.prompts.length ? { prompts: merged.prompts } : {}
+    })(),
     warnings,
   }
 
