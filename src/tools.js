@@ -38,7 +38,7 @@ import {
   writeDraftFile,
   writeRender,
 } from './host.js'
-import { GAZE_ABSENT, gazeOf, gazeText, readGazeSync } from './gaze.js'
+import { GAZE_ABSENT, GAZE_SILENT, gazeOf, gazeText, readGazeSync } from './gaze.js'
 import {
   applyEdits,
   decodeMeshFile,
@@ -991,12 +991,14 @@ export function apply(ctx, rawConfig) {
       // 而且它是插件自己的补充，不该挡在 DSH 自家的运行事实前面。
       order: 220,
       text: (context) => {
-        let record
-        try {
-          record = readGazeSync(root)
-        } catch {
-          return null
-        }
+        // `readGazeSync` 自己吞掉所有异常（文件不在、半截 JSON、权限），
+        // 所以这里**不需要** try/catch。
+        //
+        // 一开始这里写了一个 `catch { return null }`：它永远走不到（变异测试
+        // 把 return 改回 null 时一条都没红，就是这么发现的），而且它让这段代码
+        // 看着「已经防住了 null」——真正的风险在下面那两处，不在这一处。
+        // 不可达的防御会误导人，删掉。
+        const record = readGazeSync(root)
         let myKey = ''
         try {
           const agent = context && context.agent
@@ -1028,8 +1030,12 @@ export function apply(ctx, rawConfig) {
         // 拿不到会话身份时 myKey 是空串，gazeText 会走「另一块板」那一支——
         // 但那时它说的是「不是这一块」，而其实**我们不知道**是哪一块。
         const state = gazeOf(record, myKey)
-        if (state === GAZE_ABSENT) return null
-        return gazeText(state, { myKey, unknownSelf: !myKey })
+        if (state === GAZE_ABSENT) return GAZE_SILENT
+        // `gazeText` 对「这一轮不必说话」也返回 null，同样要换成空串——
+        // 它是纯函数、又要给别处用，返回值用 null 表达「没有」是最自然的；
+        // 但**这一跳**必须吐字符串，转换放在这里，一处。
+        const said = gazeText(state, { myKey, unknownSelf: !myKey })
+        return said === null || said === undefined ? GAZE_SILENT : String(said)
       },
     })
   }, 'freecad-draft: gaze context')

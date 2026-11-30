@@ -255,6 +255,31 @@ export async function writeGaze(root, gaze) {
 export const GAZE_ABSENT = Symbol('gaze-absent')
 
 /**
+ * 「这一轮不必说话」在**提示词那一跳**该返回的东西：空字符串。
+ *
+ * 为什么不是 `null`——这是线上事故，不是洁癖：
+ *
+ * DSH 的 `renderContextSections` 长这样（app.asar 里就这几行）：
+ *
+ *     assembly.contexts.map((context) => ({
+ *       name: context.name,
+ *       text: context.interpolate === false
+ *         ? context.text
+ *         : interpolate(context, assembly.variables, 'context'),
+ *     })).filter((section) => section.text.length > 0)
+ *
+ * 里面**没有 null 检查**：`interpolate` 第一句就是 `text.indexOf('{{')`，
+ * 后面还有 `section.text.length`。任何一个 context 的 text 返回 `null`，
+ * 整个组装就抛 `Cannot read properties of null (reading 'indexOf')`。
+ *
+ * 实测后果：整个会话**每发一条消息就报错一次**，turn 15ms 内结束，
+ * 一个字都发不出去；而设置里一切正常、板也画得出来。
+ * 空字符串就不一样：`interpolate('')` 正常返回 `''`，
+ * `filter(length > 0)` 把它筛掉——**效果和「不说话」一模一样**。
+ */
+export const GAZE_SILENT = ''
+
+/**
  * 一份 gaze 记录 → 这一轮该跟模型说的话；`null` 表示**这一轮不必说话**。
  *
  * 返回 `null` 的两种情况要分清（判定在 `gazeState` 里做）：

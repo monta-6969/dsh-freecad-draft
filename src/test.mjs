@@ -12855,7 +12855,12 @@ test('视线要真的进到每一轮：真实 apply + 真实组装，三态一�
     const me = { agent: { id: 'sess-me' } }
 
     // ① 从来没上报过：不许说话（说了就是在编）
-    assert.equal(entry.text(me), null, '从没上报过却说了话')
+    //
+    // 断言的是**空串**不是 null：null 会让 DSH 的组装当场抛
+    // `Cannot read properties of null (reading 'indexOf')`，那是线上事故
+    // （用户发消息直接「本轮运行失败」）。空串会被 `filter(length > 0)` 筛掉，
+    // 效果一样，而且安全。
+    assert.equal(entry.text(me), '', '从没上报过却说了话')
 
     // ② 在看别的对话的板：必须说清「不是这一块」
     assert.equal((await post({ board: 'sess-other', sessionId: 'sess-other', rev: 85 })).status, 200)
@@ -12877,7 +12882,7 @@ test('视线要真的进到每一轮：真实 apply + 真实组装，三态一�
     const stored = JSON.parse(readFileSync(file, 'utf8'))
     stored.atMs = Date.now() - 10 * 60 * 1000
     writeFileSync(file, JSON.stringify(stored), 'utf8')
-    assert.equal(entry.text(me), null, '十分钟前的上报还在当现状说')
+    assert.equal(entry.text(me), '', '十分钟前的上报还在当现状说')
 
     // ⑤ 形状不对的上报必须被拒，而且不许把上一条冲掉
     await post({ board: 'sess-me', sessionId: 'sess-me', rev: 3 })
@@ -12887,7 +12892,7 @@ test('视线要真的进到每一轮：真实 apply + 真实组装，三态一�
 
     // ⑥ 面板关了：不说话
     await post({ closed: true })
-    assert.equal(entry.text(me), null, '页面关了还在说话')
+    assert.equal(entry.text(me), '', '页面关了还在说话')
 
     // ⑦ 提示词里不许混进别的会话的身份
     await post({ board: 'sess-me', sessionId: 'sess-me', rev: 5 })
@@ -13039,4 +13044,133 @@ test('面板的门闩：标签页里算「在用户面前」，浮窗关着也�
   assert.ok(closeBlock.length > 0, '找不到 sayClosed（关闭上报那段改名了？）')
   assert.doesNotMatch(closeBlock, /ui\.open/, '关闭上报还在看浮窗开关（标签页模式下会漏报）')
   assert.match(closeBlock, /gazeStore\.last/, '关闭上报没看「到底上报过没有」')
+})
+
+// ---- 提示词那一跳不许返回 null：DSH 组装时会当场抛 --------------------------
+//
+// 这是一次**线上事故**，不是洁癖：用户发消息直接「本轮运行失败
+// Cannot read properties of null (reading 'indexOf')」，turn 15ms 内结束，
+// 一个字都发不出去。而设置正常、板画得出来、界面看不出任何毛病。
+//
+// 根因：`systemPrompt.context()` 的 text 返回了 `null` 表示「这一轮不说话」。
+// 这个约定是我自己定的，DSH 并不支持——它的组装函数**没有 null 检查**：
+//
+//     assembly.contexts.map((context) => ({
+//       text: context.interpolate === false ? context.text
+//         : interpolate(context, assembly.variables, 'context'),
+//     })).filter((section) => section.text.length > 0)
+//
+// `interpolate` 第一句就是 `text.indexOf('{{')`。null 进得去，抛在那一行。
+//
+// 所以这里**照抄 DSH 那段组装逻辑**，把 text 的返回值喂进去。
+// 注意是抄它的行为，不是抄它的源码：只要它仍然无条件读 .indexOf / .length，
+// 这条测试就守得住；哪天 DSH 改成容忍 null，这条会红——那也是该知道的事。
+test('提示词那一跳不许返回 null：照 DSH 的组装走一遍不许抛', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'r13-null-'))
+  const before = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    const contexts = []
+    const ctx = {
+      get(name) {
+        if (name === 'systemPrompt') {
+          return {
+            context(entry) {
+              contexts.push(entry)
+              return () => {}
+            },
+          }
+        }
+        if (name === 'workingDirectory') return { get: () => home, ensure: async () => home }
+        return undefined
+      },
+      effect(fn) {
+        const out = typeof fn === 'function' ? fn() : undefined
+        return () => {
+          if (typeof out === 'function') out()
+        }
+      },
+      webServer: { register: () => () => {} },
+      tools: { register: () => () => {} },
+      attachments: { saveImage: async () => ({ path: '' }) },
+    }
+    for (const mod of ['./index.js', './tools.js']) {
+      const half = await import(mod)
+      half.apply(ctx, {})
+    }
+    const entry = contexts.find((item) => item.name === 'freecad-draft:gaze')
+    assert.ok(entry, 'gaze 的 context 没注册上')
+
+    /** DSH 的组装：无条件读 text，第一句就是 indexOf。返回空串才算「不说话」。 */
+    const assembleLikeDsh = (assembly) => {
+      const interpolate = (input) => {
+        // DSH 里 `text` 允许是函数：它先 `entry.text(context)` 求值，
+        // 再把**结果**交给 interpolate。这里照抄这一步，
+        // 不然测的是「传了个函数进去会不会崩」，不是「返回 null 会不会崩」。
+        const text = typeof input.text === 'function' ? input.text({}) : input.text
+        let result = ''
+        let last = 0
+        // 这一行是崩溃发生的地方：null.indexOf
+        for (let open = text.indexOf('{{'); open >= 0; open = text.indexOf('{{', last)) {
+          result += text.slice(last, open)
+          last = open
+          break
+        }
+        return result + text.slice(last)
+      }
+      return assembly.contexts
+        .map((context) => ({
+          name: context.name,
+          text: context.interpolate === false ? context.text : interpolate(context),
+        }))
+        // 这一行是第二个崩溃点：null.length
+        .filter((section) => section.text.length > 0)
+    }
+
+    // 三种「这一轮不该说话」的情形，全都要能平安组装过去：
+    // ① 从来没上报过（GAZE_ABSENT）
+    // ② gaze.json 写的是「面板关了」
+    // ③ 上报太旧
+    const me = { agent: { id: 'sess-null' } }
+
+    const one = entry.text(me)
+    assert.equal(typeof one, 'string', `从没上报过时返回了 ${one === null ? 'null' : typeof one}，DSH 会抛`)
+    assert.equal(one, '', '「不说话」必须是空字符串，不能是别的')
+    assert.equal(typeof assembleLikeDsh({ contexts: [entry] }), 'object')
+    assert.equal(assembleLikeDsh({ contexts: [entry] }).length, 0, '空串没被 filter 筛掉')
+
+    // ② 真的在看：要能组装出内容
+    //
+    // 注意写到 `<home>/draft/` 底下，不是 `<home>`：`resolveBoardDir` 会在
+    // `DSH_HOME` 后面追加 `draft`，板目录和 gaze.json 都在那一层。
+    // 写到上一层的话读不到，而症状是「在看板却不说话」——看着像功能的 bug。
+    const { writeGaze, normalizeGaze } = await import('./gaze.js')
+    await writeGaze(path.join(home, 'draft'), normalizeGaze({ board: 'sess-null', rev: 9 }, { now: Date.now() }))
+    const two = entry.text(me)
+    assert.equal(typeof two, 'string')
+    assert.ok(two.length > 0, '在看板的时候却不说话')
+    const assembled = assembleLikeDsh({ contexts: [entry] })
+    assert.equal(assembled.length, 1, '该说话的那一轮被筛掉了')
+    // 这条测的是「不许返回 null」，不是「身份算得对不对」，所以只断言它真的说到
+    // 了那块板。这个 MinimalHost 里没有 `subagents` 服务，`myKey` 算不出来，
+    // 于是走「没法确认是不是你这块」那一支——那也是对的（两个方向都不许猜）。
+    assert.match(assembled[0].text, /sess-null/)
+
+    // ③ 太旧
+    const stale = normalizeGaze({ board: 'sess-null', rev: 9 }, { now: Date.now() - 10 * 60 * 1000 })
+    await writeGaze(path.join(home, 'draft'), stale)
+    const three = entry.text(me)
+    assert.equal(typeof three, 'string', '过期状态返回了非字符串')
+    // 「不说话」必须是**空串**，不能是空格之类「看着没有、其实有一行」的东西：
+    // DSH 用的是 `filter((section) => section.text.length > 0)`，一个空格的长度是 1，
+    // 筛不掉，于是每轮系统提示词里凭空多一段空白。
+    // 这个断言一开始没写，变异测试把空串换成空格时一条都没红。
+    assert.equal(three, '', `过期状态该完全不说话，实际内容：${JSON.stringify(three)}`)
+    assert.equal(assembleLikeDsh({ contexts: [entry] }).length, 0, '不该说话的那一轮冒出内容了')
+    assert.doesNotThrow(() => assembleLikeDsh({ contexts: [entry] }))
+  } finally {
+    if (before === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = before
+    rmSync(home, { recursive: true, force: true })
+  }
 })
