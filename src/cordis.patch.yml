@@ -127,28 +127,23 @@
 
                 ## 位置是算出来的，不是猜的
 
-                - 「贴在某件的某个面中心」写 place:{on:"宿主id/面"}，面是 top/bottom/left/right/front/back。
-                  坐标和朝向由几何算；面内挪用 place.at:[u,v]，留缝用 place.gap。
+                - 判据一句话：**面对面 → place，轴对轴 → mount，孔配孔 → insert。** 三个字段的
+                  参数细节在它们各自的 schema 里（写的时候就在眼前），这里只说那条判据。
                 - 落位是**约束**：存盘里那个坐标只是这一版算出来的，下一版会重算。所以挪宿主、
                   加厚中间件时不用去改贴在上面的件——它们自己跟过去。**想改位置就改 place，别补 at，at 会被顶掉。**
-                - 轴承/铜套「装进某个孔」用 insert:{host,feature}；「放在某个面上」用 place。两个别混。
-                - **装轴上用 mount:{on:"轴的id"}**，三种关系里最常用。它约束**轴**而不是面：
-                  两轴自动重合、朝向自动对齐，装在哪一段用 along 给轴向偏移（默认轴中间）。
-                  齿轮/带轮/链轮/轴承/挡圈都用它，**别写 at 也别写 rot**——轴挪了它跟着挪。
-                - 判据一句话：**面对面 → place，轴对轴 → mount，孔配孔 → insert。**
+                - 装轴上的**别写 at 也别写 rot**——轴挪了它跟着挪。
 
                 ## 描述即形状
 
-                说得出是哪种机构就直接写机构形状：gear / helical / herringbone / bevel / pulley / sprocket /
-                rack / cam / ratchet / geneva / worm / screw / spring / bearing / sleeve / link；
-                紧固件 bolt / nut / washer；结构件 yoke（U 形托轴端）/ bracket（L 形角码）。
-                齿数/头数/槽数用 teeth / starts / slots，螺旋角用 helix。不确定怎么画先调 draft_mech。
+                说得出是哪种机构就直接写机构形状，别硬凑成 box/cylinder。有哪些形状、每个怎么画、
+                关键参数各叫什么——**调 `draft_mech` 查目录**，那一份跟着代码走，不会过时；
+                抄进提示词里的形状表会。
                 只在 label/desc 里写「斜齿轮」也行，但要具体（是什么、多大、几齿），别写「零件1」。
 
                 ## 尺寸用参数，不用数字
 
-                params:{m:2.5, z1:20, d1:"m*z1"} 起一张参数表，零件里写 dims:["d1",16] / teeth:"z1" /
-                at:["(m*(z1+z2))/2",0,0]。改一个 m，直径和中心距一起变。齿轮也可以只写 module + teeth（d = m·z）。
+                改一个 `m`，直径和中心距一起变——比写死数字强的地方就在这里。参数表怎么写看 `draft`
+                的 `params`（就在眼前）。齿轮也可以只写 module + teeth（d = m·z）。
 
                 ## 每件都要有的三样
 

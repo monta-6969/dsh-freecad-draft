@@ -10,7 +10,6 @@ import { applyEdits, planView, compileBoard, compileMechs, linkReport, normalize
 import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText, boardPaths, scheduleOf } from './host.js'
 import { boardToStep, boardToStepDetailed, boardToStl, exportBoard, tessellatePart, triangulateFace, volumeOfTriangles } from './export.js'
 import { brepProbe, brepSolid } from './brep.js'
-import { assess, assessText, stageOf, STAGES } from './assess.js'
 import { firstBreak, probeMotion, measureText } from './measure.js'
 import * as envelope from './envelope.js'
 import { completionOf, nextStep, nextStepText } from './workflow.js'
@@ -3816,6 +3815,83 @@ test('未建模件：显式声明 placeholder:true 也认（名字起得正经�
   assert.equal(skipped.counts.clash, 0, '显式声明为占位的两件不该判穿模')
 })
 
+test('提示词分层：指向按需查的工具，而且那些工具真的覆盖得住', async () => {
+  // 上一版预算 6236/6300，余量只有 64 字，R6/R7 各顶爆过一次，
+  // 每次都靠压缩同义句硬撑——那不是分层，那是节食。
+  //
+  // 分层的判据只有一条：**这段是不是每轮都要读**。
+  // 不每轮读、又能查到的，就该挪出去。挪到哪？挪到**跟着代码走的那个入口**：
+  //   形状库  → `draft_mech`（24 种机构的画法/参数/传动比，由代码生成）
+  //   字段细节 → 工具自己的 schema（写的时候就在眼前，比提示词更近）
+  // 提示词只留判据和指路。
+  //
+  // 反面教材是这次删掉的那张形状表（gear/helical/…/bracket 一整串）。
+  // 它抄进提示词的那天是对的，之后每加一种形状就要记得改两处——
+  // **手抄的目录一定会过时，而按需查的那份不会。**
+  const yaml = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'cordis.patch.yml'), 'utf8')
+  const lines = yaml.split(/\r?\n/)
+  const start = lines.findIndex((line) => line.includes('prefix: |-'))
+  const indentOf = (line) => /^(\s*)/.exec(line)[1].length
+  const base = indentOf(lines[start])
+  const body = []
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (!line.trim()) { body.push(''); continue }
+    if (indentOf(line) <= base) break
+    body.push(line)
+  }
+  const persona = body.join('\n').trim()
+
+  // ① 指向 draft_mech，而且说清了「为什么去那里查」而不是只报个名字。
+  assert.match(persona, /draft_mech/, '提示词没把「查形状库」指到 draft_mech')
+  assert.match(persona, /查目录|查/, '要说明是去查，不是去调一次就算完')
+
+  // ② 指向的工具必须真的存在。指一个不存在的工具，比不指更坏：
+  //    模型会去调它，调不到，然后开始猜。
+  assert.ok(tools.get('draft_mech'), '提示词指向 draft_mech，但它没注册')
+
+  // ②b 而且提示词里**不许再自己抄一份形状清单**。
+  //
+  // 这一条是变异测试逼出来的：原来只断言「提到了 draft_mech」，
+  // 于是「既指向 draft_mech，又手抄一张形状表」照样通过——那正是要防的东西。
+  // 手抄的目录一定会过时（新增一种形状要记得改两处），按需查的那份不会。
+  const SHAPE_NAMES = ['gear', 'helical', 'herringbone', 'bevel', 'pulley', 'sprocket',
+    'rack', 'cam', 'ratchet', 'geneva', 'worm', 'bearing', 'sleeve', 'yoke', 'bracket']
+  const listed = SHAPE_NAMES.filter((name) => persona.includes(name))
+  assert.ok(listed.length <= 2, `提示词又在手抄形状表了（${listed.join(' ')}）——那份该由 draft_mech 提供`)
+
+  // ③ 而且它必须真的覆盖得住「有哪些形状、每个怎么画、关键参数叫什么」。
+  //    只断言「提示词提到了它」是不够的——那个工具可能只返回一句「暂无」。
+  const mech = await tools.get('draft_mech').execute({}, exec)
+  assert.equal(mech.ok, true, `draft_mech 调不通：${mech.error ? mech.error.message : ''}`)
+  const catalog = String(mech.text || '')
+  const wanted = ['gear', 'helical', 'bevel', 'pulley', 'sprocket', 'rack', 'cam',
+    'ratchet', 'geneva', 'worm', 'screw', 'spring', 'bearing', 'sleeve', 'link',
+    'bolt', 'nut', 'washer', 'yoke', 'bracket']
+  const missing = wanted.filter((word) => !catalog.includes(word))
+  assert.deepEqual(missing, [], `这些形状提示词已经不再列了，目录里必须查得到：${missing.join(' ')}`)
+  // 每一条都得说「怎么画」，否则查到的只是名词表。
+  assert.ok(catalog.length > 2000, `目录太短（${catalog.length} 字），不像逐条讲了画法`)
+})
+
+test('提示词分层：删掉的字段细节在 schema 里查得到（不是净删减）', () => {
+  // 和上一条同一件事的另一半。压缩过程中删掉的两段（place/mount/insert 的展开、
+  // params 的写法）都不该凭空消失——它们必须**已经在 schema 里**，否则就是净损失。
+  //
+  // 这一条防的是「以分层为名，行删减之实」：把话删了，但没挪到任何地方。
+  const part = draft.parameters.properties.parts.items.properties
+  // place：面、面内挪用
+  assert.match(JSON.stringify(part.place), /top\/bottom\/left\/right/, 'schema 里没有「面」有哪几个')
+  assert.match(JSON.stringify(part.place), /沿宿主面内挪/, 'schema 里没有面内挪用')
+  // mount：轴向偏移、跟不跟转
+  assert.match(JSON.stringify(part.mount), /along/, 'schema 里没有 along（装在哪一段）')
+  assert.match(JSON.stringify(part.mount), /spin/, 'schema 里没有 spin（空套还是跟着转）')
+  // insert：宿主 + 孔
+  assert.match(JSON.stringify(part.insert), /feature/, 'schema 里没有 feature（哪个孔）')
+  // params：算式引用
+  assert.match(JSON.stringify(draft.parameters.properties.params), /算式|m\*z1/, 'schema 里没写「零件里能写算式」')
+})
+
 test('draft 的 schema 暴露落位、参数表与螺孔', () => {
   const root = draft.parameters.properties
   assert.ok(root.params, '参数表')
@@ -7286,404 +7362,6 @@ test('BREP：绕向修完之后法向必须整体朝外（体积为正）', () =
 })
 }
 
-{
-function board(input) {
-  const result = normalize(input)
-  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.error))
-  return result.board
-}
-function stageKey(input) {
-  return assess(board(input)).stage.key
-}
-
-test('自评：七步定义齐全，顺序稳定', () => {
-  assert.equal(STAGES.length, 7)
-  assert.deepEqual(
-    STAGES.map((stage) => stage.key),
-    ['shape', 'place', 'connect', 'refine', 'strict', 'realize', 'verify'],
-  )
-  for (const stage of STAGES) {
-    assert.ok(stage.label && stage.ask, `${stage.key} 缺 label 或 ask`)
-  }
-})
-
-test('自评：两件静态件停在「设想构型」', () => {
-  const key = stageKey({
-    parts: [
-      { id: 'a', shape: 'box', dims: [10, 10, 10] },
-      { id: 'b', shape: 'box', dims: [10, 10, 10] },
-    ],
-  })
-  assert.equal(key, 'shape')
-})
-
-test('自评：有回转件却没有传动副 → 连接检查', () => {
-  // 这是回归：早先先判「件数 < 3」，于是两个齿轮的板子被报成「先把东西摆出来」，
-  // 而它真正的问题是那对齿轮没接上。
-  const key = stageKey({
-    parts: [
-      { id: 'g1', shape: 'gear', dims: [40, 10], teeth: 20 },
-      { id: 'g2', shape: 'gear', dims: [40, 10], teeth: 20, at: [40, 0, 0] },
-    ],
-  })
-  assert.equal(key, 'connect')
-})
-
-test('自评：传动副画了但没写 spin → 仍然停在连接检查', () => {
-  // 回归：链画好了、动力源没写，转速一个都推不出来。补再多内孔板子照样不转，
-  // 所以这一条必须排在「细化」前面。
-  const key = stageKey({
-    parts: [
-      { id: 'g1', shape: 'gear', dims: [40, 10], teeth: 20 },
-      { id: 'g2', shape: 'gear', dims: [40, 10], teeth: 20, at: [40, 0, 0] },
-    ],
-    links: [{ a: 'g1', b: 'g2', kind: 'mesh' }],
-  })
-  assert.equal(key, 'connect')
-})
-
-test('自评：下一步要指名道姓给出可执行动作', () => {
-  const value = assess(board({
-    parts: [
-      { id: 'g1', shape: 'gear', dims: [40, 10], teeth: 20 },
-      { id: 'g2', shape: 'gear', dims: [40, 10], teeth: 20, at: [40, 0, 0] },
-    ],
-    links: [{ a: 'g1', b: 'g2', kind: 'mesh' }],
-  }))
-  // 不能只说「去接传动链」，要说出是哪一件、写什么
-  assert.match(value.next, /g1/, `下一步没点名：${value.next}`)
-  assert.match(value.next, /spin/, `下一步没说要写 spin：${value.next}`)
-})
-
-test('自评：缺内孔时下一步指向具体零件和孔径', () => {
-  // 注意别把底板摆在会撞的位置上——那会先报穿模，自评就正确地跳去「严格检查」了。
-  // 轴和轮子必须真的同轴套在一起，检查器才会报「缺内孔」；
-  // 各摆各的（默认位置）在几何上根本不重叠，报出来才是不对的。
-  const value = assess(board({
-    parts: [
-      { id: 'shaft', shape: 'cylinder', dims: [20, 100], at: [0, 0, 0] },
-      { id: 'wheel', shape: 'gear', dims: [80, 12], teeth: 20, at: [0, 0, 0] },
-    ],
-  }))
-  assert.equal(value.stage.key, 'refine', `应当进「分步细化」，实际 ${value.stage.key}：${value.next}`)
-  const text = value.next + value.reasons.join(' ')
-  assert.match(text, /内孔/, `没说到内孔：${text}`)
-  assert.match(text, /wheel/, `没点名是哪一件：${text}`)
-})
-
-test('自评：文字版有进度条和下一步两行', () => {
-  const text = assessText(assess(board({
-    parts: [
-      { id: 'g1', shape: 'gear', dims: [40, 10], teeth: 20 },
-      { id: 'g2', shape: 'gear', dims: [40, 10], teeth: 20, at: [40, 0, 0] },
-    ],
-  })))
-  const lines = text.split('\n')
-  assert.equal(lines.length, 2)
-  assert.match(lines[0], /进度：/)
-  assert.match(lines[0], /[■□]{7}/)
-  assert.match(lines[1], /下一步：/)
-})
-
-test('自评：严格检查这一步先教「一句话声明掉一族」，再点名剩下的真干涉', () => {
-  // 真板子上 121 处 error 里 32 处是 9 族重复的焊接搭接。以前「下一步」只报最深的那一条，
-  // 模型就一处一处地写，写了 16 条 links 还没碰到剩下的真干涉。
-  const arms = {
-    parts: [
-      { id: 'a1', label: '上内支臂', shape: 'box', dims: [40, 40, 60], at: [0, 0, 40] },
-      { id: 'a2', label: '下内支臂', shape: 'box', dims: [40, 40, 60], at: [0, 200, 40] },
-      { id: 'a3', label: '前内支臂', shape: 'box', dims: [40, 40, 60], at: [0, 400, 40] },
-      { id: 'a4', label: '后内支臂', shape: 'box', dims: [40, 40, 60], at: [0, 600, 40] },
-      { id: 'g1', label: '前门架 上梁', shape: 'box', dims: [40, 40, 40], at: [0, 0, 60] },
-      { id: 'g2', label: '前门架 下梁', shape: 'box', dims: [40, 40, 40], at: [0, 200, 60] },
-      { id: 'g3', label: '前门架 前撑', shape: 'box', dims: [40, 40, 40], at: [0, 400, 60] },
-      { id: 'g4', label: '前门架 后撑', shape: 'box', dims: [40, 40, 40], at: [0, 600, 60] },
-      // 真干涉：刀轮撞进梁里——这不是焊在一起，声明不掉。
-      // 只放一个刀轮：两个回转件会先把板子拉去「连接检查」。
-      { id: 'w1', label: '上刀轮', shape: 'gear', dims: [60, 16], teeth: 24, at: [0, 0, 60], rot: [90, 0, 0] },
-      // 两块贴着的板：算配合，让这块板不至于停在「摆放约束」
-      { id: 'p1', label: '底板', shape: 'plate', dims: [400, 100, 10], at: [500, 0, 0] },
-      { id: 'p2', label: '压板', shape: 'plate', dims: [400, 100, 10], at: [500, 0, 6] },
-    ],
-    links: [],
-  }
-  const value = assess(board(arms))
-  assert.equal(value.stage.key, 'strict', `应当进「严格检查」，实际 ${value.stage.key}`)
-  assert.match(value.next, /先把 1 族重复的搭接一句话声明掉（共 4 处）/, value.next)
-  assert.match(value.next, /"a":"\*内支臂","b":"前门架\*","kind":"weld"/, `下一步没给出可照抄的 batch：${value.next}`)
-  // 「剩下的」必须是真剩的：被建议盖住的「支臂 × 门架」四对不该再被点名
-  //（刀轮撞支臂是另一回事，那是真干涉，该点名）
-  const rest = value.next.split('剩下的逐条修：')[1] || ''
-  assert.match(rest, /刀轮/, `剩下的那条该是刀轮撞东西：${rest}`)
-  assert.doesNotMatch(rest, /门架/, `被建议盖住的支臂×门架又被点名了：${rest}`)
-  // 照做之后：没有族可声明了，下一步就该是刀轮那一条
-  const suggestion = inspectBoard(board(arms)).families.find((family) => family.suggest).suggest
-  const after = assess(board({ ...arms, links: [{ ...suggestion }] }))
-  assert.equal(after.stage.key, 'strict')
-  assert.doesNotMatch(after.next, /一句话声明/, `声明完还在教人声明：${after.next}`)
-  assert.match(after.next, /刀轮/, after.next)
-})
-
-test('自评：headline 和下一步必须说同一件事', () => {
-  // 回归：headline 以前是 `${parts.length} 件，暂时没有可评的东西`。
-  // 于是输出长这样：
-  //   进度：■■■■■■□ 现实化（6/7）· 1 件，暂时没有可评的东西
-  //   下一步：1 个螺丝孔还没装螺钉：plate/f0(M6)……
-  // 同一段文字里，第一句说没什么可评的，第二句把动作说得清清楚楚。
-  //
-  // 这里的判据是**一致性**，不是「headline 该说什么」：
-  // 进度条说走到第几步，第一句就该说那一步的事，第二句才是那一步的动作。
-  //
-  // 注意别用「有 clash 就把 stage 提前到严格检查」来凑这个通顺——
-  // 试过，结果是真板子上 48 处缺内孔还在、进度条却报 5/7，那是**虚报进度**。
-  // 七步是流水线，该改的是 headline 这一行，不是流水线顺序。
-  const scenarios = [
-    ['有螺孔没螺钉', board({ parts: [
-      { id: 'plate', shape: 'plate', dims: [120, 80, 10], at: [0, 0, 0],
-        features: [{ kind: 'tap', spec: 'M6', at: [0, 0] }] },
-    ] })],
-    ['轮子套轴上没内孔', board({ parts: [
-      { id: 'shaft', shape: 'cylinder', dims: [20, 200], at: [0, 0, 0], role: 'drive' },
-      { id: 'g', shape: 'gear', dims: [100, 20], teeth: 30, at: [0, 0, 0] },
-    ] })],
-    ['一件孤零零的方块', board({ parts: [{ id: 'b', shape: 'box', dims: [40, 40, 40], at: [0, 0, 0] }] })],
-    ['8 件自由漂浮', board({ parts: Array.from({ length: 8 }, (_, i) => ({ id: `p${i}`, shape: 'box', dims: [40, 40, 40], at: [i * 60, 0, 0] })) })],
-    // 缺内孔 + 真穿模：停在细化（流水线顺序），headline 就该说内孔，和下一步一致。
-    ['缺内孔同时有穿模', board({ parts: [
-      { id: 'shaft', shape: 'cylinder', dims: [20, 200], at: [0, 0, 0], role: 'drive' },
-      { id: 'g', shape: 'gear', dims: [100, 20], teeth: 30, at: [0, 0, 0] },
-      { id: 'box1', shape: 'box', dims: [40, 40, 40], at: [10, 0, 0], role: 'fix' },
-    ] })],
-  ]
-  for (const [name, value] of scenarios) {
-    const assessment = assess(value)
-    assert.doesNotMatch(
-      assessment.headline,
-      /没什么可评|没有可评/,
-      `${name}：headline 不该说「没什么可评的」——它能说的比这多`,
-    )
-    assert.ok(assessment.headline.length > 0, `${name}：headline 不该是空的`)
-    const text = assessText(assessment)
-    assert.equal(text.split('\n').length, 2)
-    assert.match(text, /下一步：.+/)
-    // 一致性：停在细化就该说内孔，停在现实化就该说螺孔，停在严格检查就该说 error。
-    if (assessment.stage.key === 'refine') {
-      assert.match(assessment.headline, /内孔/, `${name}：停在细化，headline 该说内孔：${assessment.headline}`)
-      assert.match(assessment.next, /开内孔/, `${name}：停在细化，下一步该是开内孔：${assessment.next}`)
-    }
-    if (assessment.stage.key === 'realize') {
-      assert.match(assessment.headline, /螺孔/, `${name}：停在现实化，headline 该说螺孔：${assessment.headline}`)
-      assert.match(assessment.next, /螺钉|螺栓/, `${name}：停在现实化，下一步该是装螺钉：${assessment.next}`)
-    }
-  }
-})
-
-test('自评：基准件不该被指责「还没声明装在哪」', () => {
-  // 回归：一块板子里总有**一件是地基**——底板、机架、箱体。它没有宿主，也不该有：
-  // 它是别人的宿主。以前这里一视同仁，「基板 + 两个支架」被报成
-  // 「base（基板）还没声明装在哪」，而真正漂浮的是那两个支架。
-  // 用户照着提示去给基板找宿主，找不到任何可贴的东西，只能瞎写一条——比不说更糟。
-  const value = board({
-    parts: [
-      { id: 'base', label: '基板', shape: 'plate', dims: [120, 80, 10], at: [0, 0, 0] },
-      { id: 'armA', label: '支架 A', shape: 'bracket', dims: [30, 30, 4], at: [-20, 0, 15] },
-      { id: 'armB', label: '支架 B', shape: 'bracket', dims: [30, 30, 4], at: [20, 0, 15] },
-    ],
-  })
-  const assessment = assess(value)
-  assert.equal(assessment.stage.key, 'place', '全悬空的板子该停在摆放约束')
-  assert.doesNotMatch(assessment.next, /base/, `基板是地基，不该被点名要求装在哪：${assessment.next}`)
-  assert.match(assessment.next, /armA|armB/, `该点名的是真的悬空的那件：${assessment.next}`)
-
-  // 反面：地基换成一块浮在半空的小板，它就不该被认成地基了——
-  // 判据要是「谁盖住别人」，一块悬空的薄隔板也会当选。
-  const floatingDeck = board({
-    parts: [
-      { id: 'post1', label: '立柱 1', shape: 'box', dims: [10, 10, 100], at: [-40, 0, 0] },
-      { id: 'post2', label: '立柱 2', shape: 'box', dims: [10, 10, 100], at: [40, 0, 0] },
-      { id: 'deck', label: '台面', shape: 'plate', dims: [120, 60, 4], at: [0, 0, 60] },
-    ],
-  })
-  // 台面悬在 z=60，投影盖住了两根立柱——只看「盖住几件」它会被误当成地基，
-  // 于是 deck 被排除在「没装」之外，地基反而算成了悬空的台面。
-  // 「必须在最低处」那条闸门就是为它设的：地基得在地面上，不能浮在半空。
-  //
-  // ⚠ 断言必须看 reasons 里的**基准件 id**，不能看 next 里的件名。
-  // next 报的是「第一个悬空的件」，而三件全悬空时它恒定是 post2——
-  // 地基从 post1 换成 deck，next 一个字都不变，只看 next 的测试杀不掉这个变异体。
-  assert.match(
-    assess(floatingDeck).reasons.join(' '),
-    /基准件 post1/,
-    `地基该是立柱，不是悬空的台面：${assess(floatingDeck).reasons.join(' / ')}`,
-  )
-
-  // 第二条闸门：地基得**盖住别人**。一个谁也不托的小底座不算地基——
-  // 去掉这条，far1 会因为「在最低的三件里排第一」而当上地基，
-  // 于是提示去点名 far2，把真正该先说的 base 放过。
-  const lonelyBase = board({
-    parts: [
-      { id: 'base', label: '底板', shape: 'box', dims: [20, 20, 4], at: [0, 0, 0] },
-      { id: 'far1', label: '远处的件 1', shape: 'box', dims: [20, 20, 20], at: [200, 0, 0] },
-      { id: 'far2', label: '远处的件 2', shape: 'box', dims: [20, 20, 20], at: [400, 0, 0] },
-    ],
-  })
-  assert.match(
-    assess(lonelyBase).reasons.join(' '),
-    /基准件 无/,
-    `谁也不托的小底座不是地基，这一族里根本没有地基：${assess(lonelyBase).reasons.join(' / ')}`,
-  )
-  assert.match(assess(lonelyBase).next, /base/, `没有地基时该照常点名第一件：${assess(lonelyBase).next}`)
-
-  // 第三条：都贴在最低处时，**取盖得最多的那个**。大底板盖住 3 件，
-  // 小托板只盖住 1 件，地基该是大底板。
-  const tieBreak = board({
-    parts: [
-      { id: 'bigBase', label: '大底板', shape: 'plate', dims: [200, 200, 6], at: [0, 0, 0] },
-      { id: 'smallPad', label: '小托板', shape: 'plate', dims: [30, 30, 6], at: [0, 0, 0] },
-      { id: 'a', label: '件 A', shape: 'box', dims: [10, 10, 10], at: [-60, 0, 20] },
-      { id: 'b', label: '件 B', shape: 'box', dims: [10, 10, 10], at: [0, 0, 20] },
-      { id: 'c', label: '件 C', shape: 'box', dims: [10, 10, 10], at: [60, 0, 20] },
-    ],
-  })
-  assert.match(
-    assess(tieBreak).next,
-    /smallPad/,
-    `大底板才是地基，该点名小托板：${assess(tieBreak).next}`,
-  )
-})
-
-test('自评：流水线顺序不能为了句子通顺去改', () => {
-  // 把「缺内孔」那条判据加上 `&& hardErrors === 0`，于是有 clash 时直接跳到「严格检查」。
-  // 后果是真板子上 48 处缺内孔还在、进度条却报 5/7——**虚报进度**比说错一句话糟得多。
-  // 七步是流水线：说走到第 4 步，就得是前 3 步都做完的样子。
-  const value = board({
-    parts: [
-      { id: 'shaft', shape: 'cylinder', dims: [20, 200], at: [0, 0, 0], role: 'drive' },
-      { id: 'g', shape: 'gear', dims: [100, 20], teeth: 30, at: [0, 0, 0] }, // 缺内孔
-      { id: 'box1', shape: 'box', dims: [40, 40, 40], at: [10, 0, 0], role: 'fix' }, // 真穿模
-    ],
-  })
-  const assessment = assess(value)
-  // 有缺内孔就停在第 4 步，不因为有 clash 就跳到第 5 步。
-  assert.equal(
-    assessment.stage.key,
-    'refine',
-    `缺内孔还在就该停在细化（第 4 步），不能跳过它去报严格检查：${assessment.stage.key}`,
-  )
-  assert.equal(assessment.stageIndex, 3, `stageIndex 该是 3，实际 ${assessment.stageIndex}`)
-
-  // 只有缺内孔、没有 clash 时同样是细化 —— 两种情况的 stage 相同，差别在 headline。
-  const onlyBore = assess(board({
-    parts: [
-      { id: 'shaft', shape: 'cylinder', dims: [20, 200], at: [0, 0, 0], role: 'drive' },
-      { id: 'g', shape: 'gear', dims: [100, 20], teeth: 30, at: [0, 0, 0] },
-    ],
-  }))
-  assert.equal(onlyBore.stage.key, 'refine')
-  assert.match(onlyBore.next, /开内孔/, `该给开孔建议：${onlyBore.next}`)
-})
-
-test('自评：三个互不相干的铁块不算「走完了」，更不算「可以导出」', () => {
-  // 这一条守的是 stageOf 里那个 `parts.length >= 4` 门槛。
-  //
-  // 那块门槛本意是「板子太小就别谈装配了」，可它跳过的是**整整一步**，
-  // 于是 3 件板子一路穿到「仿真自查 100%」，next 写「这版可以导出」。
-  // 实测那三个件相距 20mm、没有孔、没有传动、没有 spin、没有任何相对关系——
-  // 三个铁块并排躺着，自评说可以拿去 CAD 了。
-  //
-  // 判断装配做没做，跟件数没关系，只跟「有没有声明过谁挨着谁」有关系。
-  const three = assess(board({
-    parts: [
-      { id: 'a', shape: 'box', dims: [10, 10, 10] },
-      { id: 'b', shape: 'box', dims: [10, 10, 10], at: [20, 0, 0] },
-      { id: 'c', shape: 'box', dims: [10, 10, 10], at: [40, 0, 0] },
-    ],
-  }))
-  assert.equal(three.stage.key, 'place', `三件全悬空该退回摆放（第 2 步），实际 ${three.stage.key}`)
-  assert.ok(three.progress < 0.3, `进度不该过 30%，实际 ${Math.round(three.progress * 100)}%`)
-  assert.doesNotMatch(three.next, /可以导出/, `全悬空的板子不能说可以导出：${three.next}`)
-  assert.match(three.next, /place|mount/, `下一步该教它怎么声明装配：${three.next}`)
-
-  // 反面：把同样的三件真正装起来（贴到同一块底板上），就该放行。
-  // 少了这一半，把门槛改成「永远返回 STAGES[1]」也能让上面全绿。
-  const assembled = assess(board({
-    parts: [
-      { id: 'base', shape: 'plate', dims: [100, 60, 10] },
-      { id: 'b', shape: 'box', dims: [20, 20, 20], place: { on: 'base/top' } },
-      { id: 'c', shape: 'box', dims: [20, 20, 20], place: { on: 'base/top', at: [30, 0] } },
-    ],
-  }))
-  assert.notEqual(assembled.stage.key, 'place', `装起来了就不该停在摆放，实际 ${assembled.stage.key}`)
-})
-
-test('自评：没写 material 就不吹「估重 0.0 kg」', () => {
-  const value = assess(board({
-    parts: [
-      { id: 'a', shape: 'box', dims: [10, 10, 10] },
-      { id: 'b', shape: 'box', dims: [10, 10, 10] },
-    ],
-  }))
-  assert.ok(!/估重 0\.0/.test(value.headline), `报了无意义的重量：${value.headline}`)
-})
-
-test('摘要：材料行要说整机重量，还要说清这个数信几分', () => {
-  // 三条变异都靠这条守（原来三条全逃逸）：
-  //   1. 报「有材料的那几件之和」当整机重量 → 一台 164 件的机器报 0.6 kg
-  //   2. 整行删掉 → 回到「摘要里一个材料字都没有」，110 kg 的假数无人质疑
-  //   3. 不复述「几件没写材料按钢算」→ 读者不知道这个数里有多少是兜底的
-  const value = board({
-    parts: [
-      { id: 'a', shape: 'box', dims: [100, 100, 100], material: '钢' },
-      { id: 'b', shape: 'box', dims: [100, 100, 100] }, // 没写材料
-      { id: 'c', shape: 'box', dims: [100, 100, 100], label: '竹管' }, // 按件名推断
-    ],
-  })
-  const text = digestText(value)
-  const line = text.split('\n').find((l) => l.startsWith('材料：'))
-  assert.ok(line, `摘要里该有「材料：」这一行：\n${text}`)
-  // 重量必须是**全板**的和，不是「有材料那几件」的和。
-  const total = value.parts.reduce((sum, part) => sum + massOf(part), 0)
-  assert.match(line, new RegExp(`${total.toFixed(1)} kg`), `该报整机 ${total.toFixed(1)} kg：${line}`)
-  // 推断的和兜底的都要点名。
-  assert.match(line, /按件名推断/, `没说有推断的：${line}`)
-  assert.match(line, /没写材料按钢算/, `没说有兜底的：${line}`)
-  // 推断出来的材质要报出是什么（这里只有竹），读者才能一眼核对。
-  assert.match(line, /竹/, `该说出推断成了什么材质：${line}`)
-})
-
-test('自评：重量归摘要管，不在自评里复述', () => {
-  // 这条以前断言「写了 material，自评 headline 就要出现『估重』」。
-  // 现在反过来了：材料与重量**只放在摘要的「材料：」那一行**。
-  //
-  // 原因是两处都写会连着说两遍，而且措辞不一样：
-  //   headline：写明了材料的 9 件估重 0.6 kg，其中 9 件按件名推断，155 件没写材料按钢算
-  //   摘要行：估重 0.6 kg（9 件有材料） · 9 件按件名推断 · 155 件没写材料按钢算
-  // 读者会以为是两件事。自评那两行讲的是**下一步该干什么**，读数不该挤进去。
-  const value = assess(board({
-    parts: [
-      { id: 'a', shape: 'box', dims: [100, 100, 100], material: '钢' },
-      { id: 'b', shape: 'box', dims: [100, 100, 100], material: '钢' },
-    ],
-  }))
-  assert.doesNotMatch(value.headline, /估重/, `自评不该复述重量（摘要里有）：${value.headline}`)
-  // 但「一件都没写材料」是**该推动的动作**，自评里要说。
-  const bare = assess(board({
-    parts: [
-      { id: 'a', shape: 'box', dims: [100, 100, 100] },
-      { id: 'b', shape: 'box', dims: [100, 100, 100] },
-      { id: 'c', shape: 'box', dims: [100, 100, 100] },
-    ],
-  }))
-  assert.match(bare.headline, /没写材料/, `一件都没写材料该说破：${bare.headline}`)
-})
-
-test('自评：鼓包不会崩——零件数、材料、links 全缺也能算', () => {
-  const value = assess({ parts: [] })
-  assert.ok(value.stage)
-  assert.equal(typeof value.next, 'string')
-  assert.ok(value.next.length > 0)
-})
-}
 
 
 // ---- 标准件规格（spec:"M6" 驱动整套尺寸）-------------------
@@ -8095,12 +7773,10 @@ test('紧固件：螺孔空着会进摘要的「待细化」，但不算 error',
   assert.equal(inspectBoard(result.board).counts.errors, 0, '螺孔空着是没装完，不是装错了')
 })
 
-test('紧固件：空螺孔把自评推进「现实化」', () => {
-  const result = fastenSpec([])
-  const value = assess(result.board)
-  assert.equal(value.stage.key, 'realize', `应当进现实化，实际 ${value.stage.key}：${value.next}`)
-  assert.match(value.next, /M6/, `下一步没说清配多大的螺钉：${value.next}`)
-})
+// ⚠ 这里原来还有一条「紧固件：空螺孔把自评推进「现实化」」——它调 `assess()`。
+// `assess.js` 已退休（见文件末尾那条说明），这条测试跟着退休：
+// 它守的是**上一版**「从板上已有什么推阶段」的判据，而那个判据已经不在生产路径上。
+// 保留它会让「assess 还活着」这个假象继续存在——这正是要清掉的那种假通路。
 }
 
 // ---- 套装约束（mount：轮套轴 / 轴穿轴承）---------------------------
@@ -8384,6 +8060,8 @@ test('提示词：长度控制在预算内', () => {
   const persona = personaText()
   assert.ok(persona.length <= 6300, `提示词 ${persona.length} 字，超出 6300 的预算`)
 })
+
+
 
 test('提示词：焊死/一体的两件说得出怎么声明，而且别拿 insert 顶', () => {
   // 真板子 121 条穿模里最大的一类是「本来就该焊在一起」。提示词以前对此沉默，
@@ -12230,5 +11908,35 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
       ],
     }).board
     assert.equal(inspectBoard(off).issues.filter((i) => i.code === 'bore').length, 0, '偏了 7 mm 就不是套装')
+  })
+}
+
+// ---- 退休的模块不许复活 -----------------------------------------------------
+{
+  test('assess.js 已退休：源码里没有人再 import 它', async () => {
+    // 上一版的「进度」「下一步」是从 `assess.js` 推的：数一数板上有几件、几个回转件、
+    // 有几个没接上，走到第几步。它的毛病是**从「板上已经有什么」推**，
+    // 于是「这台机器应当做到什么」里那些**根本没建出来的机构**永远不会出现在下一步里。
+    //
+    // R1–R3 已经把这条线整条换成 design + workflow（`nextStep`），`host.js`/`tools.js`
+    // 一个都不再用它。但它**还在**，只剩 25 处测试在 import——
+    // 那 25 条全绿，看着像「自评那套判据还活着」，实际生产路径上一行都没跑。
+    //
+    // 一个没人用、却有测试在守的模块，比删掉更误导：它占着一块「已测」的信用。
+    // 所以退休它的同时要守这一条——**不许再有人 import 回来**。
+    const sources = ['core.js', 'host.js', 'tools.js', 'index.js', 'workflow.js',
+      'design.js', 'measure.js', 'envelope.js', 'orders.js', 'metrics.js', 'test.mjs']
+    const offenders = []
+    for (const name of sources) {
+      const text = readFileSync(fileURLToPath(new URL(`./${name}`, import.meta.url)), 'utf8')
+      // 只认真的 import / 调用，不认注释里那些「上一版 assess 是这么做的」历史说明——
+      // 那些要留着，它们是「为什么换掉」的证据。
+      const code = text.split('\n').filter((line) => !/^\s*(\*|\/\/)/.test(line)).join('\n')
+      if (/from '\.\/assess\.js'|from "\.\/assess\.js"|\bassess\s*\(/.test(code)) offenders.push(name)
+    }
+    assert.deepEqual(offenders, [], `这些文件还在用已退休的 assess.js：${offenders.join(' ')}`)
+    // 文件真没了才算退休。留着空文件等于留了个「随时可以 import 回来」的入口。
+    const exists = await import('node:fs').then((fs) => fs.existsSync(fileURLToPath(new URL('./assess.js', import.meta.url))))
+    assert.equal(exists, false, 'src/assess.js 还在——退休就要删掉，不然它随时会被 import 回来')
   })
 }
