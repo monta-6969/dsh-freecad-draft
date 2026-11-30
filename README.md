@@ -1157,7 +1157,13 @@ format kind title rev level levelLabel view updatedAt note parts links
 ## 装上
 
 ```
-dsh plugin install link:C:\Users\mota\Desktop\工程自动化\dsh插件\dsh-freecad草稿
+dsh plugin add dsh-freecad-draft
+```
+
+从源码装（把路径换成你自己的克隆位置）：
+
+```
+dsh plugin add link:<你本机存放这个仓库的目录>
 ```
 
 装好后启用 `dsh-freecad-draft`，预设「freecad 草稿」就有了六个工具和右栏预览。

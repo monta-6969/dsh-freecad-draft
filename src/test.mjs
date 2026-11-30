@@ -8968,8 +8968,10 @@ test('轴长：孔比轴细的时候不报（那本来就不是给这根轴的�
 test('轴长：真实板子上零误报', () => {
   // 164 件的真板，一块上几十根轴、几十个孔。这条检查要是会误报，
   // 一上来就会刷出几十条假 error，把四条真断链埋掉。
-  const file = 'C:/Users/mota/Desktop/工程自动化/工作文件夹/竹序/R10/drafts/竹管四刀正交分瓣机-·-A角传动单元（展开）.draftboard'
-  if (!existsSync(file)) return
+  // 真板子只在本机存在，所以路径从环境变量给；没设就跳过，不让公开仓库
+  // 带着别人的目录结构，也不让这条测试在别人机器上假失败。
+  const file = process.env.FREECAD_DRAFT_REAL_BOARD
+  if (!file || !existsSync(file)) return
   const board = JSON.parse(readFileSync(file, 'utf8'))
   const reach = inspectBoard(board).issues.filter((item) => item.code === 'reach')
   assert.equal(reach.length, 0, `真板上出现了 reach 误报：${reach.slice(0, 3).map((i) => i.message).join(' / ')}`)
