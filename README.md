@@ -1228,7 +1228,7 @@ node src/bundle.mjs           # 改了 meshio.js / glb.js 之后跑：重写 mes
 node src/build.mjs           # 改了 src/core.js 之后必须跑：重写 client.js 与 worker.js
 node src/bundle.mjs --check  # 只校验合并产物
 node src/build.mjs --check   # 只校验注入产物，不一致退出码 1
-node --test src/test.mjs     # 513 个测试
+node --test src/test.mjs     # 514 个测试
 ```
 
 `src/client.js`、`src/worker.js`、`src/meshcodec.js` 都是**产物**，不要手改——
