@@ -7,13 +7,13 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
 import { applyEdits, planView, compileBoard, compileMechs, linkReport, normalize, VIEWS, mechsOf, shapeText, summarize, buildScene, projectBoard, roleCounts, roleKey, partRole, DEFAULT_ROLE, ROLES, alphaOf, dimsText, sanitizeColor, inspectBoard, roundOf, spinsOf, driveText, inferDrive, simulate, simulateText, createAnimation, autoSpeedOf, speedSpreadOf, advance, anglesAt, frameAt, poseBoard, offsetsAt, massOf, volumeOf, densityOf, isKnownMaterial, guessMaterial, inertiaOf, wormSelfLocking, MATERIALS, metricSizeOf, metricDimsOf, hideRoles, partClasses, shapeLabel, holesOf, decodeMeshFile, axisOfPart, LINK_KINDS, MECH_KINDS, jointKind, patternFor, isPlaceholder, provisionalPair } from './core.js'
-import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText, boardPaths, scheduleOf } from './host.js'
+import { renderBoard, renderView, digestText, encodePng, listBoards, adoptLegacyBoard, boardDirFor, boardState, draftFileText, boardPaths, scheduleOf, SCHEDULE_UNSET, DRAFT_FILE_OMIT } from './host.js'
 import { boardToStep, boardToStepDetailed, boardToStl, exportBoard, tessellatePart, triangulateFace, volumeOfTriangles } from './export.js'
 import { brepProbe, brepSolid } from './brep.js'
 import { firstBreak, probeMotion, measureText } from './measure.js'
 import * as envelope from './envelope.js'
 import { completionOf, nextStep, nextStepText } from './workflow.js'
-import { invariantViolations, mergeDesign, normalizeDesign, emptyDesign } from './design.js'
+import { invariantViolations, mergeDesign, normalizeDesign, emptyDesign, designIsEmpty } from './design.js'
 import { draftOrder, proposeCandidate, acceptCandidate } from './orders.js'
 import { summarizeOperations, metricsText } from './metrics.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
@@ -2570,6 +2570,115 @@ test('回归：.draftboard 存盘再读回，落位不能丢', () => {
   assert.equal(reread.board.parts[1].at[2], 25)
 })
 
+test('.draftboard 是唯一的交付物：参数表、批量规则、设计状态一个都不许丢', () => {
+  // R11 实测到的真 bug，而且是最坏的一种：**丢得静默**。
+  //
+  // `.draftboard` 是这个插件唯一的交付文件，persona 里写着「看得见、量得出、
+  // 能重开接着做」。但它的字段表是照着当年的板面**手抄**的，后来板上加了
+  // `design`（R3）、`params`/`batches`，这份手抄的表没跟着长：
+  //
+  //   · `params` 丢了 → `parts[].expr` 里的 `{dims:["baseW"]}` 成了悬空引用，
+  //     下一版改参数什么都不动。参数化名存实亡，**不报错**。
+  //   · `batches` 丢了 → 「所有压板都算配合」这类规则没了，新件不再自动命中。
+  //   · `design` 丢了 → 用户登记过什么、认可过哪个布局、还欠什么，全部归零。
+  //     下一个会话拿到文件看到的是「这块板还没有登记设计意图」，
+  //     于是它要么重问一遍用户已经答过的问题，要么**按自己的理解重画**——
+  //     而用户说的是「接着做」。
+  //
+  // 注意三个都要断言，不能只断言 design：另外两个丢得更安静，连「重问一遍」
+  // 都不会发生，只是参数和规则从某一版起悄悄不再生效。
+  const source = build({
+    params: { baseW: 200, baseD: 150, baseH: 20 },
+    parts: [
+      { id: 'base', label: '底座', shape: 'box', dims: ['baseW', 'baseD', 'baseH'], at: [0, 0, 0], role: 'fix' },
+      { id: 'saddle', label: '滑台', shape: 'plate', dims: [80, 60, 10], at: [0, 0, 30], role: 'act' },
+    ],
+    links: [],
+    design: {
+      requirements: {
+        task: 'motion',
+        delivery: 'assembly',
+        inputs: [{ part: 'saddle', spin: 60, turns: 2 }],
+        observables: [{ part: 'saddle', frame: 'base', quantity: 'distance', expect: 10, tol: 0.5 }],
+      },
+      modules: [{ id: 'frame', label: '机架', frame: 'base', parts: ['base'] }],
+      decisions: [{ id: 'layout-v1', label: '用户认可这个布局', scope: 'layout', status: 'approved', from: 'user' }],
+    },
+  }).board
+  source.rev = 6
+
+  const file = JSON.parse(draftFileText(source))
+  assert.ok(file.params && Object.keys(file.params).length === 3, `参数表没进交付文件：${JSON.stringify(file.params)}`)
+  assert.ok(file.design, '设计状态没进交付文件')
+  assert.equal(file.design.requirements.task, 'motion', '登记过的 task 没进交付文件')
+  assert.equal(file.design.decisions.length, 1, '用户认可过的决定没进交付文件')
+
+  // 光「写进去了」不够：要能从文件**原样重建**回一块能用的板。
+  const back = normalize(file, { maxParts: 0 })
+  assert.equal(back.ok, true, back.ok ? '' : JSON.stringify(back.error))
+  assert.equal(back.board.design.requirements.task, 'motion', '重建之后意图没了')
+  assert.equal(back.board.design.modules.length, 1, '重建之后分区没了')
+
+  // 关键的终点判据：改一个参数，重建出来的板要跟着动。
+  // 这一条才真正说明 params 是「活的」而不只是被抄了一份。
+  const changed = normalize({ ...file, params: { ...file.params, baseW: 300 } }, { maxParts: 0 })
+  assert.equal(changed.board.parts[0].dims[0], 300, '改了参数，从文件重建的板没跟着变——参数表是死的')
+
+  // 反方向：没有这几个键的**老文件**仍然要能打开（旧板可读是硬约束）。
+  const legacy = { format: file.format, kind: file.kind, title: file.title, rev: file.rev, parts: file.parts, links: file.links }
+  const old = normalize(legacy, { maxParts: 0 })
+  assert.equal(old.ok, true, `老 .draftboard 打不开了：${JSON.stringify(old.error)}`)
+  assert.equal(old.board.parts.length, 2, '老文件读回来的件数不对')
+})
+
+test('.draftboard 不许靠手抄字段表：板上新加的区要自动带上', () => {
+  // 上面那条测的是「这一次的三个字段带上了」。这条测**机制**：
+  // 以后板上再加一个区，只要它进了 board，交付文件里就要有它，
+  // 否则同一类 bug 会换个字段名再来一遍（design 就是这么丢的）。
+  //
+  // 断言方式很关键：**往板上塞一个代码还不认识的区**，看它会不会被带出去。
+  // 不能写成「检查 design/params/batches 在不在」——那又是一张手抄的表，
+  // 今天绿的，明天板上加个新区照样漏（这正是记录过三次的「提到了某个东西」式弱断言）。
+  const source = build({
+    parts: [{ id: 'p', shape: 'plate', dims: [50, 40], at: [0, 0, 0] }],
+    links: [],
+    design: { requirements: { task: 'motion', delivery: 'concept' } },
+  }).board
+  // 模拟「下一轮板上加了一个新区」
+  source.assemblySequence = { order: ['p'], note: '先装 p' }
+  source.supplier = { p: '外协' }
+  const file = JSON.parse(draftFileText(source))
+  assert.ok(file.assemblySequence, '板上新加的区没被带进交付文件——字段表又成手抄的了')
+  assert.deepEqual(file.assemblySequence, { order: ['p'], note: '先装 p' }, '带出去了但内容不对')
+  assert.ok(file.supplier, '第二个新区的也没带上')
+
+  // 反方向：黑名单里的 Host 记账字段**必须**仍然不写出去。
+  // 只测「带上了」会让人把整个 board 直接展开，把绝对路径和会话 id 一起漏进交付物。
+  source.workspaceFile = 'C:\\some\\where\\x.draftboard'
+  source.sessionId = 'sess-secret'
+  source.pngHash = 'abc123'
+  const file2 = JSON.parse(draftFileText(source))
+  assert.equal(file2.workspaceFile, undefined, '绝对路径不该进交付文件（换台机器就是错的）')
+  assert.equal(file2.sessionId, undefined, '会话 id 不该进交付文件')
+  assert.equal(file2.pngHash, undefined, '渲染缓存位置不该进交付文件')
+  // 黑名单必须明写理由：一张没理由的黑名单，下一个人不知道该不该往里加东西。
+  for (const [key, why] of Object.entries(DRAFT_FILE_OMIT)) {
+    assert.ok(typeof why === 'string' && why.trim().length >= 8, `省略 ${key} 没写清理由：${JSON.stringify(why)}`)
+  }
+
+  // 空的 design 空壳不许写出去。
+  //
+  // `normalize` 每次都会造一个空 design 壳（`requirements.task` 是空串、modules 是 []）。
+  // 照「默认转发」的规则它会被原样带出去，于是下一个会话读到的 `design` 虽然空，
+  // 但**字段存在**——而 `designIsEmpty` 是唯一该判「登记过没有」的地方。
+  // 两边一旦不同步，就会出现「文件里有 design，程序说没登记意图」这种自相矛盾：
+  // 模型照着文件里的 design 认为意图已经在了，转头被告知还没登记。
+  const shell = build({ parts: [{ id: 'p', shape: 'plate', dims: [50, 40], at: [0, 0, 0] }], links: [] }).board
+  assert.equal(designIsEmpty(shell.design), true, '前提变了：新板的 design 不再是空壳')
+  const shellFile = JSON.parse(draftFileText(shell))
+  assert.equal(shellFile.design, undefined, '空的 design 空壳被写进了交付文件——下一个会话会以为登记过意图')
+})
+
 test('回归：显式给了尺寸就不再被上一版的算式顶掉', () => {
   const first = build({ params: { m: 2, z: 20 }, parts: [{ id: 'g', shape: 'gear', dims: ['m*z', 12], teeth: 'z' }] })
   assert.equal(first.board.parts[0].dims[0], 40)
@@ -4049,6 +4158,95 @@ test('四层全藏起来也能出一张空图，不会把渲染搞崩', async ()
   // 空图也得是张合法 PNG（有头有尾）。
   assert.deepEqual(Array.from(rendered.png.subarray(0, 8)), [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 })
+
+test('每次提交都要刷新交付文件：改了板却不动 .draftboard 就是两个事实', async () => {
+  // R11 实测到的真 bug，而且是**静默**的：
+  //
+  // `.draftboard` 是用户手上唯一能带走的东西（persona：「能重开接着做」）。
+  // 但 src/tools.js 里有 7 处写会话板、只有 2 处跟着写交付文件，
+  // 漏掉的正好是 `draft_design`——登记意图这件事根本到不了文件里。
+  //
+  // 后果：draft_peek 里意图都在，用户手上的文件里一条没有，
+  // 而文件时间戳是新的、大小也正常，看着完全没问题。
+  // 第二天拿这个文件接着做，看到的是「这块板还没有登记设计意图」——
+  // 用户会重新说一遍已经说过的话。
+  //
+  // 这条测的不是「design 有没有写进去」（那只对一个工具成立），
+  // 而是**每一个会改板的工具都得让它手上的文件和板一致**。
+  const sess = 'sess-commit'
+  const ws = mkdtempSync(path.join(tmpdir(), 'draft-commit-ws-'))
+  // 这一段要**自己一个 DSH_HOME**：`apply()` 会在 `$DSH_HOME/draft/boards/` 下落一块板，
+  // 落在共用的那个 home 里就会多出一块别人没预期的板（`listBoards` 那条测试按
+  // 「每段对话一份」列目录，会立刻多出一个它不认识的会话）。
+  // 这不是被测代码的问题，是测试之间要隔离状态。
+  const ownHome = mkdtempSync(path.join(tmpdir(), 'draft-commit-home-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = ownHome
+  try {
+  const ctx3 = {
+    ...ctx,
+    get(name) {
+      if (name === 'workingDirectory') return { async ensure() { return ws } }
+      return ctx.get(name)
+    },
+  }
+  const tools3 = new Map()
+  apply({ ...ctx3, tools: { register(definition) { tools3.set(definition.name, definition); return () => {} } } }, { inlineImages: 'never' })
+  const run = (name, args) => tools3.get(name).execute(args, { agent: { id: sess } })
+
+  await run('draft', {
+    title: '提交一致性',
+    parts: [
+      { id: 'base', label: '底座', shape: 'plate', dims: [160, 120, 12], at: [0, 0, 6], role: 'fix' },
+      { id: 'saddle', label: '滑台', shape: 'plate', dims: [80, 60, 10], at: [0, 0, 22], role: 'act' },
+    ],
+    links: [],
+  })
+  const fileOf = () => {
+    const dir = path.join(ws, 'drafts')
+    const name = readdirSync(dir).find((entry) => entry.endsWith('.draftboard'))
+    assert.ok(name, '交付文件没生成')
+    return JSON.parse(readFileSync(path.join(dir, name), 'utf8'))
+  }
+  assert.equal(fileOf().design, undefined, '还没登记意图，文件里不该有 design')
+
+  // 登记意图——这就是那个漏掉的提交点。
+  const designed = await run('draft_design', {
+    design: {
+      requirements: {
+        task: 'motion',
+        delivery: 'assembly',
+        inputs: [{ part: 'saddle', spin: 60, turns: 2 }],
+        observables: [{ part: 'saddle', frame: 'base', quantity: 'displacement', expect: 10, tol: 0.5 }],
+      },
+      modules: [{ id: 'frame', label: '机架', frame: 'base', parts: ['base', 'saddle'] }],
+    },
+  })
+  assert.equal(designed.ok, true, JSON.stringify(designed.error))
+  const afterDesign = fileOf()
+  assert.ok(afterDesign.design, '登记了意图，但交付文件里没有——用户手上那份文件是骗人的')
+  assert.equal(afterDesign.design.requirements.task, 'motion', '文件里的意图不是刚登记的那一份')
+
+  // 再走一个不同的提交点：draft_patch。它同样改板，同样必须刷新文件。
+  const patched = await run('draft_patch', { parts: [{ id: 'saddle', label: '滑台（加长）' }] })
+  assert.equal(patched.ok, true, JSON.stringify(patched.error))
+  const afterPatch = fileOf()
+  assert.equal(afterPatch.rev, patched.rev, `交付文件停在 rev ${afterPatch.rev}，会话板已经 rev ${patched.rev}`)
+  assert.equal(afterPatch.parts.find((part) => part.id === 'saddle').label, '滑台（加长）', 'patch 的改动没进交付文件')
+
+  // 端点判据：拿文件重建，意图必须还在（这才是「重开接着做」）。
+  const rebuilt = await run2Rebuild(afterPatch)
+  assert.equal(rebuilt.design.requirements.task, 'motion', '从交付文件重建之后意图丢了')
+  } finally {
+    process.env.DSH_HOME = savedHome
+  }
+})
+
+/** 上一条测试的收尾：拿交付文件当输入重建一块板，确认意图跟着文件回来了。 */
+async function run2Rebuild(file) {
+  const { normalize: norm } = await import('./core.js')
+  return norm({ title: file.title, params: file.params, parts: file.parts, links: file.links, design: file.design }).board
+}
 
 test('子代理的草稿落到树根那块板，并记下是谁画的', async () => {
   // 假装是子代理树：rootOf 把这一队人归到同一个根会话。根自己 rootOf 到自己。
@@ -11135,6 +11333,38 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     const withPlan = boardState(planBoard(), null, [])
     assert.ok(withPlan.design, '登记了意图的板要投影 design')
     assert.ok(withPlan.schedule, '登记了意图的板要有调度')
+  })
+
+  test('还没登记意图 ≠ 调度出错：摘要不许把正常状态报成故障', () => {
+    // R11 实测到的真 bug：4 块真实板、以及任何一个刚开的会话，摘要第一行永远写着
+    // 「阶段：（调度出错了：算不出下一步，看右栏面板）」。
+    //
+    // 一块 92 件、几何完全正常的板，一打开就被告知程序坏了。用户会去查一个不存在的 bug，
+    // 而模型会以为自己该先「修调度」——真正该做的事（登记意图）反而排在后面。
+    //
+    // 根因：`scheduleOf` 用 `null` 同时表示「还没登记」和「调度抛了」，
+    // 调用方分不开，于是都按后者说。
+    const bare = build({ parts: [{ id: 'p1', shape: 'plate', dims: [80, 60] }], links: [] }).board
+    const digest = digestText(bare, null)
+    assert.doesNotMatch(digest, /调度出错/, `把「还没登记意图」报成了调度故障：\n${digest}`)
+    // 而且要说清现在是什么状态、下一步做什么——不许什么都不说。
+    // 「少说一句」和「说错一句」在这条上等价：模型读不到状态就会自己编一个。
+    assert.match(digest, /还没登记设计意图/, `没说清是什么状态：\n${digest}`)
+    assert.match(digest, /draft_design/, `没说下一步该调什么：\n${digest}`)
+    // 真的登记过之后，那一行要换成正常的调度
+    const planned = planBoard()
+    const plannedDigest = digestText(planned, null)
+    assert.doesNotMatch(plannedDigest, /还没登记设计意图/, '已经有意图的板还在说「还没登记」')
+    assert.doesNotMatch(plannedDigest, /调度出错/, `正常的板被报成故障：\n${plannedDigest}`)
+  })
+
+  test('调度真崩了才说「调度出错」，而且要能和「还没登记」分开', () => {
+    // 上面那条守的是「不许把正常状态报成故障」，这条守的是反方向：
+    // 真的崩了也不能被悄悄说成「还没登记」——那会让一个坏掉的调度看起来一切正常。
+    // 两条合起来才说明两个状态真的分开了，而不是把一句错话换成另一句。
+    const bare = build({ parts: [{ id: 'p1', shape: 'plate', dims: [80, 60] }], links: [] }).board
+    assert.equal(scheduleOf(bare, null), SCHEDULE_UNSET, '没登记意图时 scheduleOf 要给出可区分的「未登记」')
+    assert.notEqual(SCHEDULE_UNSET, null, '「未登记」不能又用 null 表示——那正是原来的病根')
   })
 
   test('侧栏：判不出来时 actual 不许写成 0（那会被读成「走了 0mm」）', () => {

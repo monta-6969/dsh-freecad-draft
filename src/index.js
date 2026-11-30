@@ -18,6 +18,7 @@ import {
   readRevision,
   resolveBoardDir,
   scheduleOf,
+  SCHEDULE_UNSET,
 } from './host.js'
 
 export const name = 'freecad-draft'
@@ -396,7 +397,7 @@ export function apply(ctx, rawConfig) {
           // 算不出来就**不带**（`schedule: null`），不要拿最新版的顶上去：
           // 一块回看用的旧板和一条不属于它的建议放在一起，比空白更坏。
           const schedule = scheduleOf(board, null)
-          return writeJson(response, 200, { ...board, schedule: schedule || null })
+          return writeJson(response, 200, { ...board, schedule: schedule === SCHEDULE_UNSET || !schedule ? null : schedule })
         },
       }),
     'freecad-draft: board route',

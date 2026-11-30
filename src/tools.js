@@ -955,6 +955,46 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
+   * 提交一版：写会话板 **并且刷新工作区里的 `.draftboard`**。
+   *
+   * R11 实测到的 bug：`.draftboard` 是用户手上唯一能带走的东西，persona 里写着
+   * 「能重开接着做」。但有 **7 处** `writeBoard`、只有 2 处跟着写交付文件——
+   * 而且漏掉的正好是 `draft_design` 那一处。
+   *
+   * 后果很具体：用户登记了意图、认了布局、派了工单，`draft_peek` 里一切正常，
+   * 而**工作区里的文件停在上一版**。第二天拿这个文件接着做，
+   * 拿到的是「这块板还没有登记设计意图」——登记过的东西全没了，
+   * 而且没有任何一处报错：文件看起来是完整的、时间戳也是新的。
+   *
+   * 「哪几处要记得跟着写」这种约定，只要是人记的，就一定会漏一处。
+   * 所以合成一个函数，提交只走这里。
+   *
+   * 返回文件路径（拿不到工作区就返回空串，不抛——`draft` 画得出来就够了，
+   * 文件写不了不该让整次调用失败）。
+   */
+  const commitBoard = async (dir, board, exec, previous) => {
+    let draftFile = previous && typeof previous.workspaceFile === 'string' ? previous.workspaceFile : ''
+    const workdir = ctx.get('workingDirectory')
+    if (!workdir || typeof workdir.ensure !== 'function' || !exec || !exec.agent) {
+      board.workspaceFile = draftFile || undefined
+      await writeBoard(dir, board)
+      return draftFile
+    }
+    try {
+      const cwd = await workdir.ensure(exec.agent)
+      if (cwd) {
+        if (!draftFile) draftFile = path.join(cwd, 'drafts', `${draftSlug(board.title)}.draftboard`)
+        await writeDraftFile(draftFile, draftFileText(board))
+        board.workspaceFile = draftFile
+      }
+    } catch {
+      draftFile = ''
+    }
+    await writeBoard(dir, board)
+    return draftFile
+  }
+
+  /**
    * 把「子代理各自一块板」时代留下的孤儿板并回宿主对话（只搬一次，见 host.adoptChildBoards）。
    * 拿不到 sessionQuery / subagents 就什么都不做——宁可不搬，也不能瞎搬。
    */
@@ -1308,26 +1348,12 @@ export function apply(ctx, rawConfig) {
 
         // 私有格式文件（.draftboard）：写进用户工作区的 drafts/，之后每一版原地覆盖。
         // 文件名记在板里，标题改了也不改名，免得同一块板散成一堆文件。
-        let draftFile = previous && typeof previous.workspaceFile === 'string' ? previous.workspaceFile : ''
-        const workdir = ctx.get('workingDirectory')
-        if (workdir && typeof workdir.ensure === 'function' && exec && exec.agent) {
-          try {
-            const cwd = await workdir.ensure(exec.agent)
-            if (cwd) {
-              if (!draftFile) draftFile = path.join(cwd, 'drafts', `${draftSlug(board.title)}.draftboard`)
-              await writeDraftFile(draftFile, draftFileText(board))
-              board.workspaceFile = draftFile
-            }
-          } catch {
-            draftFile = ''
-          }
-        }
-
+        // 和会话板一起提交——见 commitBoard 上面那段（漏写这个文件是 R11 的 bug）。
         const png = renderPng(board, { width: options.imageWidth, height: Math.round(options.imageWidth * 0.75) })
         const hash = hashOf(png)
         board.pngHash = hash
 
-        await writeBoard(dir, board)
+        await commitBoard(dir, board, exec, previous)
         const pngPath = await writeRender(dir, board.rev, png)
         // 摘要要把 `previous` 带进去：不变量检查要靠它回答
         // 「用户认可过的构型这一轮有没有被改坏」。不带就永远报不出来。
@@ -1369,7 +1395,7 @@ export function apply(ctx, rawConfig) {
         // 只在整个值里出现「有东西」的时候才放可选字段：undefined 不是 lossless JSON，
         // 会让工具调用被判成无效输出（图没变的那几次就踩过这个坑）。
         if (image) value.image = image
-        if (draftFile) value.file = draftFile
+        if (board.workspaceFile) value.file = board.workspaceFile
         // 调度摘要单独给一份结构化字段：模型不必去 digest 那一大段文字里捞。
         // 这是「谁决定下一步」的落点——由程序算，不由模型照阶段编号猜。
         try {
@@ -1701,7 +1727,11 @@ export function apply(ctx, rawConfig) {
           board.warnings = edited.warnings.concat(normalized.warnings)
           board.pngHash = previous.pngHash
 
-          await writeBoard(dir, board)
+          // 交付文件必须跟着刷新——这里以前只写会话板，于是用户手里那个
+          // `.draftboard` 停在了登记意图**之前**：draft_peek 里意图都在，
+          // 文件里一条都没有，而文件的时间戳是新的、看着一切正常。
+          // 详见 commitBoard 上面那段。
+          await commitBoard(dir, board, exec, previous)
           const digest = digestText(board, paths, { previous })
           await writeDigest(dir, digest)
 
@@ -1860,7 +1890,7 @@ export function apply(ctx, rawConfig) {
             board.pngHash = previous.pngHash
             board.warnings = normalized.warnings
             const paths = await ensureDirs(dir)
-            await writeBoard(dir, board)
+            await commitBoard(dir, board, exec, previous)
             const digest = digestText(board, paths, { previous })
             await writeDigest(dir, digest)
             const state = ordersText(merged.orders, previous.rev)
@@ -1933,7 +1963,7 @@ export function apply(ctx, rawConfig) {
           board.pngHash = previous.pngHash
           board.warnings = normalized.warnings
           const paths = await ensureDirs(dir)
-          await writeBoard(dir, board)
+          await commitBoard(dir, board, exec, previous)
           const digest = digestText(board, paths, { previous })
           await writeDigest(dir, digest)
           // 度量：交候选**没改几何**，但它是「等待」这个指标的结束点——
@@ -2025,7 +2055,7 @@ export function apply(ctx, rawConfig) {
             board.pngHash = previous.pngHash
             board.warnings = normalized.warnings
             const paths = await ensureDirs(dir)
-            await writeBoard(dir, board)
+            await commitBoard(dir, board, exec, previous)
             await writeDigest(dir, digestText(board, paths, { previous }))
             return { ok: true, rev: board.rev, order: { id: orderId, status: 'rejected' }, text: `工单「${orderId}」已拒收：${args.reject}` }
           }
@@ -2068,24 +2098,12 @@ export function apply(ctx, rawConfig) {
             ),
           }
 
-          let draftFile = previous && typeof previous.workspaceFile === 'string' ? previous.workspaceFile : ''
-          const workdir = ctx.get('workingDirectory')
-          if (workdir && typeof workdir.ensure === 'function' && exec && exec.agent) {
-            try {
-              const cwd = await workdir.ensure(exec.agent)
-              if (cwd) {
-                if (!draftFile) draftFile = path.join(cwd, 'drafts', `${draftSlug(board.title)}.draftboard`)
-                await writeDraftFile(draftFile, draftFileText(board))
-                board.workspaceFile = draftFile
-              }
-            } catch {
-              draftFile = ''
-            }
-          }
           const png = renderPng(board, { width: options.imageWidth, height: Math.round(options.imageWidth * 0.75) })
           board.pngHash = hashOf(png)
           const paths = await ensureDirs(dir)
-          await writeBoard(dir, board)
+          // 交付文件由 commitBoard 一并写（以前这里自己抄了一遍写文件的代码，
+          // 拆成两处之后必然有一处先漏——见 commitBoard 上面那段）。
+          await commitBoard(dir, board, exec, previous)
           const pngPath = await writeRender(dir, board.rev, png)
           const digest = digestText(board, paths, { previous })
           await writeDigest(dir, digest)
@@ -2121,7 +2139,7 @@ export function apply(ctx, rawConfig) {
               + nextStepText(step),
             files: { json: paths.current, md: paths.digest, png: pngPath },
           }
-          if (draftFile) value.file = draftFile
+          if (board.workspaceFile) value.file = board.workspaceFile
           return value
         })
       } catch (error) {
@@ -2406,7 +2424,8 @@ export function apply(ctx, rawConfig) {
           board.warnings = edited.warnings.concat(normalized.warnings)
           board.pngHash = previous.pngHash
 
-          await writeBoard(dir, board)
+          // 局部改也是改板：交付文件不跟着刷新，用户手里的文件和会话里就是两回事。
+          await commitBoard(dir, board, exec, previous)
           const digest = digestText(board, paths, { previous })
           await writeDigest(dir, digest)
           const step = nextStep(board, { previous })

@@ -934,7 +934,15 @@ export function digestText(board, paths, options) {
   // 以前这里是内联调用，于是面板那边根本没得看；两边各写一遍就一定会分家。
   if (board.design) {
     const step = scheduleOf(board, opts0.previous)
-    if (step) {
+    if (step === SCHEDULE_UNSET) {
+      // 还没登记意图。这是**正常的起步状态**，不是故障。
+      //
+      // 以前这里和「调度真的抛了」共用一句话，于是每一块新板的第一行都是
+      // 「调度出错了」——一块三百件的板打开就被告知程序坏了。
+      // 现在说清是什么状态、下一步该做什么（和调度给出的 no-intent 是同一件事，
+      // 只是这一句在**还没法调度**的时候也要能印出来）。
+      lines.push('阶段：还没登记设计意图（调 draft_design 说清要做什么、量谁相对谁）')
+    } else if (step) {
       const text = nextStepText(step)
       if (text) lines.push(text)
     } else {
@@ -1000,26 +1008,79 @@ export function draftSlug(title) {
   return (cleaned || 'draft').slice(0, 48)
 }
 
-/** 私有格式的正文：自描述 + 完整可重算的零件表。 */
+/**
+ * 私有格式的正文：自描述 + 完整可重算的零件表。
+ *
+ * R11：这个文件**漏了一半的板**。
+ *
+ * 它是这个插件唯一的交付物，persona 里写着「看得见、量得出、能重开接着做」。
+ * 但它只写 parts/links —— `params` / `batches` / `design` 三个都不在里面：
+ *
+ *   · `params` 丢了 → `parts[].expr` 里的 `{dims:["baseW"]}` 变成悬空引用。
+ *     下一版改 `baseW`，什么都不动。参数化名存实亡，而且**不报错**。
+ *   · `batches` 丢了 → 「所有压板都算配合」这类规则没了，新加的件不会自动命中。
+ *   · `design` 丢了 → 用户登记过什么、认可过哪个布局、还欠什么，全部归零。
+ *     这是最要命的一条：下一个会话拿到文件，看到的是「这块板还没有登记意图」，
+ *     于是它要么重问一遍用户已经答过的问题，要么**按自己的理解重画**——
+ *     而用户说的是「接着做」。
+ *
+ * 为什么不带：当年 `design` 还没进板（R3 才加的），这份格式是照着当时的板面写的，
+ * 后来板上加了新区，这份手抄的字段表没跟着长。**手抄的字段表一定会跟板上新增的字段分家**，
+ * 所以这里改成**默认转发**：板上有的区，除非在 `DRAFT_FILE_OMIT` 里写明理由，
+ * 否则一律带出去。新增一个区不用回来改这个函数——这样同一类 bug 不会换个字段名再来一遍。
+ *
+ * 老文件没有这几个键，读回来是 undefined —— 打开旧板的行为一个字都没变。
+ */
+
+/**
+ * 板上**故意不写进交付文件**的字段，以及理由。
+ *
+ * 这是一张「要写理由才能通过的黑名单」，不是白名单：
+ * 反过来做（列「要带哪些」）正是原来那个 bug 的形状——新加的区默认被丢掉，而且没人发现。
+ */
+export const DRAFT_FILE_OMIT = {
+  // 下面这些都是 Host 侧的记账，换个会话/换台机器就没意义了：
+  // 它们描述的是「这块板在这个安装里的位置」，不是「这台机器是什么」。
+  rev: '文件头已经把 rev 写成自描述字段了；再抄一份会出现两个版本号，谁对不上都说不清',
+  workspaceFile: '这台机器上的绝对路径，进了文件换台机器就是错的',
+  pngHash: '渲染缓存的位置信息，不是板的内容',
+  sessionId: '会话 id，跨会话复用会指向一个不相干的会话',
+  contributors: '谁改过这块板的记录，属于会话历史不属于板本身',
+  updatedBy: '最后一次是谁改的，同样属于会话历史；换个会话读回来只会误导人',
+  warnings: '上一次调用的临时告警，重放出来会让人以为现在还有问题',
+  designWarnings: '和 warnings 同理：它们是某一次登记的产物，不是板的稳定属性',
+  schema: '板内格式版本，已经由文件头的 format/kind 表达',
+}
+
 export function draftFileText(board) {
   const summary = summarize(board)
-  return `${JSON.stringify(
-    {
-      format: DRAFT_FILE_FORMAT,
-      kind: 'draft-board',
-      title: board.title || '',
-      rev: board.rev,
-      level: summary.level,
-      levelLabel: LEVEL_LABEL[summary.level] || LEVEL_LABEL[0],
-      view: board.view || 'iso',
-      updatedAt: board.updatedAt || '',
-      note: board.note || '',
-      parts: board.parts,
-      links: Array.isArray(board.links) ? board.links : [],
-    },
-    null,
-    1,
-  )}\n`
+  const out = {
+    format: DRAFT_FILE_FORMAT,
+    kind: 'draft-board',
+    title: board.title || '',
+    // 文件头这几行是给人看的自描述，和板上同名区间名不同义，先写死。
+    rev: board.rev,
+    level: summary.level,
+    levelLabel: LEVEL_LABEL[summary.level] || LEVEL_LABEL[0],
+    view: board.view || 'iso',
+    updatedAt: board.updatedAt || '',
+    note: board.note || '',
+    parts: board.parts,
+    links: Array.isArray(board.links) ? board.links : [],
+  }
+  // 其余区默认转发（空值不写：老文件本来也没有，凭空多出一行 {} 是噪音）。
+  for (const key of Object.keys(board)) {
+    if (key in out || key in DRAFT_FILE_OMIT) continue
+    const value = board[key]
+    if (value === undefined || value === null) continue
+    if (Array.isArray(value) && !value.length) continue
+    if (typeof value === 'object' && !Array.isArray(value) && !Object.keys(value).length) continue
+    // 空的 design 空壳不带：它只表示「还没登记」，带上反而会让下一个会话
+    // 以为登记过（`designIsEmpty` 是唯一该判这件事的地方）。
+    if (key === 'design' && designIsEmpty(value)) continue
+    out[key] = value
+  }
+  return `${JSON.stringify(out, null, 1)}\n`
 }
 
 export async function writeDraftFile(file, text) {
@@ -1042,13 +1103,23 @@ export async function writeDraftFile(file, text) {
  *
  * 出错返回 `null` 而不是抛：调度算崩不能把整份摘要和整个面板带走——
  * 零件的几何信息还要给用户看。调用方各自决定怎么显示 `null`。
+ *
+ * R11：`null` 原来有两个来源，而调用方把它们都说成「调度出错了」——
+ *   · 这块板**还没登记意图**（`designIsEmpty`）——这是每一块新板的正常状态；
+ *   · 调度**真的抛了**——这才是出错。
+ * 实测后果：4 块真实板、以及任何一个刚开的会话，摘要第一行永远写着
+ * 「阶段：（调度出错了：算不出下一步，看右栏面板）」。一块三百件、几何完全正常的板，
+ * 一打开就被告知程序坏了。而且它把自己的正常状态报成故障，用户会去查一个不存在的 bug。
+ * 现在两种情形分开返回：见 `SCHEDULE_UNSET`。
  */
+export const SCHEDULE_UNSET = Symbol('schedule-not-registered')
+
 export function scheduleOf(board, previous) {
-  if (!board || !board.design) return null
+  if (!board || !board.design) return SCHEDULE_UNSET
   // 「有 design 这个键」不等于「登记了意图」：normalize 总会造一个空壳。
   // 真正的判据是 designIsEmpty —— 否则一块什么都没说的板会被投影出一个
   // 空 design，右栏以为它登记过，于是画出一片「没问题」。
-  if (designIsEmpty(board.design)) return null
+  if (designIsEmpty(board.design)) return SCHEDULE_UNSET
   try {
     const step = nextStep(board, { previous })
     return {
@@ -1180,7 +1251,11 @@ export function boardState(board, paths, revisions, options) {
       : null,
     // 调度：阶段 / 断在哪 / 怎么试 / 已拿到什么证据 / 结清率。
     // 摘要文本读的是同一个对象（见 scheduleOf），所以面板和模型不会各说一套。
-    schedule,
+    //
+    // `SCHEDULE_UNSET` 在这里换成 `null`：Symbol 是 truthy，但它进不了 JSON
+    // （`JSON.stringify` 直接把 Symbol 值丢掉），于是面板收到的不是「还没登记」
+    // 而是**这个字段压根不存在**——前端分不清「没数据」和「字段名改了」。
+    schedule: schedule === SCHEDULE_UNSET ? null : schedule,
     parts: board.parts.map((part) => ({
       id: part.id,
       label: part.label,
