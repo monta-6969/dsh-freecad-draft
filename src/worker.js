@@ -3159,6 +3159,37 @@ function mergeDesign(previous, patch) {
     base.requirements = merged
   }
 
+  // ---- 顶层 inputs / observables：接住，别静默丢掉 -------------------------
+  //
+  // 这两个数组真正的家在 `requirements` 下面（`requirements.inputs` /
+  // `requirements.observables`）——量测、调度都读那里。但**顶层是最自然的写法**：
+  // 谁都会先写 `design:{inputs:[…], observables:[…]}`，因为这两个词本身就是
+  // 「设计状态」里最像顶层概念的两个。
+  //
+  // 以前这么写的结果是：`mergeDesign` 只认 requirements 里那份，
+  // 顶层这两个键被**静默丢掉**，落盘成空数组，然后 `draft_probe` 回头报
+  // 「量不了：没说要量哪一件」——用户明明刚写了要量哪一件。
+  // 「程序把你给的东西丢了，再回头报你没给」是这里最坏的一种组合：
+  // 人会照着提示去补一条**已经写过**的登记，然后发现还是不行。
+  //
+  // 现在接住它（append 语义，和 requirements 里那份同一个 mergeList），
+  // 并且**说一句**「我把它收下了」——收下不说也不行，用户会以为自己写重了。
+  for (const key of ['inputs', 'observables']) {
+    if (patch[key] === undefined) continue
+    const list = listOf(patch[key])
+    if (!list.length) continue
+    const merged = mergeList(
+      listOf(base.requirements[key]),
+      list,
+      `requirements.${key}`,
+      undefined,
+      'part',
+      warnings,
+    )
+    base.requirements[key] = merged
+    warnings.push(`design.${key} 收到顶层写法，已并入 design.requirements.${key}（两个位置是同一份）`)
+  }
+
   // ---- modules（按 id）----------------------------------------------------
   if (patch.modules !== undefined) {
     base.modules = mergeList(base.modules, listOf(patch.modules), 'modules', (item) => normalizeModule(item, warnings), 'id', warnings)

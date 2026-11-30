@@ -13,7 +13,7 @@ import { brepProbe, brepSolid } from './brep.js'
 import { firstBreak, probeMotion, measureText } from './measure.js'
 import * as envelope from './envelope.js'
 import { completionOf, nextStep, nextStepText } from './workflow.js'
-import { invariantViolations, mergeDesign, normalizeDesign } from './design.js'
+import { invariantViolations, mergeDesign, normalizeDesign, emptyDesign } from './design.js'
 import { draftOrder, proposeCandidate, acceptCandidate } from './orders.js'
 import { summarizeOperations, metricsText } from './metrics.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
@@ -11908,6 +11908,56 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
       ],
     }).board
     assert.equal(inspectBoard(off).issues.filter((i) => i.code === 'bore').length, 0, '偏了 7 mm 就不是套装')
+  })
+}
+
+// ---- 设计状态：顶层 inputs / observables 不许被静默丢掉 ----------------------
+{
+  test('design 顶层写 inputs/observables 要接住，不能静默丢', () => {
+    // 这条来自一次真实走通（30 件三轴铣床板）：
+    //
+    //   draft_design { inputs:[{part:"p16",turns:2}],
+    //                  observables:[{part:"p6",frame:"p1",quantity:"displacement"}] }
+    //   → 落盘 design.requirements.inputs = []、observables = []，**一条警告都没有**
+    //   → draft_probe 回头报「量不了：没说要量哪一件」
+    //
+    // 用户明明刚写了要量哪一件。程序把你给的东西丢了，再回头报你没给——
+    // 这是最坏的一种组合：人会照着提示去补一条**已经写过**的登记，然后发现还是不行。
+    //
+    // 根因：这两个数组真正的家在 `requirements` 下面（measure.js / workflow.js 都读那里），
+    // 而 `mergeDesign` 只认 requirements 里那份，顶层这两个键被静默忽略。
+    // 可**顶层是最自然的写法**——它们本身就是设计状态里最像顶层概念的两个。
+    const top = mergeDesign(emptyDesign(), {
+      requirements: { task: 'motion' },
+      inputs: [{ part: 'p16', turns: 2 }],
+      observables: [{ part: 'p6', frame: 'p1', quantity: 'displacement', expect: 10 }],
+    })
+    assert.equal(top.ok, true)
+    assert.equal(top.design.requirements.inputs.length, 1, `顶层 inputs 没接住：${JSON.stringify(top.design.requirements.inputs)}`)
+    assert.equal(top.design.requirements.observables.length, 1, '顶层 observables 没接住')
+    assert.equal(top.design.requirements.inputs[0].part, 'p16')
+    assert.equal(top.design.requirements.inputs[0].turns, 2)
+    assert.equal(top.design.requirements.observables[0].part, 'p6')
+
+    // ⚠ 接住了还得**说一句**。不说的话，用户以为自己写重了/写错了位置。
+    assert.ok(
+      top.warnings.some((w) => /顶层写法/.test(w) && /requirements/.test(w)),
+      `要告诉用户收到了并入了：${JSON.stringify(top.warnings)}`,
+    )
+
+    // 两条路是同一份：分别写顶层和 requirements 里，效果要一样。
+    const nested = mergeDesign(emptyDesign(), {
+      requirements: { task: 'motion', inputs: [{ part: 'p16', turns: 2 }] },
+    })
+    assert.deepEqual(
+      top.design.requirements.inputs.map((i) => i.part),
+      nested.design.requirements.inputs.map((i) => i.part),
+      '顶层写法和 requirements 里写法要落到同一处',
+    )
+
+    // 也别把已有的顶掉：上一轮 requirements 里登记的，这一轮只在顶层补一条，两条都要在。
+    const both = mergeDesign(top.design, { inputs: [{ part: 'p11', turns: 3 }] })
+    assert.deepEqual(both.design.requirements.inputs.map((i) => i.part).sort(), ['p11', 'p16'], '要 merge，不是替换')
   })
 }
 
