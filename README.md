@@ -1122,7 +1122,7 @@ format kind title rev level levelLabel view updatedAt note parts links
 他点中了：p12。「这件」「这个」指的就是它。
 ```
 
-### 四态，一个都不许合并
+### 四种状态必须分开
 
 | 状态 | 该说什么 |
 |---|---|
@@ -1136,6 +1136,12 @@ format kind title rev level levelLabel view updatedAt note parts links
 
 同理，上报太旧（超过 2 分钟）就当没说过——不然关掉窗口第二天开新会话，
 提示词里还写着「用户正在右栏看 rev 85」。
+
+**门闩要看「面板在不在用户面前」，不能看浮窗开关。** 这里栽过一次：
+`if (!ui.open) return` 看着天经地义，但 `ui.open` 只管浮窗，而画板平时住在
+DSH 的右栏标签页里（那时 `ui.open` 被显式置成 false），于是**真机上一次都没上报**，
+而 14 条测试全绿——它们测的是上报函数本身，从没经过这道门闩。
+教训：测「某件事会不会发生」，要覆盖它前面**所有**的开关。
 
 ### 右栏是全局的，「你这块板」得自己认
 
@@ -1222,7 +1228,7 @@ node src/bundle.mjs           # 改了 meshio.js / glb.js 之后跑：重写 mes
 node src/build.mjs           # 改了 src/core.js 之后必须跑：重写 client.js 与 worker.js
 node src/bundle.mjs --check  # 只校验合并产物
 node src/build.mjs --check   # 只校验注入产物，不一致退出码 1
-node --test src/test.mjs     # 512 个测试
+node --test src/test.mjs     # 513 个测试
 ```
 
 `src/client.js`、`src/worker.js`、`src/meshcodec.js` 都是**产物**，不要手改——
