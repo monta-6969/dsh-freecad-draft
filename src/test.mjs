@@ -4524,6 +4524,34 @@ test('一个对话一块板：另一段对话写自己那份，互不覆盖', as
   const peekOther = await peek.execute({ rev: 0 }, { agent: { id: 'sess-1' } })
   assert.equal(peekOther.ok, true)
   assert.doesNotMatch(peekOther.digest, /另一份/, 'peek 只看自己这个会话的板')
+
+  // 反过来：带 board 就要**真的去读那一块**。
+  //
+  // 这一条是 R13d 的核心。真机上模型被告知「用户在看 session-955caf9a 那块板」，
+  // 却没有任何工具收这个键，于是它只能回「我读不到」并连着追问用户三次.
+  // 所以这里不只是断言「参数存在」，而是断言**读回来的确实是另一块板的内容**——
+  // 把 `wantedBoard ? boardDirFor(...) : target.dir` 改成恒等 `target.dir`
+  // 这个变异，第一版就是全绿逃逸的（那时只测了提示词里有没有那行字）。
+  const crossRead = await peek.execute({ board: 'sess-2' }, { agent: { id: 'sess-1' } })
+  assert.equal(crossRead.ok, true, '带 board 读另一块板失败了')
+  assert.match(crossRead.digest, /另一份/, '带 board 却没读到那一块的内容')
+  assert.doesNotMatch(crossRead.digest, /sess-1/, '带 board 还是读回了自己的板')
+
+  // 键写错了：要报「空」而不是崩，也不能悄悄退回自己那块。
+  const ghost = await peek.execute({ board: 'sess-does-not-exist' }, { agent: { id: 'sess-1' } })
+  assert.equal(ghost.ok, true, '读一个不存在的会话键不该抛')
+  assert.equal(ghost.empty, true, '不存在的板要报空，不许拿自己的板顶上')
+
+  // `board` 必须在**声明的 schema** 里。
+  //
+  // 光在 execute 里读 `args.board` 不够：模型的参数是按 schema 校验的，
+  // schema 里没有这个键，它写进来会被丢掉（strict 模式下还会直接报错）——
+  // 而实现里那行 `args.board` 就永远读到空串，等于没做这个功能。
+  // 这个变异（把 schema 里的 `board` 改名）第一版是**全绿逃逸**的。
+  const declared = peek.parameters?.properties?.board
+  assert.ok(declared, 'draft_peek 的 schema 里没有 board 参数——模型写进来会被丢掉')
+  assert.equal(declared.type, 'string', 'board 参数应该是字符串')
+  assert.match(String(declared.description || ''), /session-/, 'board 的说明里要给个键长什么样')
 })
 
 test('listBoards 按更新时间倒序列出所有对话的草稿', async () => {
@@ -13172,19 +13200,30 @@ test('心跳：不动也续命，而且不许打乱上报的先后', async () =>
   assert.equal(posted.length, 4, '排队的心跳没被补发')
   assert.equal(posted[3].body.view, 'front', '补发的不是最新那份')
 
-  // ③ 已经有更新的状态在队列里时，心跳不许把它顶掉。
+  // ③ 心跳重发的必须是**最新**那份状态，不许让 Host 那边倒退。
+  //
+  // 这一条原来写的是「队列里已有的更新那份不许被顶掉」，想用
+  // `if (gazeStore.pending === null)` 来守。写变异时发现：`reportGaze` 里
+  // `lastPayload` 和 `pending` 是同一个对象、同时赋值，所以「pending 比
+  // lastPayload 旧」这个状态**根本不存在**——那个 if 是死代码，
+  // 去掉它一条测试都不红（变异全绿逃逸）。
+  //
+  // 死代码删了，测试也跟着改了：这里守的不再是一个不存在的竞态，
+  // 而是**真正会被违反的不变式**——心跳发出的内容 == 最后一次状态上报的内容。
+  // 把 `gazeStore.pending = payload` 改成 `gazeStore.pending = stale`
+  // （比如复用第一次那份），下面两条都会红。
   context.reportGaze({ view: 'top', explode: false, hidden: [], picked: [] })
   assert.equal(posted.length, 5)
-  // 再改一次：这一份进 `pending`，心跳不许拿「我记得的 top」把它盖掉。
-  context.reportGaze({ view: 'back', explode: false, hidden: [], picked: [] })
+  context.reportGaze({ view: 'back', explode: false, hidden: ['drive'], picked: ['p7'] })
   context.gazeHeartbeat()
-  // **就在这里断言**，不能等 settle 之后再看：settle 会把队列放空，
-  // 那时「被顶掉」和「没被顶掉」两种实现发出的是同一串东西，区别被抹平了。
-  // 这一条一开始就是这么漏出去的——把 `if (pending === null)` 去掉的变异
-  // 全绿逃逸，因为断言写在了 settle 后面。
-  assert.equal(context.gazeStore.pending.view, 'back', '心跳拿旧状态顶掉了刚改成的那一份')
+  // 就在发出去之前看：心跳塞进队列的那一份，必须和刚上报的那一份一模一样。
+  assert.equal(context.gazeStore.pending.view, 'back', '心跳重发的不是最新那次上报（view 倒退了）')
+  assert.deepEqual(context.gazeStore.pending.hidden, ['drive'], '心跳把最新那份的隐藏状态换掉了')
+  assert.deepEqual(context.gazeStore.pending.picked, ['p7'], '心跳把用户选中的件弄丢了')
   await settle()
-  assert.equal(posted[posted.length - 1].body.view, 'back', '心跳用心里的旧样子盖掉了刚改成的那一份')
+  const last = posted[posted.length - 1].body
+  assert.equal(last.view, 'back', '最后落到 Host 的是旧视角')
+  assert.deepEqual(last.picked, ['p7'], '最后落到 Host 的丢了选中件')
 })
 
 

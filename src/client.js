@@ -16676,10 +16676,17 @@ window.__ModuleLoader__.load({
     function gazeHeartbeat() {
       const payload = gazeStore.lastPayload
       if (!payload) return
-      payload.picked = []
-      // 已经有一份更新的在等着发：让它去刷新就够了。用心跳这份更旧的顶上去，
-      // 等于用「我记得的样子」盖掉「他刚刚改成这样」。
-      if (gazeStore.pending === null) gazeStore.pending = payload
+      // 心跳要刷新的**只有时间**，内容就是上一次真正发出去的那份。
+      //
+      // 这里原来有一句 `if (gazeStore.pending === null)`，注释写着「别拿旧样子
+      // 顶掉他刚改成的样子」。写变异测试时发现它是**死代码**：
+      // `reportGaze` 里 `lastPayload` 和 `pending` 是同一个对象、同时赋值，
+      // 所以「pending 非空且比 lastPayload 旧」这个状态根本不存在，
+      // 去掉那个 if 一个测试都红不了（变异 ③ 全绿逃逸就是这个原因）。
+      // **不可达的防御比没有防御更坏**——它让人以为这块已经防住了。
+      // 真正守住顺序的是这条不变式：`lastPayload` 永远是**最新一次状态上报**，
+      // 重发它绝不会让 Host 那边倒退。
+      gazeStore.pending = payload
       flushGaze()
     }
 
