@@ -4733,6 +4733,38 @@ fakeWindow.__ModuleLoader__ = {
   },
 }
 
+// 定时器要记账。
+//
+// 面板里有两个 `setInterval`：一个每 2 秒刷新状态，一个是 R13d 加的心跳。
+// 直接把**真的** setInterval 交给沙箱会有一个很难查的后果：测试全绿，
+// 但 node 进程跑完不退出——因为真定时器让事件循环一直有活干。
+// （实测：514 条变成 518 条全过，进程挂着 40 分钟不结束。）
+//
+// 所以这里换成受控版本：记下每一个还没清掉的计时器，测试末尾可以断言"没有漏"，
+// 同时 process.exit 不会被它们拖住——它们根本不排到真实时间线上。
+const liveTimers = new Map()
+let timerSeq = 0
+const sandboxTimers = {
+  setInterval(fn, ms) {
+    timerSeq += 1
+    const id = timerSeq
+    liveTimers.set(id, { fn, ms, kind: 'interval' })
+    return id
+  },
+  clearInterval(id) {
+    liveTimers.delete(id)
+  },
+  setTimeout(fn, ms) {
+    timerSeq += 1
+    const id = timerSeq
+    liveTimers.set(id, { fn, ms, kind: 'timeout' })
+    return id
+  },
+  clearTimeout(id) {
+    liveTimers.delete(id)
+  },
+}
+
 const sandbox = {
   window: fakeWindow,
   console,
@@ -4742,10 +4774,10 @@ const sandbox = {
   ArrayBuffer,
   atob,
   btoa,
-  setTimeout,
-  clearTimeout,
-  setInterval,
-  clearInterval,
+  setTimeout: sandboxTimers.setTimeout,
+  clearTimeout: sandboxTimers.clearTimeout,
+  setInterval: sandboxTimers.setInterval,
+  clearInterval: sandboxTimers.clearInterval,
   // 面板自己会 fetch 状态、订阅 SSE；测试按需喂它，不用真起服务。
   fetch: async () => {
     throw new Error('test fetch not armed')
@@ -12672,6 +12704,56 @@ test('导出：认不出的格式要报错，不能悄悄当成 STEP', () => {
     assert.doesNotMatch(text, /正在右栏看\*\*这块板\*\*/)
   })
 
+  test('看别的板时给的那条路必须真能走通——不许把人往死路上指', () => {
+    // 真机事故（session-e68a5844）：提示词说了「他在看另一块板」，然后建议
+    // 「先问清，或者用 draft_import 读他给的文件」。两条都是死路：
+    //   · 用户刚打完一句「修复bug」，模型连着追问三次，第三次被取消；
+    //   · draft_import 只认 STL/OBJ/GLB 这类网格，喂 .draftboard 进去
+    //     回的是「认不出这是什么格式」——实测过。
+    // 更根本的是：盘上那份 gaze.json 里**已经写着**那个会话键，
+    // 一条「去问用户」的指引等于把已知信息重新变成未知。
+    const live = normalizeGaze({ board: 'sess-B', sessionId: 'sess-B', rev: 85 }, { now: NOW })
+    const text = gazeText(gazeOf(live, 'sess-A', { now: NOW }), { myKey: 'sess-A' })
+    // 得指名一个**收**这个键的工具，并且把键原样写进去（别让模型自己拼）。
+    assert.match(text, /draft_peek/, '没告诉模型用哪个工具读那块板')
+    assert.match(text, /board:"sess-B"/, '没把那个键原样写进指引里')
+    // 不许再指向 draft_import（它读不了 .draftboard）
+    assert.doesNotMatch(text, /draft_import/)
+    // 不许把「问他」当成出路
+    assert.doesNotMatch(text, /先问清/)
+  })
+
+  test('状态没变也得继续说话：只靠「变了才发」会把上下文饿死', () => {
+    // 这一条是**心跳**的一侧。真机事故（session-e68a5844）：
+    //   第一条消息  距上次上报  15 秒 → 那段话在
+    //   第二条消息  距上次上报 362 秒 → 整段消失
+    // 中间用户一个字没动，所以一次上报都没发生；而 GAZE_STALE_MS 是 120 秒。
+    //
+    // 浏览器那半边的心跳不能在这里测（它在 client.js 里，要 DOM），
+    // 但**这条边界**是纯函数、必须钉住：同样的内容，只是时间不同，
+    // 120 秒内必须还在说话，超过就必须闭嘴。
+    const live = normalizeGaze({ board: 'sess-A', rev: 7, picked: ['p1'] }, { now: NOW })
+    const stillFine = gazeText(gazeOf(live, 'sess-A', { now: NOW + GAZE_STALE_MS - 1000 }), { myKey: 'sess-A' })
+    assert.ok(stillFine, '还没到过期时间就不说话了')
+    assert.match(stillFine, /p1/, '心跳期间内容被弄丢了')
+    // 过了就得闭嘴——浏览器真的关了，这时候说「他在看」才是编。
+    const gone = gazeOf(live, 'sess-A', { now: NOW + GAZE_STALE_MS + 1000 })
+    assert.equal(gazeText(gone, { myKey: 'sess-A' }), null, '过期了还在说他在看')
+  })
+
+  test('心跳刷新的只是时间：内容一个字节都不许变', () => {
+    // 心跳的实现是「把上一份原样再发一次」，所以它只能动 at/atMs。
+    // 如果心跳顺手把 hidden/picked 重置了，用户的选中会在没人动的情况下自己消失——
+    // 这正是「一个看起来无害的保活机制改坏了状态量」那类事故。
+    const first = normalizeGaze({ board: 'sess-A', rev: 9, hidden: ['drive'], picked: ['p3'] }, { now: NOW })
+    const beat = withGaze(first, { ...first, atMs: NOW + 45000, at: new Date(NOW + 45000).toISOString() })
+    assert.deepEqual(beat.hidden, first.hidden)
+    assert.deepEqual(beat.picked, first.picked)
+    assert.equal(beat.board, first.board)
+    assert.equal(beat.rev, first.rev)
+    assert.notEqual(beat.atMs, first.atMs)
+  })
+
   test('不知道自己是哪块板时，两个方向都不许猜', () => {
     // 拿不到会话身份（比如组装时没有 agent）→ 既不能说「就是这块」，
     // 也不能说「不是这块」。两句话都是在编。
@@ -13004,7 +13086,108 @@ test('浏览器侧上报：变了才发、串行不打架、失败不炸', async
   assert.equal(rejections.length, 0, `发失败变成了未处理的拒绝（${rejections.map(String).join('、')}）`)
 })
 
-// ---- 面板的门闩：坐在右栏标签页里也必须上报 ------------------------------
+// ---- 心跳：不动的时候也必须续命 ------------------------------------------
+//
+// 真机 session-e68a5844：用户打开面板、盯着那块板想事儿，然后发消息。
+// 中间什么都没动，所以一次上报都没有；Host 那份超过 `GAZE_STALE_MS`（120 秒）
+// 就判定「浏览器不在了」，整段视线上下文消失，模型说「我读不到」。
+//
+// 光加一个「定期重发」还不够，有两个顺序必须一起守住：
+//   ① 心跳不许绕过串行化——否则它和一次正在飞的状态上报会同时出去，
+//      而 Host 那边是**覆盖**写入，谁后到谁说了算。
+//   ② 已经有更新的状态在等着发时，心跳不许拿「我记得的样子」把它顶掉。
+test('心跳：不动也续命，而且不许打乱上报的先后', async () => {
+  const source = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+  const from = source.indexOf('    const gazeStore = {')
+  const to = source.indexOf('    // 页面卸载时说一声', from)
+  assert.ok(from > 0 && to > from, 'client.js 里找不到上报那一小段（改名了？）')
+  const snippet = source.slice(from, to)
+  assert.match(snippet, /function gazeHeartbeat/, '切出来的那一段里没有 gazeHeartbeat')
+
+  const posted = []
+  const pending = []
+  const sandbox = {
+    GAZE_URL: '/api/freecad-draft/gaze',
+    store: { pinned: 'sess-A', state: { rev: 7, boards: [{ key: 'sess-A', sessionId: 'sess-A' }] } },
+    JSON,
+    Blob: class { constructor(parts) { this.parts = parts } },
+    fetch(url, init) {
+      posted.push({ url, body: JSON.parse(init.body) })
+      return new Promise((resolve) => {
+        pending.push(() => resolve({ ok: true }))
+      })
+    },
+    navigator: { sendBeacon: () => false },
+  }
+  const context = vm.createContext(sandbox)
+  vm.runInContext(
+    `${snippet}\n;this.reportGaze = reportGaze; this.gazeHeartbeat = gazeHeartbeat;`
+      + 'this.GAZE_HEARTBEAT_MS = GAZE_HEARTBEAT_MS; this.gazeStore = gazeStore',
+    context,
+  )
+  const settle = async () => {
+    // 把在飞的那一发放行，并一直放到**队列真的空了**为止。
+    //
+    // 一开始这里只等两个微任务就断言，结果 ③ 稳定红。不是实现慢：
+    // `flushGaze` 里还有一层 `.then(() => { if (pending) flushGaze() })`，
+    // 它排出的下一发要多等一拍才落地。**这是测试自己没等够。**
+    // 「等两拍够不够」取决于实现里套了几层 promise，不该让测试来猜；
+    // 所以改成按状态收尾——实现内部怎么嵌套都不影响这条断言。
+    for (let guard = 0; guard < 20; guard += 1) {
+      while (pending.length) pending.shift()()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      if (!pending.length && !context.gazeStore.inflight && !context.gazeStore.pending) return
+    }
+    throw new Error('上报队列没有收敛（还有没放行的请求）')
+  }
+
+  // 心跳间隔必须明显小于 Host 的过期窗口，否则「续命」本身就来不及。
+  assert.ok(
+    context.GAZE_HEARTBEAT_MS * 2 < GAZE_STALE_MS,
+    `心跳 ${context.GAZE_HEARTBEAT_MS}ms 太慢：Host 那边 ${GAZE_STALE_MS}ms 就作废了`,
+  )
+
+  // 从来没上报过就不用心跳：这时候没有「他还在这儿」可续。
+  context.gazeHeartbeat()
+  assert.equal(posted.length, 0, '还没上报过就发心跳，等于凭空断言他在看')
+
+  context.reportGaze({ view: 'iso', explode: false, hidden: [], picked: [] })
+  assert.equal(posted.length, 1)
+  await settle()
+
+  // ① 状态没变，常规上报会被去重吞掉——但心跳必须真的出去。
+  context.reportGaze({ view: 'iso', explode: false, hidden: [], picked: [] })
+  assert.equal(posted.length, 1, '前提：常规上报按签名去重')
+  context.gazeHeartbeat()
+  assert.equal(posted.length, 2, '心跳被去重吞掉了（Host 那边照样会过期）')
+  assert.deepEqual(posted[1].body, posted[0].body, '心跳重发的不是上一次那份状态')
+  await settle()
+
+  // ② 心跳紧跟着一次正在飞的状态上报时，不许并发飞出去。
+  context.reportGaze({ view: 'front', explode: false, hidden: [], picked: [] })
+  assert.equal(posted.length, 3)
+  context.gazeHeartbeat()
+  assert.equal(posted.length, 3, '心跳绕过了串行化，和状态上报同时飞出去了')
+  await settle()
+  assert.equal(posted.length, 4, '排队的心跳没被补发')
+  assert.equal(posted[3].body.view, 'front', '补发的不是最新那份')
+
+  // ③ 已经有更新的状态在队列里时，心跳不许把它顶掉。
+  context.reportGaze({ view: 'top', explode: false, hidden: [], picked: [] })
+  assert.equal(posted.length, 5)
+  // 再改一次：这一份进 `pending`，心跳不许拿「我记得的 top」把它盖掉。
+  context.reportGaze({ view: 'back', explode: false, hidden: [], picked: [] })
+  context.gazeHeartbeat()
+  // **就在这里断言**，不能等 settle 之后再看：settle 会把队列放空，
+  // 那时「被顶掉」和「没被顶掉」两种实现发出的是同一串东西，区别被抹平了。
+  // 这一条一开始就是这么漏出去的——把 `if (pending === null)` 去掉的变异
+  // 全绿逃逸，因为断言写在了 settle 后面。
+  assert.equal(context.gazeStore.pending.view, 'back', '心跳拿旧状态顶掉了刚改成的那一份')
+  await settle()
+  assert.equal(posted[posted.length - 1].body.view, 'back', '心跳用心里的旧样子盖掉了刚改成的那一份')
+})
+
+
 //
 // 这一条是被真机打醒的。R13 交出去之后，用户开着面板，`gaze.json` 却压根没生成。
 //

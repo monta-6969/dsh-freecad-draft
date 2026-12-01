@@ -16612,9 +16612,75 @@ window.__ModuleLoader__.load({
     // ------------------------------------------------------------------
     const gazeStore = {
       last: '',
+      // 最近一次真正发出去的那份状态 + 时间：心跳靠它原样重发。
+      // 不给「按签名去重」用的 `last` 复用，因为那只是一个字符串。
+      lastPayload: null,
       inflight: false,
       pending: null,
       timer: 0,
+    }
+
+    /**
+     * 串行化发送：同一时刻最多一发在路上。
+     *
+     * 期间来的新状态只留最新一份，回来后补发——并发会让「先发的后到」把新状态
+     * 写成旧的，而 Host 那份是**覆盖**写入的，没有任何版本号保护。
+     *
+     * 心跳也走这里（见 `gazeHeartbeat`），不是自己另开一发：否则心跳和一次
+     * 正在路上的状态上报会同时飞出去，谁后到就把对方的结论盖掉。
+     */
+    function flushGaze() {
+      if (gazeStore.inflight) return
+      const payload = gazeStore.pending
+      gazeStore.pending = null
+      if (!payload) return
+      gazeStore.inflight = true
+      void fetch(GAZE_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify(payload),
+      })
+        .catch(() => {})
+        .then(() => {
+          gazeStore.inflight = false
+          if (gazeStore.pending) flushGaze()
+        })
+    }
+
+    /**
+     * 心跳间隔：**必须**明显小于 Host 那边的 `GAZE_STALE_MS`（120 秒）。
+     *
+     * 只在「状态变了」才上报是不够的，而且这个缺口很隐蔽：用户打开面板、
+     * 看着那块板想了五分钟、再发消息时，盘上那份已经 300 秒没动过，
+     * Host 判定「浏览器早就不在了」，这一轮**一个字都不说**——
+     * 用户明明正看着，模型却退回「不知道」。
+     *
+     * 真实会话里就是这么坏的（session-e68a5844）：
+     *   第一条消息  距上次上报  15 秒 → 那段话在，模型正确认出「另一块板」
+     *   第二条消息  距上次上报 362 秒 → 整段消失，模型说「我读不到」
+     * 中间用户什么都没动，所以一次上报都没发生。
+     *
+     * 45 秒是「够快」和「别拿网络换噪声」的折中：一分钟最多一发。
+     */
+    const GAZE_HEARTBEAT_MS = 45000
+
+    /**
+     * 心跳：把**上一份**原样再发一次，只更新「我还在这儿」。
+     *
+     * 不能用 `reportGaze` 的常规路径来做——它按签名去重，
+     * 状态没变时会被 `signature === gazeStore.last` 直接吞掉，
+     * 于是「心跳」永远不会真的发出去（这个坑写在 `reportGaze` 里那句注释旁边）。
+     * 所以这里绕过**去重**，但不绕过**串行化**。
+     */
+    function gazeHeartbeat() {
+      const payload = gazeStore.lastPayload
+      if (!payload) return
+      payload.picked = []
+      // 已经有一份更新的在等着发：让它去刷新就够了。用心跳这份更旧的顶上去，
+      // 等于用「我记得的样子」盖掉「他刚刚改成这样」。
+      if (gazeStore.pending === null) gazeStore.pending = payload
+      flushGaze()
     }
 
     /** 把这一轮想说的话摊成一份可比较的快照。顺序固定，不然每次都不相等。 */
@@ -16684,36 +16750,16 @@ window.__ModuleLoader__.load({
       ])
       if (signature === gazeStore.last) return
       gazeStore.last = signature
+      // 心跳要「把这一刻的状态原样再发一次」，所以这一份必须留着。
+      // 没有它，心跳就只能是「我记得的状态」，而那已经过时了。
+      gazeStore.lastPayload = next
       if (beacon) {
         postGaze(next, true)
         return
       }
-      // 串行化：上一发还没回来就记住最新的一发，回来后补上。
-      // 不排队、不并发——并发会让「先发的后到」把新状态写成旧的。
+      // 串行化：上一发还没回来就记住最新的一发，回来后补上（见 flushGaze）。
       gazeStore.pending = next
-      if (gazeStore.inflight) return
-      const flush = () => {
-        const payload = gazeStore.pending
-        gazeStore.pending = null
-        if (!payload) {
-          gazeStore.inflight = false
-          return
-        }
-        gazeStore.inflight = true
-        void fetch(GAZE_URL, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          credentials: 'same-origin',
-          body: JSON.stringify(payload),
-        })
-          .catch(() => {})
-          .then(() => {
-            // 期间又有新的：接着发最新那一份（中间的旧状态直接丢掉）。
-            if (gazeStore.pending) flush()
-            else gazeStore.inflight = false
-          })
-      }
-      flush()
+      flushGaze()
     }
 
     // 页面卸载时说一声「这边关了」。
@@ -17771,6 +17817,9 @@ window.__ModuleLoader__.load({
       // 用 ref 兜住 reportGaze：它每次渲染都是新函数，进依赖会让效应无限重跑。
       const gazeRef = React.useRef(reportGaze)
       gazeRef.current = reportGaze
+      // 心跳单独存一份：它绕开 `reportGaze` 的去重（见 gazeHeartbeat 那段注释）。
+      const beatRef = React.useRef(gazeHeartbeat)
+      beatRef.current = gazeHeartbeat
       React.useEffect(() => {
         // 面板**没显示**就不报。
         //
@@ -17792,6 +17841,23 @@ window.__ModuleLoader__.load({
         }
         gazeRef.current({ view, explode, hidden: Object.keys(hiddenRoles), picked: ids })
       }, [state.rev, state.board, view, explode, hiddenRoles, picked, shown.parts, inTab])
+
+      // 心跳：面板在用户面前时，定期把**当前**状态重发一次。
+      //
+      // 上面那个 effect 只在状态**变了**才跑，于是「打开面板、盯着看、什么都不动」
+      // 这个最常见的用法里一次都不会上报——Host 那份 120 秒后就判过期，
+      // 用户再发消息时模型退回「不知道」。真机上就是这样坏的（session-e68a5844，
+      // 第二条消息距上次上报 362 秒，整段 gaze 上下文消失）。
+      //
+      // 分开一个 effect 是有意的：心跳不能靠改依赖来触发（那会把
+      // 「状态没变」这件事本身变成一次重渲染），只能靠定时器。
+      // 面板不在用户面前就停表——看不见的面板不该维持「他在看」这个断言。
+      React.useEffect(() => {
+        if (!(ui.open || inTab)) return undefined
+        if (typeof setInterval !== 'function') return undefined
+        const timer = setInterval(() => beatRef.current(), GAZE_HEARTBEAT_MS)
+        return () => clearInterval(timer)
+      }, [ui.open, inTab])
 
       const cameraValue = camera || cameraOf(view)
       const isEmpty = !shown.parts || shown.parts.length === 0

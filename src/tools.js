@@ -1597,6 +1597,13 @@ export function apply(ctx, rawConfig) {
       additionalProperties: false,
       properties: {
         rev: { type: 'number', description: '要回看的版本号；不给就是最新一版。' },
+        board: {
+          type: 'string',
+          description:
+            '要看**哪一块板**的会话键（形如 session-955caf9a-…）；不给就是本对话自己的板。'
+            + '用户的右栏是全局的，他可能在别的对话里开着一块板再到这里来问——'
+            + '那种情况下系统提示词里那行「用户正在右栏看…」会写出这个键，照抄进来即可。',
+        },
         show_image: { type: 'boolean', description: '同时给一张渲染图（按下面 view/hide 的条件现算）。' },
         view: {
           type: 'string',
@@ -1653,7 +1660,13 @@ export function apply(ctx, rawConfig) {
     async execute(args, exec) {
       try {
         const target = await boardOf(exec)
-        const dir = target.dir
+        // 看**别人的**板：右栏是全局的，用户完全可能一边在 A 对话里看着 B 对话的板
+        // 一边问「这个机构怎么不动」。不给这个参数，模型只有两条路——
+        // 猜（拿自己那块空板当对方的板）或者问用户（他刚说「修复bug」，被追问三次就放弃了）。
+        // 真机上就是这么坏的：gaze 明明白白告诉模型「他在看 session-955caf9a」，
+        // 模型却回「我读不到那块板」——因为没有一个工具**收**这个 key。
+        const wantedBoard = typeof args.board === 'string' ? args.board.trim() : ''
+        const dir = wantedBoard ? boardDirFor(root, wantedBoard) : target.dir
         const wanted = args && Number.isInteger(args.rev) && args.rev > 0 ? args.rev : 0
         const board = wanted ? await readRevision(dir, wanted) : await readBoard(dir)
         if (!board) {
