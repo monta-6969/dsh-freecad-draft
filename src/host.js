@@ -9,91 +9,248 @@
  * 用扫描线填充 + 2× 超采样，纯 JS，不依赖 canvas / OpenGL / 第三方包；
  * 同样的输入得到同样的字节，方便测试与缓存。
  */
-import { deflateSync } from 'node:zlib'
+import { deflateSync, crc32 as zlibCrc32 } from 'node:zlib'
 
 const SUPERSAMPLE = 2
 
-function blendPixel(buffer, offset, rgb, alpha) {
-  if (alpha <= 0) return
-  const srcR = rgb[0]
-  const srcG = rgb[1]
-  const srcB = rgb[2]
-  if (alpha >= 1) {
-    buffer[offset] = srcR
-    buffer[offset + 1] = srcG
-    buffer[offset + 2] = srcB
-    buffer[offset + 3] = 255
-    return
-  }
-  const inv = 1 - alpha
-  buffer[offset] = srcR * alpha + buffer[offset] * inv
-  buffer[offset + 1] = srcG * alpha + buffer[offset + 1] * inv
-  buffer[offset + 2] = srcB * alpha + buffer[offset + 2] * inv
-  buffer[offset + 3] = 255
+const IS_LITTLE_ENDIAN = (() => {
+  const b = new ArrayBuffer(4)
+  new Uint8Array(b).set([1, 2, 3, 4])
+  return new Uint32Array(b)[0] === 0x04030201
+})()
+
+const RGB_CACHE = new Map()
+function cachedRgb(hex) {
+  let rgb = RGB_CACHE.get(hex)
+  if (rgb !== undefined) return rgb
+  rgb = hexToRgb(hex)
+  if (RGB_CACHE.size > 4096) RGB_CACHE.clear()
+  RGB_CACHE.set(hex, rgb)
+  return rgb
+}
+
+let polyCap = 256
+let polyX = new Float64Array(polyCap)
+let polyY = new Float64Array(polyCap)
+let loopCap = 16
+let loopStarts = new Int32Array(loopCap)
+let loopCounts = new Int32Array(loopCap)
+let scanCap = 128
+let scanXs = new Float64Array(scanCap)
+
+function ensurePolyCap(n) {
+  if (n <= polyCap) return
+  while (polyCap < n) polyCap *= 2
+  polyX = new Float64Array(polyCap)
+  polyY = new Float64Array(polyCap)
+}
+
+function ensureLoopCap(n) {
+  if (n <= loopCap) return
+  while (loopCap < n) loopCap *= 2
+  loopStarts = new Int32Array(loopCap)
+  loopCounts = new Int32Array(loopCap)
+}
+
+function ensureScanCap(n) {
+  if (n <= scanCap) return
+  while (scanCap < n) scanCap *= 2
+  scanXs = new Float64Array(scanCap)
 }
 
 /**
- * 奇偶规则填充：loops = [外环, 孔环, 孔环…]。
- * 每行的交点全部收集后按奇偶配对填充，所以面中间被挖掉的孔会真的透出背景 —— 不需要三角化。
+ * 奇偶规则填充：外环 + 可选孔环直接原位变换并光栅化，零逐面数组分配。
  */
-function fillPolygon(buffer, width, height, loops, rgb, alpha) {
+function fillProjectedPolygon(buffer, width, height, outer, holes, scale, offsetX, offsetY, rgb, alpha) {
   if (alpha <= 0) return
+  const holeCount = Array.isArray(holes) ? holes.length : 0
+  const loopTotal = 1 + holeCount
+  ensureLoopCap(loopTotal)
+
+  let totalVerts = outer.length
+  for (let h = 0; h < holeCount; h += 1) totalVerts += holes[h].length
+  if (totalVerts < 3) return
+  ensurePolyCap(totalVerts)
+
+  let vIdx = 0
+  let minX = Infinity
+  let maxX = -Infinity
   let minY = Infinity
   let maxY = -Infinity
-  let total = 0
-  for (const loop of loops) {
-    total += loop.length
-    for (const point of loop) {
-      if (point[1] < minY) minY = point[1]
-      if (point[1] > maxY) maxY = point[1]
+
+  const pushRing = (ring, li) => {
+    const len = ring.length
+    loopStarts[li] = vIdx
+    loopCounts[li] = len
+    for (let k = 0; k < len; k += 1) {
+      const pt = ring[k]
+      const x = pt[0] * scale + offsetX
+      const y = pt[1] * scale + offsetY
+      polyX[vIdx] = x
+      polyY[vIdx] = y
+      vIdx += 1
+      if (x < minX) minX = x
+      if (x > maxX) maxX = x
+      if (y < minY) minY = y
+      if (y > maxY) maxY = y
     }
   }
-  if (total < 3 || !isFinite(minY)) return
+
+  pushRing(outer, 0)
+  for (let h = 0; h < holeCount; h += 1) pushRing(holes[h], h + 1)
+
+  if (!isFinite(minY) || maxX < 0 || minX >= width || maxY < 0 || minY >= height) return
   const firstRow = Math.max(0, Math.floor(minY))
   const lastRow = Math.min(height - 1, Math.ceil(maxY))
-  const crossings = []
+  if (firstRow > lastRow) return
+
+  ensureScanCap(totalVerts)
+  const r = rgb[0]
+  const g = rgb[1]
+  const b = rgb[2]
+  const opaque = alpha >= 1
+  const inv = opaque ? 0 : 1 - alpha
+  const sr = opaque ? r : r * alpha
+  const sg = opaque ? g : g * alpha
+  const sb = opaque ? b : b * alpha
+
   for (let row = firstRow; row <= lastRow; row += 1) {
     const scan = row + 0.5
-    crossings.length = 0
-    for (const loop of loops) {
-      for (let index = 0; index < loop.length; index += 1) {
-        const a = loop[index]
-        const b = loop[(index + 1) % loop.length]
-        if ((a[1] <= scan && b[1] > scan) || (b[1] <= scan && a[1] > scan)) {
-          const t = (scan - a[1]) / (b[1] - a[1])
-          crossings.push(a[0] + t * (b[0] - a[0]))
+    let crossCount = 0
+    for (let li = 0; li < loopTotal; li += 1) {
+      const start = loopStarts[li]
+      const len = loopCounts[li]
+      for (let k = 0; k < len; k += 1) {
+        const ia = start + k
+        const ib = start + (k + 1 === len ? 0 : k + 1)
+        const ay = polyY[ia]
+        const by = polyY[ib]
+        if ((ay <= scan && by > scan) || (by <= scan && ay > scan)) {
+          const ax = polyX[ia]
+          scanXs[crossCount] = ax + ((scan - ay) / (by - ay)) * (polyX[ib] - ax)
+          crossCount += 1
         }
       }
     }
-    if (crossings.length < 2) continue
-    crossings.sort((left, right) => left - right)
-    for (let index = 0; index + 1 < crossings.length; index += 2) {
-      const from = Math.max(0, Math.ceil(crossings[index] - 0.5))
-      const to = Math.min(width - 1, Math.floor(crossings[index + 1] - 0.5))
-      for (let x = from; x <= to; x += 1) blendPixel(buffer, (row * width + x) * 4, rgb, alpha)
+    if (crossCount < 2) continue
+    if (crossCount === 2) {
+      if (scanXs[0] > scanXs[1]) {
+        const t = scanXs[0]
+        scanXs[0] = scanXs[1]
+        scanXs[1] = t
+      }
+    } else {
+      for (let i = 1; i < crossCount; i += 1) {
+        const key = scanXs[i]
+        let j = i - 1
+        while (j >= 0 && scanXs[j] > key) {
+          scanXs[j + 1] = scanXs[j]
+          j -= 1
+        }
+        scanXs[j + 1] = key
+      }
+    }
+    const rowBase = row * width
+    if (opaque) {
+      for (let i = 0; i + 1 < crossCount; i += 2) {
+        const from = Math.max(0, Math.ceil(scanXs[i] - 0.5))
+        const to = Math.min(width - 1, Math.floor(scanXs[i + 1] - 0.5))
+        let off = (rowBase + from) * 4
+        for (let x = from; x <= to; x += 1) {
+          buffer[off] = r
+          buffer[off + 1] = g
+          buffer[off + 2] = b
+          buffer[off + 3] = 255
+          off += 4
+        }
+      }
+    } else {
+      for (let i = 0; i + 1 < crossCount; i += 2) {
+        const from = Math.max(0, Math.ceil(scanXs[i] - 0.5))
+        const to = Math.min(width - 1, Math.floor(scanXs[i + 1] - 0.5))
+        let off = (rowBase + from) * 4
+        for (let x = from; x <= to; x += 1) {
+          buffer[off] = sr + buffer[off] * inv
+          buffer[off + 1] = sg + buffer[off + 1] * inv
+          buffer[off + 2] = sb + buffer[off + 2] * inv
+          buffer[off + 3] = 255
+          off += 4
+        }
+      }
     }
   }
 }
 
-function strokeEdge(buffer, width, height, a, b, rgb, alpha, halfWidth) {
-  const minX = Math.max(0, Math.floor(Math.min(a[0], b[0]) - halfWidth - 1))
-  const maxX = Math.min(width - 1, Math.ceil(Math.max(a[0], b[0]) + halfWidth + 1))
-  const minY = Math.max(0, Math.floor(Math.min(a[1], b[1]) - halfWidth - 1))
-  const maxY = Math.min(height - 1, Math.ceil(Math.max(a[1], b[1]) + halfWidth + 1))
-  const dx = b[0] - a[0]
-  const dy = b[1] - a[1]
+function strokeEdgeCoords(buffer, width, height, ax, ay, bx, by, rgb, alpha, halfWidth) {
+  if (alpha <= 0) return
+  const dx = bx - ax
+  const dy = by - ay
   const lengthSquared = dx * dx + dy * dy
   if (lengthSquared <= 1e-9) return
+
+  const minX = Math.max(0, Math.floor((ax < bx ? ax : bx) - halfWidth - 1))
+  const maxX = Math.min(width - 1, Math.ceil((ax > bx ? ax : bx) + halfWidth + 1))
+  const minY = Math.max(0, Math.floor((ay < by ? ay : by) - halfWidth - 1))
+  const maxY = Math.min(height - 1, Math.ceil((ay > by ? ay : by) + halfWidth + 1))
+  if (minX > maxX || minY > maxY) return
+
+  const invLenSq = 1 / lengthSquared
+  const hwSq = halfWidth * halfWidth
+  const r = rgb[0]
+  const g = rgb[1]
+  const b = rgb[2]
+  const opaque = alpha >= 1
+  const inv = opaque ? 0 : 1 - alpha
+  const sr = opaque ? r : r * alpha
+  const sg = opaque ? g : g * alpha
+  const sb = opaque ? b : b * alpha
+  const horiz = Math.abs(dy) <= 1e-9
+
   for (let y = minY; y <= maxY; y += 1) {
-    for (let x = minX; x <= maxX; x += 1) {
-      const px = x + 0.5 - a[0]
-      const py = y + 0.5 - a[1]
-      let t = (px * dx + py * dy) / lengthSquared
+    const py = y + 0.5 - ay
+    let rowMinX = minX
+    let rowMaxX = maxX
+    if (horiz) {
+      if (Math.abs(py) > halfWidth) continue
+    } else {
+      const uA = (py - halfWidth) / dy
+      const uB = (py + halfWidth) / dy
+      const uLo = uA < uB ? uA : uB
+      const uHi = uA > uB ? uA : uB
+      if (uLo > 1 || uHi < 0) continue
+      const cLo = uLo < 0 ? 0 : uLo
+      const cHi = uHi > 1 ? 1 : uHi
+      const x0 = ax + cLo * dx
+      const x1 = ax + cHi * dx
+      const sMin = (x0 < x1 ? x0 : x1) - halfWidth - 1
+      const sMax = (x0 > x1 ? x0 : x1) + halfWidth + 1
+      rowMinX = Math.max(minX, Math.floor(sMin))
+      rowMaxX = Math.min(maxX, Math.ceil(sMax))
+      if (rowMinX > rowMaxX) continue
+    }
+
+    const rowBase = y * width
+    let off = (rowBase + rowMinX) * 4
+    for (let x = rowMinX; x <= rowMaxX; x += 1) {
+      const px = x + 0.5 - ax
+      let t = (px * dx + py * dy) * invLenSq
       t = t < 0 ? 0 : t > 1 ? 1 : t
       const ex = px - t * dx
       const ey = py - t * dy
-      const distance = Math.sqrt(ex * ex + ey * ey)
-      if (distance <= halfWidth) blendPixel(buffer, (y * width + x) * 4, rgb, alpha)
+      if (ex * ex + ey * ey <= hwSq) {
+        if (opaque) {
+          buffer[off] = r
+          buffer[off + 1] = g
+          buffer[off + 2] = b
+          buffer[off + 3] = 255
+        } else {
+          buffer[off] = sr + buffer[off] * inv
+          buffer[off + 1] = sg + buffer[off + 1] * inv
+          buffer[off + 2] = sb + buffer[off + 2] * inv
+          buffer[off + 3] = 255
+        }
+      }
+      off += 4
     }
   }
 }
@@ -102,6 +259,28 @@ function downsample(source, width, height, factor) {
   const outWidth = Math.floor(width / factor)
   const outHeight = Math.floor(height / factor)
   const target = new Uint8Array(outWidth * outHeight * 4)
+  if (factor === 2) {
+    const stride = width * 4
+    let dst = 0
+    for (let y = 0; y < outHeight; y += 1) {
+      let row0 = (y * 2) * stride
+      let row1 = row0 + stride
+      for (let x = 0; x < outWidth; x += 1) {
+        const r = source[row0] + source[row0 + 4] + source[row1] + source[row1 + 4]
+        const g = source[row0 + 1] + source[row0 + 5] + source[row1 + 1] + source[row1 + 5]
+        const b = source[row0 + 2] + source[row0 + 6] + source[row1 + 2] + source[row1 + 6]
+        target[dst] = (r + 2) >> 2
+        target[dst + 1] = (g + 2) >> 2
+        target[dst + 2] = (b + 2) >> 2
+        target[dst + 3] = 255
+        row0 += 8
+        row1 += 8
+        dst += 4
+      }
+    }
+    return target
+  }
+  const count = factor * factor
   for (let y = 0; y < outHeight; y += 1) {
     for (let x = 0; x < outWidth; x += 1) {
       let r = 0
@@ -115,7 +294,6 @@ function downsample(source, width, height, factor) {
           b += source[offset + 2]
         }
       }
-      const count = factor * factor
       const offset = (y * outWidth + x) * 4
       target[offset] = Math.round(r / count)
       target[offset + 1] = Math.round(g / count)
@@ -139,6 +317,7 @@ const CRC_TABLE = (() => {
 })()
 
 function crc32(bytes) {
+  if (typeof zlibCrc32 === 'function') return zlibCrc32(bytes) >>> 0
   let crc = 0xffffffff
   for (let index = 0; index < bytes.length; index += 1) {
     crc = CRC_TABLE[(crc ^ bytes[index]) & 0xff] ^ (crc >>> 8)
@@ -147,24 +326,32 @@ function crc32(bytes) {
 }
 
 function pngChunk(type, data) {
-  const typeBytes = Buffer.from(type, 'ascii')
-  const length = Buffer.alloc(4)
-  length.writeUInt32BE(data.length, 0)
-  const crcInput = Buffer.concat([typeBytes, data])
-  const crc = Buffer.alloc(4)
-  crc.writeUInt32BE(crc32(crcInput), 0)
-  return Buffer.concat([length, typeBytes, data, crc])
+  const total = 12 + data.length
+  const out = Buffer.allocUnsafe(total)
+  out.writeUInt32BE(data.length, 0)
+  out.write(type, 4, 4, 'ascii')
+  data.copy(out, 8)
+  const crcVal = typeof zlibCrc32 === 'function'
+    ? zlibCrc32(out.subarray(4, 8 + data.length)) >>> 0
+    : crc32(out.subarray(4, 8 + data.length))
+  out.writeUInt32BE(crcVal, 8 + data.length)
+  return out
 }
+
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 
 /** RGBA 缓冲 → PNG Buffer。 */
 export function encodePng(width, height, rgba) {
   const stride = width * 4
-  const raw = Buffer.alloc((stride + 1) * height)
+  const rowBytes = stride + 1
+  const raw = Buffer.allocUnsafe(rowBytes * height)
+  const srcBuf = Buffer.from(rgba.buffer, rgba.byteOffset, rgba.byteLength)
   for (let y = 0; y < height; y += 1) {
-    raw[y * (stride + 1)] = 0
-    Buffer.from(rgba.buffer, rgba.byteOffset + y * stride, stride).copy(raw, y * (stride + 1) + 1)
+    const dstStart = y * rowBytes
+    raw[dstStart] = 0
+    srcBuf.copy(raw, dstStart + 1, y * stride, y * stride + stride)
   }
-  const ihdr = Buffer.alloc(13)
+  const ihdr = Buffer.allocUnsafe(13)
   ihdr.writeUInt32BE(width, 0)
   ihdr.writeUInt32BE(height, 4)
   ihdr[8] = 8
@@ -173,9 +360,9 @@ export function encodePng(width, height, rgba) {
   ihdr[11] = 0
   ihdr[12] = 0
   return Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    PNG_SIG,
     pngChunk('IHDR', ihdr),
-    pngChunk('IDAT', deflateSync(raw, { level: 9 })),
+    pngChunk('IDAT', deflateSync(raw, { level: 6 })),
     pngChunk('IEND', Buffer.alloc(0)),
   ])
 }
@@ -191,43 +378,50 @@ export function renderBoard(board, options) {
   const width = Math.max(64, Math.floor(opts.width || 720))
   const height = Math.max(48, Math.floor(opts.height || 540))
   const padding = typeof opts.padding === 'number' ? opts.padding : 0.1
-  const background = hexToRgb(opts.background || '#f7f8fa')
+  const background = cachedRgb(opts.background || '#f7f8fa')
   const camera = opts.camera || VIEWS[board.view] || VIEWS.iso
   const scene = buildScene(board, camera)
 
   const workWidth = width * SUPERSAMPLE
   const workHeight = height * SUPERSAMPLE
   const buffer = new Uint8Array(workWidth * workHeight * 4)
-  for (let offset = 0; offset < buffer.length; offset += 4) {
-    buffer[offset] = background[0]
-    buffer[offset + 1] = background[1]
-    buffer[offset + 2] = background[2]
-    buffer[offset + 3] = 255
-  }
+  const bg32 = IS_LITTLE_ENDIAN
+    ? ((255 << 24) | (background[2] << 16) | (background[1] << 8) | background[0]) >>> 0
+    : ((background[0] << 24) | (background[1] << 16) | (background[2] << 8) | 255) >>> 0
+  new Uint32Array(buffer.buffer, buffer.byteOffset, buffer.byteLength >>> 2).fill(bg32)
 
   const fit = fitTransform(scene.bbox, workWidth, workHeight, padding)
-  const project = (point) => [point[0] * fit.scale + fit.offsetX, point[1] * fit.scale + fit.offsetY]
+  const scale = fit.scale
+  const offsetX = fit.offsetX
+  const offsetY = fit.offsetY
 
-  for (const item of scene.draw) {
+  for (let i = 0; i < scene.draw.length; i += 1) {
+    const item = scene.draw[i]
     if (item.kind === 'fill') {
-      const loops = [item.p]
-      if (Array.isArray(item.holes)) for (const hole of item.holes) loops.push(hole)
-      fillPolygon(
+      fillProjectedPolygon(
         buffer,
         workWidth,
         workHeight,
-        loops.map((loop) => loop.map(project)),
-        hexToRgb(item.fill),
+        item.p,
+        item.holes,
+        scale,
+        offsetX,
+        offsetY,
+        cachedRgb(item.fill),
         item.alpha,
       )
     } else {
-      strokeEdge(
+      const a = item.a
+      const b = item.b
+      strokeEdgeCoords(
         buffer,
         workWidth,
         workHeight,
-        project(item.a),
-        project(item.b),
-        hexToRgb(item.color),
+        a[0] * scale + offsetX,
+        a[1] * scale + offsetY,
+        b[0] * scale + offsetX,
+        b[1] * scale + offsetY,
+        cachedRgb(item.color),
         item.alpha,
         (item.width * SUPERSAMPLE) / 2,
       )
@@ -836,7 +1030,7 @@ export function digestText(board, paths, options) {
   }
   // 检查：穿模 / 摆放角度 / 传动的轴 / 该贴的没贴住。摘要里直接说出来，
   // 模型不用专门调一次 draft_check 才知道自己画歪了。
-  const checked = inspectBoard(board)
+  const checked = opts0.report || inspectBoard(board)
   const tally = checked.counts
   // 只把 error 计入「检查：」那一行。fitlike 是「几何上重叠但多半是配合」，
   // 一块真实装配上有一百多条；混进这一行，用户看到的永远是「穿模 320」，
@@ -933,21 +1127,26 @@ export function digestText(board, paths, options) {
   // 调度本身走 `scheduleOf` —— 右栏面板读的是**同一个函数**。
   // 以前这里是内联调用，于是面板那边根本没得看；两边各写一遍就一定会分家。
   if (board.design) {
-    const step = scheduleOf(board, opts0.previous)
-    if (step === SCHEDULE_UNSET) {
-      // 还没登记意图。这是**正常的起步状态**，不是故障。
-      //
-      // 以前这里和「调度真的抛了」共用一句话，于是每一块新板的第一行都是
-      // 「调度出错了」——一块三百件的板打开就被告知程序坏了。
-      // 现在说清是什么状态、下一步该做什么（和调度给出的 no-intent 是同一件事，
-      // 只是这一句在**还没法调度**的时候也要能印出来）。
-      lines.push('阶段：还没登记设计意图（调 draft_design 说清要做什么、量谁相对谁）')
-    } else if (step) {
-      const text = nextStepText(step)
+    if (opts0.step && opts0.step.ok && !designIsEmpty(board.design)) {
+      const text = nextStepText(opts0.step)
       if (text) lines.push(text)
     } else {
-      // 调度算崩了不能把整份摘要带走：摘要还要给用户看零件表。
-      lines.push('阶段：（调度出错了：算不出下一步，看右栏面板）')
+      const step = scheduleOf(board, opts0.previous)
+      if (step === SCHEDULE_UNSET) {
+        // 还没登记意图。这是**正常的起步状态**，不是故障。
+        //
+        // 以前这里和「调度真的抛了」共用一句话，于是每一块新板的第一行都是
+        // 「调度出错了」——一块三百件的板打开就被告知程序坏了。
+        // 现在说清是什么状态、下一步该做什么（和调度给出的 no-intent 是同一件事，
+        // 只是这一句在**还没法调度**的时候也要能印出来）。
+        lines.push('阶段：还没登记设计意图（调 draft_design 说清要做什么、量谁相对谁）')
+      } else if (step) {
+        const text = nextStepText(step)
+        if (text) lines.push(text)
+      } else {
+        // 调度算崩了不能把整份摘要带走：摘要还要给用户看零件表。
+        lines.push('阶段：（调度出错了：算不出下一步，看右栏面板）')
+      }
     }
   }
   // 设计状态里的告警单独一行：它们不是几何问题，混进「注意：」会让人以为形状算错了。
@@ -969,7 +1168,7 @@ export function digestText(board, paths, options) {
   //
   // 这一段和调度里的 order-* 分工不同：调度只报**一条**最该做的；
   // 摘要里把这个板上所有在途工单列出来，主代理才不用去翻 design.orders。
-  const orderLines = ordersText(board.design && board.design.orders, board.rev)
+  const orderLines = ordersText(board.design && board.design.orders, board.rev, board)
   if (orderLines) lines.push(`外包：\n${orderLines}`)
   // 子代理画的板：主代理回读到的是「谁画的」，不然它会以为是自己画的。
   const authored = authorshipText(board)

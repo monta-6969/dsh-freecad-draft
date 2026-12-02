@@ -109,11 +109,14 @@ const workerState = {
   frame: null,
   hover: -1,
   scheduled: false,
+  lastKey: '',
+  lastCompiled: null,
   lastMs: 0,
   // 动画：angles 是「这一刻每件转过的弧度」，主线程算好送进来；
   // 这是刻意的分工——动力学在主线程（要能被工具读到），画在这里（要每帧跑）。
   // offsets 是平移件（齿条）沿轴走了多少毫米，和转角分开两套。
   animating: false,
+  posed: false,
   angles: null,
   offsets: null,
   timer: null,
@@ -132,9 +135,17 @@ function workerPaint() {
   workerState.scheduled = false
   const state = workerState
   if (!state.baseCtx || !state.compiled) return
+  const dpr = Math.min(state.dpr || 1, 2)
+  const w = Math.max(1, Math.round(state.width))
+  const h = Math.max(1, Math.round(state.height))
+  const bgCss = state.background && state.background.css ? state.background.css : '#f7f8fa'
+  const key = state.camera.yaw + '|' + state.camera.pitch + '|' + state.zoom + '|' + w + 'x' + h + '@' + dpr + '|' + (state.quality === 'motion' ? 'm' : 's') + '|' + bgCss
+  if (!state.posed && state.lastKey === key && state.lastCompiled === state.compiled) {
+    return
+  }
   const started = Date.now()
   // 每一帧先把几何转到这一帧的姿态，再投影。poseBoard 只动可转件的顶点（这块板 0.3ms）。
-  if (state.angles) poseBoard(state.compiled, state.angles, state.offsets)
+  if (state.angles || state.offsets) poseBoard(state.compiled, state.angles, state.offsets)
   const frame = buildFrame(
     state.compiled,
     state.camera,
@@ -150,6 +161,8 @@ function workerPaint() {
   applyCanvasSize(state.hoverCtx && state.hoverCtx.canvas, deviceWidth, deviceHeight)
   paintFrame(state.baseCtx, frame)
   paintHover(state.hoverCtx, frame, state.hover)
+  state.lastKey = state.posed ? '' : key
+  state.lastCompiled = state.compiled
   state.lastMs = Date.now() - started
 }
 
@@ -183,6 +196,8 @@ self.onmessage = (event) => {
       if (msg.height) state.height = msg.height
       if (msg.dpr) state.dpr = msg.dpr
       if (msg.board) state.compiled = compileBoard(msg.board)
+      state.lastKey = ''
+      state.posed = false
       workerSchedule()
       self.postMessage({ type: 'ready' })
       break
@@ -190,6 +205,9 @@ self.onmessage = (event) => {
     case 'board': {
       workerStopAnimation()
       state.angles = null
+      state.offsets = null
+      state.posed = false
+      state.lastKey = ''
       state.compiled = msg.board ? compileBoard(msg.board) : null
       state.hover = -1
       workerSchedule()
@@ -210,24 +228,19 @@ self.onmessage = (event) => {
     case 'pose': {
       state.angles = msg.angles || null
       state.offsets = msg.offsets || null
-      // 照客户端说的档位画。谁发什么就画什么，不在这里猜状态：
-      // 播放时客户端每帧发 motion，暂停后补一帧 settle，
-      // 之后客户端不再发 pose，普通重绘走 view（档位由拖动状态决定）。
+      state.posed = true
       if (msg.quality) state.quality = msg.quality
-      // 动画帧不做合并：合并了就是掉帧。暂停补帧那一发也走这里（只一帧，几十毫秒可接受）。
       workerPaint()
+      self.postMessage({ type: 'frame-done' })
       break
     }
     // 停动画：把几何转回静止姿态，别停在半路上。
     case 'stop': {
-      // 光把 angles 置空是不够的：poseBoard 是在顶点上**就地**改的，
-      // 置空只表示「以后不再转」，已经转过去的那 40° 还留在顶点里——
-      // 于是停下来的板子停在半路，之后拖视角、改窗口大小，投影的都是这个歪掉的姿态。
-      // 空对象等于「每件转 0°、走 0mm」，poseBoard 会从 rest 上把顶点放回去。
-      // 平移件（齿条）同样要复位，所以 offsets 也要一起传空。
       if ((state.angles || state.offsets) && state.compiled) poseBoard(state.compiled, {}, {})
       state.angles = null
       state.offsets = null
+      state.posed = false
+      state.lastKey = ''
       state.quality = 'settle'
       workerSchedule()
       break

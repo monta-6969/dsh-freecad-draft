@@ -4774,22 +4774,30 @@ function sanitizeId(value) {
   return text
 }
 
+const HEX_BYTE = Array.from({ length: 256 }, (_, i) => (i < 16 ? '0' : '') + i.toString(16))
+
 function hexToRgb(hex) {
   const text = typeof hex === 'string' ? hex : DEFAULT_COLOR
   return [parseInt(text.slice(1, 3), 16), parseInt(text.slice(3, 5), 16), parseInt(text.slice(5, 7), 16)]
 }
 
+function rgbScaledHex(r, g, b, factor) {
+  const cr = Math.round(clamp(r * factor, 0, 255))
+  const cg = Math.round(clamp(g * factor, 0, 255))
+  const cb = Math.round(clamp(b * factor, 0, 255))
+  return '#' + HEX_BYTE[cr] + HEX_BYTE[cg] + HEX_BYTE[cb]
+}
+
 function rgbToHex(rgb) {
-  const part = (value) => {
-    const clamped = Math.round(clamp(value, 0, 255))
-    return (clamped < 16 ? '0' : '') + clamped.toString(16)
-  }
-  return '#' + part(rgb[0]) + part(rgb[1]) + part(rgb[2])
+  return rgbScaledHex(rgb[0], rgb[1], rgb[2], 1)
 }
 
 function scaleColor(hex, factor) {
-  const rgb = hexToRgb(hex)
-  return rgbToHex([rgb[0] * factor, rgb[1] * factor, rgb[2] * factor])
+  const text = typeof hex === 'string' ? hex : DEFAULT_COLOR
+  const r = parseInt(text.slice(1, 3), 16)
+  const g = parseInt(text.slice(3, 5), 16)
+  const b = parseInt(text.slice(5, 7), 16)
+  return rgbScaledHex(r, g, b, factor)
 }
 
 /** 没给齿数时按尺寸猜一个好看的：齿太密在草稿里会糊成一条边。 */
@@ -5340,7 +5348,7 @@ function normalize(input, options) {
   }
 
   const rawParts = input.parts
-  if (!Array.isArray(rawParts) || rawParts.length === 0) {
+  if (!Array.isArray(rawParts) || (rawParts.length === 0 && opts.allowEmpty !== true)) {
     return invalid('parts', 'parts 必须是非空数组，每件至少给 shape 和 dims')
   }
   if (rawParts.length > maxParts) {
@@ -6992,7 +7000,8 @@ function cloneJson(value) {
  *   remove   删掉这一件
  * 不带 op 时：id 已存在 → patch，否则 → add。
  */
-function applyEdits(previous, request) {
+function applyEdits(previous, request, options) {
+  const opts = options || {}
   const input = request && typeof request === 'object' ? request : {}
   const reset = input.reset === true
   const warnings = []
@@ -7061,7 +7070,7 @@ function applyEdits(previous, request) {
     return invalid('parts', 'parts 必须是数组')
   }
   const list = Array.isArray(rawParts) ? rawParts : []
-  if (!reset && base.parts.length === 0 && list.length === 0 && input.links === undefined) {
+  if (!reset && base.parts.length === 0 && list.length === 0 && input.links === undefined && opts.allowEmpty !== true) {
     return invalid('parts', '板上还没有东西，第一版要给 parts')
   }
 
@@ -14869,17 +14878,135 @@ function compileMechs(board) {
   return { overlays, circles, skipped }
 }
 
+const LOCAL_MESH_CACHE_MAX = 512
+const LOCAL_MESH_CACHE = new Map()
+const EXTERNAL_MESH_CACHE = new WeakMap()
+
+function localMeshKey(part) {
+  const dims = part.dims || []
+  const d0 = dims[0] || 0
+  const d1 = dims[1] || 0
+  const d2 = dims[2] || 0
+  const feats = part.features && part.features.length ? JSON.stringify(part.features) : ''
+  return `${part.shape}|${d0},${d1},${d2}|${part.hole || 0}|${part.teeth || 0}|${part.starts || 0}|${part.slots || 0}|${part.helix || 0}|${part.detail || ''}|${feats}`
+}
+
+function buildLocalTopology(mesh) {
+  const verts = mesh.verts || []
+  const faces = mesh.faces || []
+  const vCount = verts.length
+  const fCount = faces.length
+  const vertsFlat = new Float64Array(vCount * 3)
+  for (let i = 0; i < vCount; i += 1) {
+    const pt = verts[i]
+    const o = i * 3
+    vertsFlat[o] = pt[0]
+    vertsFlat[o + 1] = pt[1]
+    vertsFlat[o + 2] = pt[2]
+  }
+  const localNormals = new Float64Array(fCount * 3)
+  const stride = vCount + 1
+  const edgeIndex = new Map()
+  const eA = []
+  const eB = []
+  const eF1 = []
+  const eF2 = []
+  const recordLoop = (indices, fi) => {
+    const len = indices.length
+    for (let k = 0; k < len; k += 1) {
+      const a0 = indices[k]
+      const b0 = indices[k + 1 === len ? 0 : k + 1]
+      const lo = a0 < b0 ? a0 : b0
+      const hi = a0 < b0 ? b0 : a0
+      const key = lo * stride + hi
+      const idx = edgeIndex.get(key)
+      if (idx !== undefined) {
+        eF2[idx] = fi
+      } else {
+        edgeIndex.set(key, eA.length)
+        eA.push(lo)
+        eB.push(hi)
+        eF1.push(fi)
+        eF2.push(-1)
+      }
+    }
+  }
+  for (let fi = 0; fi < fCount; fi += 1) {
+    const face = faces[fi]
+    const n = faceNormal(verts, face.v)
+    const no = fi * 3
+    localNormals[no] = n[0]
+    localNormals[no + 1] = n[1]
+    localNormals[no + 2] = n[2]
+    recordLoop(face.v, fi)
+    if (face.holes) {
+      for (let h = 0; h < face.holes.length; h += 1) recordLoop(face.holes[h], fi)
+    }
+  }
+  const eCount = eA.length
+  const edgeA = Int32Array.from(eA)
+  const edgeB = Int32Array.from(eB)
+  const edgeF1 = Int32Array.from(eF1)
+  const edgeF2 = Int32Array.from(eF2)
+  const edgeCrease = new Uint8Array(eCount)
+  for (let ei = 0; ei < eCount; ei += 1) {
+    const f2 = edgeF2[ei]
+    if (f2 < 0) {
+      edgeCrease[ei] = 1
+    } else {
+      const o1 = edgeF1[ei] * 3
+      const o2 = f2 * 3
+      const dot =
+        localNormals[o1] * localNormals[o2]
+        + localNormals[o1 + 1] * localNormals[o2 + 1]
+        + localNormals[o1 + 2] * localNormals[o2 + 2]
+      edgeCrease[ei] = dot < CREASE_DOT ? 1 : 0
+    }
+  }
+  return { verts, vertsFlat, faces, localNormals, edgeA, edgeB, edgeF1, edgeF2, edgeCrease }
+}
+
+function getCachedLocalTopology(part) {
+  if (part.shape === 'mesh' && part.mesh) {
+    const off = part.meshOffset
+    const offsetKey = Array.isArray(off) ? `${off[0] || 0},${off[1] || 0},${off[2] || 0}` : ''
+    const cached = EXTERNAL_MESH_CACHE.get(part.mesh)
+    if (cached && cached.offsetKey === offsetKey) return cached.topo
+    const topo = buildLocalTopology(externalMesh(part))
+    EXTERNAL_MESH_CACHE.set(part.mesh, { offsetKey, topo })
+    return topo
+  }
+  const key = localMeshKey(part)
+  const cached = LOCAL_MESH_CACHE.get(key)
+  if (cached !== undefined) {
+    LOCAL_MESH_CACHE.delete(key)
+    LOCAL_MESH_CACHE.set(key, cached)
+    return cached
+  }
+  const topo = buildLocalTopology(localMesh(part))
+  if (LOCAL_MESH_CACHE.size >= LOCAL_MESH_CACHE_MAX) {
+    LOCAL_MESH_CACHE.delete(LOCAL_MESH_CACHE.keys().next().value)
+  }
+  LOCAL_MESH_CACHE.set(key, topo)
+  return topo
+}
+
 /**
  * 把一块板编译成世界空间的顶点、面与特征边。相机变化时无需重算。
  */
 function compileBoard(board) {
   const parts = []
   const source = Array.isArray(board && board.parts) ? board.parts : []
+  const sourceById = new Map()
+  for (let i = 0; i < source.length; i += 1) {
+    const p = source[i]
+    if (p && p.id) sourceById.set(p.id, p)
+  }
   // 啮合的齿轮错开半齿：否则两轮的齿顶会一头撞在另一头齿顶上，看着像插在一起。
   const phaseOf = new Map()
   for (const mech of mechsOf(board)) {
     if (mech.kind !== 'mesh') continue
-    const driven = source.find((part) => part.id === mech.b)
+    const driven = sourceById.get(mech.b)
     if (driven && driven.teeth) phaseOf.set(driven.id, 180 / driven.teeth)
   }
   for (let index = 0; index < source.length; index += 1) {
@@ -14909,57 +15036,85 @@ function compileBoard(board) {
       })
       continue
     }
-    const mesh = localMesh(part)
+    const topo = getCachedLocalTopology(part)
     const baseRot = part.rot || [0, 0, 0]
-    const rotation = rotationMatrix([baseRot[0], baseRot[1], baseRot[2] + (phaseOf.get(part.id) || 0)])
+    const rotArr = rotationMatrix([baseRot[0], baseRot[1], baseRot[2] + (phaseOf.get(part.id) || 0)])
+    const r00 = rotArr[0][0], r01 = rotArr[0][1], r02 = rotArr[0][2]
+    const r10 = rotArr[1][0], r11 = rotArr[1][1], r12 = rotArr[1][2]
+    const r20 = rotArr[2][0], r21 = rotArr[2][1], r22 = rotArr[2][2]
     const at = part.at || [0, 0, 0]
-    const verts = mesh.verts.map((point) => {
-      const r = applyMatrix(rotation, point)
-      return [r[0] + at[0], r[1] + at[1], r[2] + at[2]]
-    })
+    const ax = at[0], ay = at[1], az = at[2]
 
-    const faces = mesh.faces.map((face) => {
-      const normal = faceNormal(verts, face.v)
-      const colors = shadeColor(part.color, normal)
-      return {
-        indices: face.v,
-        holes: face.holes || null,
-        inner: face.inner === true,
-        normal,
-        fill: colors.fill,
-        stroke: colors.stroke,
-      }
-    })
+    const srcFlat = topo.vertsFlat
+    const vCount = topo.verts.length
+    const verts = new Array(vCount)
+    const vertsFlat = new Float64Array(vCount * 3)
+    for (let vi = 0; vi < vCount; vi += 1) {
+      const o = vi * 3
+      const lx = srcFlat[o], ly = srcFlat[o + 1], lz = srcFlat[o + 2]
+      const wx = r00 * lx + r01 * ly + r02 * lz + ax
+      const wy = r10 * lx + r11 * ly + r12 * lz + ay
+      const wz = r20 * lx + r21 * ly + r22 * lz + az
+      vertsFlat[o] = wx
+      vertsFlat[o + 1] = wy
+      vertsFlat[o + 2] = wz
+      verts[vi] = [wx, wy, wz]
+    }
 
-    // 特征边：折痕 > 32° 的共边、单面边界边；轮廓边在投影时按相机再判。
-    // 孔环也走同一条路径，所以孔的边缘、内壁和杯口都会自然出现。
-    const edges = new Map()
-    const addEdges = (indices, normal, faceIndex) => {
-      for (let k = 0; k < indices.length; k += 1) {
-        const a = indices[k]
-        const b = indices[(k + 1) % indices.length]
-        const key = a < b ? a + ':' + b : b + ':' + a
-        const existing = edges.get(key)
-        if (existing) {
-          existing.n2 = normal
-          existing.f2 = faceIndex
-        } else {
-          edges.set(key, { a: Math.min(a, b), b: Math.max(a, b), n1: normal, n2: null, f1: faceIndex, f2: -1 })
-        }
+    const baseRgb = hexToRgb(part.color)
+    const br = baseRgb[0], bg = baseRgb[1], bb = baseRgb[2]
+    const partStroke = rgbScaledHex(br, bg, bb, 0.5)
+    const partLight = rgbScaledHex(br, bg, bb, 1.45)
+    const faceStroke = rgbScaledHex(br, bg, bb, 0.52)
+    const lx0 = LIGHT[0], ly0 = LIGHT[1], lz0 = LIGHT[2]
+
+    const topoFaces = topo.faces
+    const fCount = topoFaces.length
+    const localNormals = topo.localNormals
+    const normalsFlat = new Float64Array(fCount * 3)
+    const faces = new Array(fCount)
+    for (let fi = 0; fi < fCount; fi += 1) {
+      const no = fi * 3
+      const nlx = localNormals[no], nly = localNormals[no + 1], nlz = localNormals[no + 2]
+      const nx = r00 * nlx + r01 * nly + r02 * nlz
+      const ny = r10 * nlx + r11 * nly + r12 * nlz
+      const nz = r20 * nlx + r21 * nly + r22 * nlz
+      normalsFlat[no] = nx
+      normalsFlat[no + 1] = ny
+      normalsFlat[no + 2] = nz
+      const lambert = nx * lx0 + ny * ly0 + nz * lz0
+      const fill = rgbScaledHex(br, bg, bb, 0.74 + 0.34 * (lambert > 0 ? lambert : 0))
+      const srcFace = topoFaces[fi]
+      faces[fi] = {
+        indices: srcFace.v,
+        holes: srcFace.holes || null,
+        inner: srcFace.inner === true,
+        normal: [nx, ny, nz],
+        fill,
+        stroke: faceStroke,
       }
     }
-    const addFaceEdges = (face, faceIndex) => {
-      addEdges(face.indices, face.normal, faceIndex)
-      if (face.holes) for (const hole of face.holes) addEdges(hole, face.normal, faceIndex)
-    }
-    for (let faceIndex = 0; faceIndex < faces.length; faceIndex += 1) addFaceEdges(faces[faceIndex], faceIndex)
 
-    // 折痕是相机无关的：两邻面法线夹角 < 32° 就不画。逐帧只再判轮廓。
-    const edgeList = Array.from(edges.values())
-    for (const edge of edgeList) {
-      edge.crease = edge.n2
-        ? edge.n1[0] * edge.n2[0] + edge.n1[1] * edge.n2[1] + edge.n1[2] * edge.n2[2] < CREASE_DOT
-        : true
+    // 特征边与拓扑已缓存：仅生成与公共 API 兼容的 edges 视图 + 保留平坦缓冲供 projectBoard 直读。
+    const tEdgeA = topo.edgeA
+    const tEdgeB = topo.edgeB
+    const tEdgeF1 = topo.edgeF1
+    const tEdgeF2 = topo.edgeF2
+    const tEdgeCrease = topo.edgeCrease
+    const eCount = tEdgeA.length
+    const edgeList = new Array(eCount)
+    for (let ei = 0; ei < eCount; ei += 1) {
+      const f1 = tEdgeF1[ei]
+      const f2 = tEdgeF2[ei]
+      edgeList[ei] = {
+        a: tEdgeA[ei],
+        b: tEdgeB[ei],
+        n1: faces[f1].normal,
+        n2: f2 >= 0 ? faces[f2].normal : null,
+        f1,
+        f2,
+        crease: tEdgeCrease[ei] === 1,
+      }
     }
 
     const ports = (part.ports || []).map((port) => {
@@ -14977,8 +15132,8 @@ function compileBoard(board) {
       id: part.id,
       label: part.label,
       color: part.color,
-      stroke: scaleColor(part.color, 0.5),
-      light: scaleColor(part.color, 1.45),
+      stroke: partStroke,
+      light: partLight,
       alpha: part.alpha,
       confidence: part.confidence,
       dashed: part.confidence < LOW_CONFIDENCE,
@@ -14987,6 +15142,13 @@ function compileBoard(board) {
       edges: edgeList,
       ports,
       center: at,
+      _vertsFlat: vertsFlat,
+      _normalsFlat: normalsFlat,
+      _edgeA: tEdgeA,
+      _edgeB: tEdgeB,
+      _edgeF1: tEdgeF1,
+      _edgeF2: tEdgeF2,
+      _edgeCrease: tEdgeCrease,
       // 动画要用的三样：绕哪根轴转、转心在哪、这件转不转得动。
       // 存的是**世界坐标下的原始顶点**（rest），每帧在它上面重新算，避免误差累积。
       spin: SPIN_SHAPES.includes(part.shape) ? { axis: axisOfPart(part), center: at } : null,
@@ -14994,7 +15156,7 @@ function compileBoard(board) {
       // 有这个字段，poseBoard 就知道这件该平移而不是旋转——哪怕这一帧没给位移
       // （复位时要能把顶点放回去，不能因为「没有 move」就跳过）。
       slide: part.shape === 'rack'
-        ? { axis: [rotationMatrix(part.rot || [0, 0, 0])[0][0], rotationMatrix(part.rot || [0, 0, 0])[1][0], rotationMatrix(part.rot || [0, 0, 0])[2][0]] }
+        ? { axis: [r00, r10, r20] }
         : null,
       rest: null,
     })
@@ -15135,6 +15297,111 @@ function addDashSegments(target, a, b, base, pattern, depths, depth) {
  *   3. 给了 viewport 就按**屏幕像素**剔掉看不见的亚像素面与边——本来也画不出来，
  *      省的是纯开销，不是细节。
  */
+const SORT_COUNTS = new Int32Array(256)
+let sortCap = 0
+let sortIdx = new Int32Array(0)
+let sortTmp = new Int32Array(0)
+let sortKeysHi = new Uint32Array(0)
+let sortKeysLo = new Uint32Array(0)
+let sortDepths = new Float64Array(0)
+let sortDepthsU32 = new Uint32Array(0)
+
+function ensureSortCapacity(n) {
+  if (n <= sortCap) return
+  let cap = sortCap ? sortCap : 4096
+  while (cap < n) cap *= 2
+  sortCap = cap
+  sortIdx = new Int32Array(cap)
+  sortTmp = new Int32Array(cap)
+  sortKeysHi = new Uint32Array(cap)
+  sortKeysLo = new Uint32Array(cap)
+  sortDepths = new Float64Array(cap)
+  sortDepthsU32 = new Uint32Array(sortDepths.buffer)
+}
+
+function radixSortOrder(depthsArr, total) {
+  ensureSortCapacity(total)
+  const depths = sortDepths
+  const u32 = sortDepthsU32
+  const idx = sortIdx
+  const tmp = sortTmp
+  const keysHi = sortKeysHi
+  const keysLo = sortKeysLo
+  const counts = SORT_COUNTS
+
+  let hasNonFinite = false
+  for (let i = 0; i < total; i += 1) {
+    const d = depthsArr[i]
+    if (!Number.isFinite(d)) {
+      hasNonFinite = true
+      break
+    }
+    depths[i] = d === 0 ? 0 : d
+    idx[i] = i
+  }
+  if (hasNonFinite) {
+    const fallback = new Array(total)
+    for (let i = 0; i < total; i += 1) fallback[i] = i
+    fallback.sort((a, b) => depthsArr[a] - depthsArr[b])
+    return fallback
+  }
+
+  for (let i = 0; i < total; i += 1) {
+    const uo = i * 2
+    const lo = u32[uo]
+    const hi = u32[uo + 1]
+    const mask = hi >> 31
+    keysHi[i] = (hi ^ (mask | 0x80000000)) >>> 0
+    keysLo[i] = (lo ^ mask) >>> 0
+  }
+
+  let src = idx
+  let dst = tmp
+  for (let shift = 0; shift < 32; shift += 8) {
+    counts.fill(0)
+    for (let i = 0; i < total; i += 1) {
+      counts[(keysHi[src[i]] >>> shift) & 255] += 1
+    }
+    let skip = false
+    for (let b = 0; b < 256; b += 1) {
+      if (counts[b] === total) {
+        skip = true
+        break
+      }
+    }
+    if (skip) continue
+    let sum = 0
+    for (let b = 0; b < 256; b += 1) {
+      const c = counts[b]
+      counts[b] = sum
+      sum += c
+    }
+    for (let i = 0; i < total; i += 1) {
+      const id = src[i]
+      dst[counts[(keysHi[id] >>> shift) & 255]++] = id
+    }
+    const swap = src
+    src = dst
+    dst = swap
+  }
+
+  // Exact IEEE-754 tie-breaker on the low 32 bits for identical keysHi runs (stable)
+  for (let i = 1; i < total; i += 1) {
+    if (keysHi[src[i]] === keysHi[src[i - 1]]) {
+      const id = src[i]
+      const kh = keysHi[id]
+      const kl = keysLo[id]
+      let j = i - 1
+      while (j >= 0 && keysHi[src[j]] === kh && keysLo[src[j]] > kl) {
+        src[j + 1] = src[j]
+        j -= 1
+      }
+      src[j + 1] = id
+    }
+  }
+  return src
+}
+
 function projectBoard(compiled, camera, options) {
   const cam = camera || VIEWS.iso
   const opts = options || {}
@@ -15155,6 +15422,35 @@ function projectBoard(compiled, camera, options) {
   let maxY = -Infinity
 
   const projectInto = (holder) => {
+    const flat = holder._vertsFlat
+    if (flat) {
+      const count = (flat.length / 3) | 0
+      if (!holder._sx || holder._sx.length < count) {
+        holder._sx = new Float64Array(count)
+        holder._sy = new Float64Array(count)
+        holder._sd = new Float64Array(count)
+      }
+      const sx = holder._sx
+      const sy = holder._sy
+      const sd = holder._sd
+      for (let index = 0; index < count; index += 1) {
+        const o = index * 3
+        const x = flat[o]
+        const y = flat[o + 1]
+        const z = flat[o + 2]
+        const px = x * ux + y * uy + z * uz
+        const py = -(x * vx + y * vy + z * vz)
+        const pd = x * wx + y * wy + z * wz
+        sx[index] = px
+        sy[index] = py
+        sd[index] = pd
+        if (px < minX) minX = px
+        if (px > maxX) maxX = px
+        if (py < minY) minY = py
+        if (py > maxY) maxY = py
+      }
+      return
+    }
     const verts = holder.verts
     const count = verts.length
     if (!holder._sx || holder._sx.length < count) {
@@ -15197,8 +15493,9 @@ function projectBoard(compiled, camera, options) {
     return { x: px, y: py, d: pd }
   }
 
-  for (const part of compiled.parts) projectInto(part)
-  for (const overlay of compiled.overlays || []) projectInto(overlay)
+  for (let i = 0; i < compiled.parts.length; i += 1) projectInto(compiled.parts[i])
+  const compiledOverlays = compiled.overlays || []
+  for (let i = 0; i < compiledOverlays.length; i += 1) projectInto(compiledOverlays[i])
 
   // 分度圆：3D 环在 compile 时算好，逐帧只投影。
   const circleRings = []
@@ -15230,6 +15527,7 @@ function projectBoard(compiled, camera, options) {
   const minArea = fit && finiteNumber(opts.minArea) && opts.minArea > 0 ? opts.minArea : 0
   const minEdge = fit && finiteNumber(opts.minEdge) && opts.minEdge > 0 ? opts.minEdge : 0
   const scaleSq = scale * scale
+  const minEdgeSq = minEdge > 0 ? (minEdge / scale) * (minEdge / scale) : 0
 
   const draw = []
   const depths = []
@@ -15242,24 +15540,37 @@ function projectBoard(compiled, camera, options) {
   for (let partIndex = 0; partIndex < compiled.parts.length; partIndex += 1) {
     const part = compiled.parts[partIndex]
     const faces = part.faces
+    const count = faces.length
+    if (!count && !(part.edges && part.edges.length)) continue
     const sx = part._sx
     const sy = part._sy
     const sd = part._sd
-    const count = faces.length
     if (!part._facing || part._facing.length < count) {
       part._facing = new Float64Array(count)
       part._front = new Uint8Array(count)
     }
     const facing = part._facing
     const front = part._front
-    for (let index = 0; index < count; index += 1) {
-      const normal = faces[index].normal
-      const value = normal[0] * wx + normal[1] * wy + normal[2] * wz
-      facing[index] = value
-      front[index] = value > 0 ? 1 : 0
+    const normalsFlat = part._normalsFlat
+    if (normalsFlat) {
+      for (let index = 0; index < count; index += 1) {
+        const no = index * 3
+        const value = normalsFlat[no] * wx + normalsFlat[no + 1] * wy + normalsFlat[no + 2] * wz
+        facing[index] = value
+        front[index] = value > 0 ? 1 : 0
+      }
+    } else {
+      for (let index = 0; index < count; index += 1) {
+        const normal = faces[index].normal
+        const value = normal[0] * wx + normal[1] * wy + normal[2] * wz
+        facing[index] = value
+        front[index] = value > 0 ? 1 : 0
+      }
     }
 
     const alphaForCull = part.alpha < 0.12 ? 0.12 : part.alpha
+    const partAlpha = part.alpha
+    const areaThreshold = minArea > 0 ? minArea / (scaleSq * alphaForCull) : 0
 
     for (let index = 0; index < count; index += 1) {
       const face = faces[index]
@@ -15271,15 +15582,14 @@ function projectBoard(compiled, camera, options) {
       let depth = 0
       for (let k = 0; k < size; k += 1) depth += sd[indices[k]]
       depth /= size
-      if (minArea > 0) {
-        let double = 0
+      if (areaThreshold > 0) {
+        let dbl = 0
         for (let k = 0; k < size; k += 1) {
           const a = indices[k]
           const b = indices[k + 1 === size ? 0 : k + 1]
-          double += sx[a] * sy[b] - sx[b] * sy[a]
+          dbl += sx[a] * sy[b] - sx[b] * sy[a]
         }
-        const area = Math.abs(double) * 0.5
-        if (area * scaleSq * alphaForCull < minArea) continue
+        if ((dbl < 0 ? -dbl : dbl) * 0.5 < areaThreshold) continue
       }
       const p = new Array(size)
       for (let k = 0; k < size; k += 1) {
@@ -15291,7 +15601,8 @@ function projectBoard(compiled, camera, options) {
         part: partIndex,
         p,
         fill: face.fill,
-        alpha: part.alpha,
+        alpha: partAlpha,
+        d: depth,
       }
       if (face.holes) {
         const holes = new Array(face.holes.length)
@@ -15306,48 +15617,120 @@ function projectBoard(compiled, camera, options) {
         }
         item.holes = holes
       }
-      pushItem(item, depth)
+      draw.push(item)
+      depths.push(depth)
     }
 
-    const edgeAlpha = Math.min(0.95, 0.35 + part.alpha * 0.8)
-    const edgeList = part.edges
-    for (let index = 0; index < edgeList.length; index += 1) {
-      const edge = edgeList[index]
-      const second = edge.f2 === undefined ? -1 : edge.f2
-      let visible
-      if (second < 0) visible = true
-      else {
-        const crease =
-          edge.crease !== undefined
-            ? edge.crease
-            : edge.n1[0] * edge.n2[0] + edge.n1[1] * edge.n2[1] + edge.n1[2] * edge.n2[2] < CREASE_DOT
-        visible = crease || front[edge.f1] !== front[second]
+    const edgeAlpha = Math.min(0.95, 0.35 + partAlpha * 0.8)
+    const partStroke = part.stroke
+    const partLight = part.light
+    const partDashed = part.dashed
+    const eA = part._edgeA
+    if (eA) {
+      const eB = part._edgeB
+      const eF1 = part._edgeF1
+      const eF2 = part._edgeF2
+      const eCr = part._edgeCrease
+      const eLen = eA.length
+      if (partDashed) {
+        const base = { kind: 'edge', part: partIndex, color: partStroke, light: partLight, alpha: edgeAlpha, width: EDGE_WIDTH }
+        for (let index = 0; index < eLen; index += 1) {
+          const f2 = eF2[index]
+          if (f2 >= 0 && !eCr[index] && front[eF1[index]] === front[f2]) continue
+          const ai = eA[index]
+          const bi = eB[index]
+          const ax = sx[ai]
+          const ay = sy[ai]
+          const bx = sx[bi]
+          const by = sy[bi]
+          if (minEdgeSq > 0) {
+            const dx = bx - ax
+            const dy = by - ay
+            if (dx * dx + dy * dy < minEdgeSq) continue
+          }
+          addDashSegments(draw, [ax, ay], [bx, by], base, undefined, depths, (sd[ai] + sd[bi]) * 0.5 + 1e-3)
+        }
+      } else {
+        for (let index = 0; index < eLen; index += 1) {
+          const f2 = eF2[index]
+          if (f2 >= 0 && !eCr[index] && front[eF1[index]] === front[f2]) continue
+          const ai = eA[index]
+          const bi = eB[index]
+          const ax = sx[ai]
+          const ay = sy[ai]
+          const bx = sx[bi]
+          const by = sy[bi]
+          if (minEdgeSq > 0) {
+            const dx = bx - ax
+            const dy = by - ay
+            if (dx * dx + dy * dy < minEdgeSq) continue
+          }
+          const depth = (sd[ai] + sd[bi]) * 0.5 + 1e-3
+          draw.push({
+            kind: 'edge',
+            part: partIndex,
+            color: partStroke,
+            light: partLight,
+            alpha: edgeAlpha,
+            width: EDGE_WIDTH,
+            a: [ax, ay],
+            b: [bx, by],
+            d: depth,
+          })
+          depths.push(depth)
+        }
       }
-      if (!visible) continue
-      const ai = edge.a
-      const bi = edge.b
-      const ax = sx[ai]
-      const ay = sy[ai]
-      const bx = sx[bi]
-      const by = sy[bi]
-      if (minEdge > 0) {
-        const dx = bx - ax
-        const dy = by - ay
-        if (dx * dx + dy * dy < (minEdge / scale) * (minEdge / scale)) continue
-      }
-      const base = {
-        kind: 'edge',
-        part: partIndex,
-        color: part.stroke,
-        light: part.light,
-        alpha: edgeAlpha,
-        width: EDGE_WIDTH,
-      }
-      const depth = (sd[ai] + sd[bi]) / 2 + 1e-3
-      if (part.dashed) addDashSegments(draw, [ax, ay], [bx, by], base, undefined, depths, depth)
-      else {
-        const item = { ...base, a: [ax, ay], b: [bx, by] }
-        pushItem(item, depth)
+    } else {
+      const edgeList = part.edges
+      for (let index = 0; index < edgeList.length; index += 1) {
+        const edge = edgeList[index]
+        const second = edge.f2 === undefined ? -1 : edge.f2
+        let visible
+        if (second < 0) visible = true
+        else {
+          const crease =
+            edge.crease !== undefined
+              ? edge.crease
+              : edge.n1[0] * edge.n2[0] + edge.n1[1] * edge.n2[1] + edge.n1[2] * edge.n2[2] < CREASE_DOT
+          visible = crease || front[edge.f1] !== front[second]
+        }
+        if (!visible) continue
+        const ai = edge.a
+        const bi = edge.b
+        const ax = sx[ai]
+        const ay = sy[ai]
+        const bx = sx[bi]
+        const by = sy[bi]
+        if (minEdgeSq > 0) {
+          const dx = bx - ax
+          const dy = by - ay
+          if (dx * dx + dy * dy < minEdgeSq) continue
+        }
+        const depth = (sd[ai] + sd[bi]) * 0.5 + 1e-3
+        if (partDashed) {
+          addDashSegments(
+            draw,
+            [ax, ay],
+            [bx, by],
+            { kind: 'edge', part: partIndex, color: partStroke, light: partLight, alpha: edgeAlpha, width: EDGE_WIDTH },
+            undefined,
+            depths,
+            depth,
+          )
+        } else {
+          draw.push({
+            kind: 'edge',
+            part: partIndex,
+            color: partStroke,
+            light: partLight,
+            alpha: edgeAlpha,
+            width: EDGE_WIDTH,
+            a: [ax, ay],
+            b: [bx, by],
+            d: depth,
+          })
+          depths.push(depth)
+        }
       }
     }
   }
@@ -15531,10 +15914,7 @@ function projectBoard(compiled, camera, options) {
 
   const total = draw.length
   if (total > 1) {
-    const order = new Array(total)
-    for (let index = 0; index < total; index += 1) order[index] = index
-    const depthBuffer = Float64Array.from(depths)
-    order.sort((a, b) => depthBuffer[a] - depthBuffer[b])
+    const order = radixSortOrder(depths, total)
     const sorted = new Array(total)
     for (let index = 0; index < total; index += 1) sorted[index] = draw[order[index]]
     if (!isFinite(minX)) {
@@ -15617,27 +15997,49 @@ function poseBoard(compiled, angles, offsets) {
   const moves = offsets || {}
   for (const part of compiled.parts) {
     // 平移件（齿条）：它没有 spin，但要沿轴挪。位移同样从 rest 上算，不累积。
-    //
-    // 注意这里是 `part.slide || moves[part.id]`，不是只看 moves：
-    // 复位时传进来的是空对象（表示「每件走 0mm」），如果只认 moves，
-    // 已经挪过去的齿条就再也不回来了——和当年 `if (!angle) continue` 是同一个坑。
     const move = moves[part.id]
     if (part.slide) {
       if (!part.rest) {
         part.rest = part.verts.map((v) => [v[0], v[1], v[2]])
         part.restNormals = part.faces.map((face) => [face.normal[0], face.normal[1], face.normal[2]])
+        if (part._vertsFlat) part._restVertsFlat = Float64Array.from(part._vertsFlat)
+        if (part._normalsFlat) part._restNormalsFlat = Float64Array.from(part._normalsFlat)
       }
       const axis = (move && move.axis) || part.slide.axis || [0, 0, 1]
       const dir = normalize3(axis)
       const shift = move && finiteNumber(move.distance) ? move.distance : 0
+      const sx0 = dir[0] * shift
+      const sy0 = dir[1] * shift
+      const sz0 = dir[2] * shift
       const verts = part.verts
       const rest = part.rest
-      for (let index = 0; index < rest.length; index += 1) {
-        verts[index][0] = rest[index][0] + dir[0] * shift
-        verts[index][1] = rest[index][1] + dir[1] * shift
-        verts[index][2] = rest[index][2] + dir[2] * shift
+      const vFlat = part._vertsFlat
+      const rFlat = part._restVertsFlat
+      if (vFlat && rFlat) {
+        for (let index = 0; index < rest.length; index += 1) {
+          const o = index * 3
+          const vx = rFlat[o] + sx0
+          const vy = rFlat[o + 1] + sy0
+          const vz = rFlat[o + 2] + sz0
+          vFlat[o] = vx
+          vFlat[o + 1] = vy
+          vFlat[o + 2] = vz
+          verts[index][0] = vx
+          verts[index][1] = vy
+          verts[index][2] = vz
+        }
+      } else {
+        for (let index = 0; index < rest.length; index += 1) {
+          verts[index][0] = rest[index][0] + sx0
+          verts[index][1] = rest[index][1] + sy0
+          verts[index][2] = rest[index][2] + sz0
+        }
       }
-      // 平移不改法线，但 rest 可能刚建好，把法线放回去以防上一帧转过。
+      const nFlat = part._normalsFlat
+      const rnFlat = part._restNormalsFlat
+      if (nFlat && rnFlat) {
+        nFlat.set(rnFlat)
+      }
       for (let index = 0; index < part.faces.length; index += 1) {
         const n = part.restNormals[index]
         part.faces[index].normal[0] = n[0]
@@ -15647,41 +16049,81 @@ function poseBoard(compiled, angles, offsets) {
       continue
     }
     if (!part.spin) continue
-    // 注意不能写 `if (!angle) continue`：角度为 0 正是「转回原位」，
-    // 跳过它就再也回不去了——实测转 90° 再转回 0，顶点会停在 90° 的位置。
     const angle = finiteNumber(map[part.id]) ? map[part.id] : 0
     if (!part.rest) {
       part.rest = part.verts.map((v) => [v[0], v[1], v[2]])
       part.restNormals = part.faces.map((face) => [face.normal[0], face.normal[1], face.normal[2]])
+      if (part._vertsFlat) part._restVertsFlat = Float64Array.from(part._vertsFlat)
+      if (part._normalsFlat) part._restNormalsFlat = Float64Array.from(part._normalsFlat)
     }
     const axis = normalize3(part.spin.axis)
+    const ax = axis[0], ay = axis[1], az = axis[2]
     const center = part.spin.center
+    const cx0 = center[0], cy0 = center[1], cz0 = center[2]
     const cos = Math.cos(angle)
     const sin = Math.sin(angle)
+    const oneMinusCos = 1 - cos
     // Rodrigues：v' = v·cosθ + (k×v)·sinθ + k(k·v)(1−cosθ)，再平移到转心。
     const verts = part.verts
     const rest = part.rest
-    for (let index = 0; index < rest.length; index += 1) {
-      const source = rest[index]
-      const x = source[0] - center[0]
-      const y = source[1] - center[1]
-      const z = source[2] - center[2]
-      const dot = axis[0] * x + axis[1] * y + axis[2] * z
-      const cx = axis[1] * z - axis[2] * y
-      const cy = axis[2] * x - axis[0] * z
-      const cz = axis[0] * y - axis[1] * x
-      const k = dot * (1 - cos)
-      verts[index][0] = center[0] + x * cos + cx * sin + axis[0] * k
-      verts[index][1] = center[1] + y * cos + cy * sin + axis[1] * k
-      verts[index][2] = center[2] + z * cos + cz * sin + axis[2] * k
+    const vFlat = part._vertsFlat
+    const rFlat = part._restVertsFlat
+    if (vFlat && rFlat) {
+      for (let index = 0; index < rest.length; index += 1) {
+        const o = index * 3
+        const x = rFlat[o] - cx0
+        const y = rFlat[o + 1] - cy0
+        const z = rFlat[o + 2] - cz0
+        const k = (ax * x + ay * y + az * z) * oneMinusCos
+        const vx = cx0 + x * cos + (ay * z - az * y) * sin + ax * k
+        const vy = cy0 + y * cos + (az * x - ax * z) * sin + ay * k
+        const vz = cz0 + z * cos + (ax * y - ay * x) * sin + az * k
+        vFlat[o] = vx
+        vFlat[o + 1] = vy
+        vFlat[o + 2] = vz
+        verts[index][0] = vx
+        verts[index][1] = vy
+        verts[index][2] = vz
+      }
+    } else {
+      for (let index = 0; index < rest.length; index += 1) {
+        const source = rest[index]
+        const x = source[0] - cx0
+        const y = source[1] - cy0
+        const z = source[2] - cz0
+        const k = (ax * x + ay * y + az * z) * oneMinusCos
+        verts[index][0] = cx0 + x * cos + (ay * z - az * y) * sin + ax * k
+        verts[index][1] = cy0 + y * cos + (az * x - ax * z) * sin + ay * k
+        verts[index][2] = cz0 + z * cos + (ax * y - ay * x) * sin + az * k
+      }
     }
-    // 法线同样转一下；拓扑没变，边表不用动（边的可见性由法线判，投影时现算）。
-    for (let index = 0; index < part.faces.length; index += 1) {
-      const face = part.faces[index]
-      const n = part.restNormals[index]
-      face.normal[0] = n[0] * cos + (axis[1] * n[2] - axis[2] * n[1]) * sin + axis[0] * (axis[0] * n[0] + axis[1] * n[1] + axis[2] * n[2]) * (1 - cos)
-      face.normal[1] = n[1] * cos + (axis[2] * n[0] - axis[0] * n[2]) * sin + axis[1] * (axis[0] * n[0] + axis[1] * n[1] + axis[2] * n[2]) * (1 - cos)
-      face.normal[2] = n[2] * cos + (axis[0] * n[1] - axis[1] * n[0]) * sin + axis[2] * (axis[0] * n[0] + axis[1] * n[1] + axis[2] * n[2]) * (1 - cos)
+    const nFlat = part._normalsFlat
+    const rnFlat = part._restNormalsFlat
+    if (nFlat && rnFlat) {
+      for (let index = 0; index < part.faces.length; index += 1) {
+        const no = index * 3
+        const n0 = rnFlat[no], n1 = rnFlat[no + 1], n2 = rnFlat[no + 2]
+        const k = (ax * n0 + ay * n1 + az * n2) * oneMinusCos
+        const rnx = n0 * cos + (ay * n2 - az * n1) * sin + ax * k
+        const rny = n1 * cos + (az * n0 - ax * n2) * sin + ay * k
+        const rnz = n2 * cos + (ax * n1 - ay * n0) * sin + az * k
+        nFlat[no] = rnx
+        nFlat[no + 1] = rny
+        nFlat[no + 2] = rnz
+        const fn = part.faces[index].normal
+        fn[0] = rnx
+        fn[1] = rny
+        fn[2] = rnz
+      }
+    } else {
+      for (let index = 0; index < part.faces.length; index += 1) {
+        const face = part.faces[index]
+        const n = part.restNormals[index]
+        const k = (ax * n[0] + ay * n[1] + az * n[2]) * oneMinusCos
+        face.normal[0] = n[0] * cos + (ay * n[2] - az * n[1]) * sin + ax * k
+        face.normal[1] = n[1] * cos + (az * n[0] - ax * n[2]) * sin + ay * k
+        face.normal[2] = n[2] * cos + (ax * n[1] - ay * n[0]) * sin + az * k
+      }
     }
   }
   return compiled
@@ -15896,7 +16338,7 @@ function strokeStyleOf(item, dark) {
 }
 
 /**
- * 投影 + 生成「图元 + 样式串」。不建 Path2D —— 一万多个对象的光分配和 GC 就是十几毫秒。
+ * 投影 + 生成「图元 + 样式串」。平行 styles 数组 + 非重叠连续批次绘制。
  * @param {object} compiled compileBoard 的结果
  * @param {{yaw:number,pitch:number}} camera
  * @param {number} zoom
@@ -15915,24 +16357,43 @@ function buildFrame(compiled, camera, zoom, size, quality, background) {
     minArea: tier.minArea / (zoom * zoom),
     minEdge: tier.minEdge / zoom,
   })
-  const fit = fitTransform(scene.bbox, width, height, 0.12)
-  const scale = fit.scale * zoom
-  const centerX = (scene.bbox.minX + scene.bbox.maxX) / 2
-  const centerY = (scene.bbox.minY + scene.bbox.maxY) / 2
-  const offsetX = width / 2 - centerX * scale
-  const offsetY = height / 2 - centerY * scale
+  const baseScale = scene.scale !== undefined ? scene.scale : fitTransform(scene.bbox, width, height, 0.12).scale
+  const scale = baseScale * zoom
+  const centerX = (scene.bbox.minX + scene.bbox.maxX) * 0.5
+  const centerY = (scene.bbox.minY + scene.bbox.maxY) * 0.5
+  const offsetX = width * 0.5 - centerX * scale
+  const offsetY = height * 0.5 - centerY * scale
   const dark = !!(background && background.dark)
-  const draw = new Array(scene.draw.length)
-  for (let index = 0; index < scene.draw.length; index += 1) {
-    const item = scene.draw[index]
-    draw[index] = { item, style: item.kind === 'fill' ? fillStyleOf(item) : strokeStyleOf(item, dark) }
+  const draw = scene.draw
+  const total = draw.length
+  const styles = new Array(total)
+  const partLimit = (compiled && Array.isArray(compiled.parts) ? compiled.parts.length : 0) + 4
+  const seen = new Uint8Array(partLimit)
+  let partCount = 0
+  let extraSeen = null
+  for (let index = 0; index < total; index += 1) {
+    const item = draw[index]
+    styles[index] = item.kind === 'fill' ? fillStyleOf(item) : strokeStyleOf(item, dark)
+    const p = item.part
+    if (p >= 0 && p < partLimit) {
+      if (!seen[p]) {
+        seen[p] = 1
+        partCount += 1
+      }
+    } else {
+      if (!extraSeen) extraSeen = new Set()
+      if (!extraSeen.has(p)) {
+        extraSeen.add(p)
+        partCount += 1
+      }
+    }
   }
   return {
     key: `${camera.yaw}|${camera.pitch}|${zoom}|${width}x${height}@${dpr}|${motion ? 'm' : 's'}`,
     compiled,
     quality: motion ? 'motion' : 'settle',
-    items: draw.length,
-    parts: scene.draw.length ? new Set(scene.draw.map((item) => item.part)).size : 0,
+    items: total,
+    parts: partCount,
     width,
     height,
     dpr,
@@ -15941,6 +16402,7 @@ function buildFrame(compiled, camera, zoom, size, quality, background) {
     offsetX,
     offsetY,
     draw,
+    styles,
   }
 }
 
@@ -15953,34 +16415,154 @@ function traceLoop(context, loop, scale, offsetX, offsetY) {
   context.closePath()
 }
 
-/** 画整块板。ctx 的 canvas 尺寸必须是 width*dpr × height*dpr。 */
-function paintFrame(context, frame) {
-  context.setTransform(1, 0, 0, 1, 0, 0)
-  context.fillStyle = frame.background.css
-  context.fillRect(0, 0, Math.round(frame.width * frame.dpr), Math.round(frame.height * frame.dpr))
-  context.setTransform(frame.dpr, 0, 0, frame.dpr, 0, 0)
-  context.lineJoin = 'round'
-  context.lineCap = 'round'
-  const scale = frame.scale
-  const offsetX = frame.offsetX
-  const offsetY = frame.offsetY
-  for (let index = 0; index < frame.draw.length; index += 1) {
-    const entry = frame.draw[index]
-    const item = entry.item
-    context.beginPath()
-    if (item.kind === 'fill') {
-      traceLoop(context, item.p, scale, offsetX, offsetY)
-      if (item.holes) for (const hole of item.holes) traceLoop(context, hole, scale, offsetX, offsetY)
-      context.fillStyle = entry.style
+function traceLoopScaled(context, loop, scale, offsetX, offsetY) {
+  const len = loop.length
+  if (!len) return
+  context.moveTo(loop[0][0] * scale + offsetX, loop[0][1] * scale + offsetY)
+  for (let index = 1; index < len; index += 1) {
+    context.lineTo(loop[index][0] * scale + offsetX, loop[index][1] * scale + offsetY)
+  }
+  context.closePath()
+}
+
+function paintItemsBatched(context, draw, styles, scale, offsetX, offsetY, filterPart) {
+  if (!(scale > 0)) return
+  const fillEps = 1 / scale
+  const edgePadBase = 0.5 / scale
+  const len = draw.length
+  let batchKind = ''
+  let batchStyle = ''
+  let batchWidth = 0
+  let curFill = ''
+  let curStroke = ''
+  let curLineWidth = -1
+  let bMinX = 0
+  let bMaxX = 0
+  let bMinY = 0
+  let bMaxY = 0
+
+  const flush = () => {
+    if (batchKind === 'fill') {
+      if (curFill !== batchStyle) {
+        context.fillStyle = batchStyle
+        curFill = batchStyle
+      }
       context.fill('evenodd')
-    } else {
-      context.moveTo(item.a[0] * scale + offsetX, item.a[1] * scale + offsetY)
-      context.lineTo(item.b[0] * scale + offsetX, item.b[1] * scale + offsetY)
-      context.strokeStyle = entry.style
-      context.lineWidth = item.width
+    } else if (batchKind === 'edge') {
+      if (curStroke !== batchStyle) {
+        context.strokeStyle = batchStyle
+        curStroke = batchStyle
+      }
+      if (curLineWidth !== batchWidth) {
+        context.lineWidth = batchWidth
+        curLineWidth = batchWidth
+      }
       context.stroke()
     }
+    batchKind = ''
   }
+
+  for (let index = 0; index < len; index += 1) {
+    const item = draw[index]
+    if (filterPart >= 0 && item.part !== filterPart) continue
+    const style = styles[index]
+    if (item.kind === 'fill') {
+      if (item.holes) {
+        flush()
+        context.beginPath()
+        traceLoopScaled(context, item.p, scale, offsetX, offsetY)
+        const holes = item.holes
+        for (let h = 0; h < holes.length; h += 1) traceLoopScaled(context, holes[h], scale, offsetX, offsetY)
+        if (curFill !== style) {
+          context.fillStyle = style
+          curFill = style
+        }
+        context.fill('evenodd')
+        continue
+      }
+      const p = item.p
+      const pLen = p.length
+      if (!pLen) continue
+      let minX = p[0][0]
+      let maxX = minX
+      let minY = p[0][1]
+      let maxY = minY
+      for (let k = 1; k < pLen; k += 1) {
+        const px = p[k][0]
+        const py = p[k][1]
+        if (px < minX) minX = px
+        else if (px > maxX) maxX = px
+        if (py < minY) minY = py
+        else if (py > maxY) maxY = py
+      }
+      if (
+        batchKind === 'fill'
+        && batchStyle === style
+        && (maxX < bMinX - fillEps || minX > bMaxX + fillEps || maxY < bMinY - fillEps || minY > bMaxY + fillEps)
+      ) {
+        if (minX < bMinX) bMinX = minX
+        if (maxX > bMaxX) bMaxX = maxX
+        if (minY < bMinY) bMinY = minY
+        if (maxY > bMaxY) bMaxY = maxY
+      } else {
+        flush()
+        context.beginPath()
+        batchKind = 'fill'
+        batchStyle = style
+        bMinX = minX
+        bMaxX = maxX
+        bMinY = minY
+        bMaxY = maxY
+      }
+      traceLoopScaled(context, p, scale, offsetX, offsetY)
+    } else {
+      const a = item.a
+      const b = item.b
+      const ax = a[0]
+      const ay = a[1]
+      const bx = b[0]
+      const by = b[1]
+      const pad = (item.width / scale) * 0.5 + edgePadBase
+      const minX = (ax < bx ? ax : bx) - pad
+      const maxX = (ax > bx ? ax : bx) + pad
+      const minY = (ay < by ? ay : by) - pad
+      const maxY = (ay > by ? ay : by) + pad
+      if (
+        batchKind === 'edge'
+        && batchStyle === style
+        && batchWidth === item.width
+        && (maxX < bMinX || minX > bMaxX || maxY < bMinY || minY > bMaxY)
+      ) {
+        if (minX < bMinX) bMinX = minX
+        if (maxX > bMaxX) bMaxX = maxX
+        if (minY < bMinY) bMinY = minY
+        if (maxY > bMaxY) bMaxY = maxY
+      } else {
+        flush()
+        context.beginPath()
+        batchKind = 'edge'
+        batchStyle = style
+        batchWidth = item.width
+        bMinX = minX
+        bMaxX = maxX
+        bMinY = minY
+        bMaxY = maxY
+      }
+      context.moveTo(ax * scale + offsetX, ay * scale + offsetY)
+      context.lineTo(bx * scale + offsetX, by * scale + offsetY)
+    }
+  }
+  flush()
+}
+
+/** 画整块板。ctx 的 canvas 尺寸必须是 width*dpr × height*dpr。 */
+function paintFrame(context, frame) {
+  context.setTransform(frame.dpr, 0, 0, frame.dpr, 0, 0)
+  context.fillStyle = frame.background.css
+  context.fillRect(0, 0, frame.width, frame.height)
+  context.lineJoin = 'round'
+  context.lineCap = 'round'
+  paintItemsBatched(context, frame.draw, frame.styles, frame.scale, frame.offsetX, frame.offsetY, -1)
 }
 
 /** 悬停叠加层：盖一层背景色（别人淡出），再把悬停零件按原样画一遍。 */
@@ -15997,27 +16579,7 @@ function paintHover(context, frame, hover) {
   context.globalAlpha = 1
   context.lineJoin = 'round'
   context.lineCap = 'round'
-  const scale = frame.scale
-  const offsetX = frame.offsetX
-  const offsetY = frame.offsetY
-  for (let index = 0; index < frame.draw.length; index += 1) {
-    const entry = frame.draw[index]
-    const item = entry.item
-    if (item.part !== hover) continue
-    context.beginPath()
-    if (item.kind === 'fill') {
-      traceLoop(context, item.p, scale, offsetX, offsetY)
-      if (item.holes) for (const hole of item.holes) traceLoop(context, hole, scale, offsetX, offsetY)
-      context.fillStyle = entry.style
-      context.fill('evenodd')
-    } else {
-      context.moveTo(item.a[0] * scale + offsetX, item.a[1] * scale + offsetY)
-      context.lineTo(item.b[0] * scale + offsetX, item.b[1] * scale + offsetY)
-      context.strokeStyle = entry.style
-      context.lineWidth = item.width
-      context.stroke()
-    }
-  }
+  paintItemsBatched(context, frame.draw, frame.styles, frame.scale, frame.offsetX, frame.offsetY, hover)
 }
 
 /** 解析式拾取：屏幕坐标反变换回世界坐标，从最前面往后找。 */
@@ -16027,17 +16589,43 @@ function hitAt(frame, x, y) {
   const wx = (x - frame.offsetX) / scale
   const wy = (y - frame.offsetY) / scale
   const tol = 3.5 / scale
+  const draw = frame.draw
   let best = -1
   let bestDepth = -Infinity
-  for (let index = frame.draw.length - 1; index >= 0; index -= 1) {
-    const item = frame.draw[index].item
+  for (let index = draw.length - 1; index >= 0; index -= 1) {
+    const entry = draw[index]
+    const item = entry && entry.item ? entry.item : entry
     // 负索引是叠加层（带/链）与注释，不算「零件」，悬停时不该把整板变暗。
     if (item.part < 0) continue
     if (item.kind === 'fill') {
-      if (pointInLoops(wx, wy, item.p, item.holes)) return item.part
-    } else if (item.d > bestDepth && nearSegment(wx, wy, item.a, item.b, tol)) {
-      bestDepth = item.d
-      best = item.part
+      const p = item.p
+      let minX = p[0][0]
+      let maxX = minX
+      let minY = p[0][1]
+      let maxY = minY
+      for (let k = 1; k < p.length; k += 1) {
+        const px = p[k][0]
+        const py = p[k][1]
+        if (px < minX) minX = px
+        else if (px > maxX) maxX = px
+        if (py < minY) minY = py
+        else if (py > maxY) maxY = py
+      }
+      if (wx < minX || wx > maxX || wy < minY || wy > maxY) continue
+      if (pointInLoops(wx, wy, p, item.holes)) return item.part
+    } else if (item.d > bestDepth) {
+      const a = item.a
+      const b = item.b
+      const minX = (a[0] < b[0] ? a[0] : b[0]) - tol
+      const maxX = (a[0] > b[0] ? a[0] : b[0]) + tol
+      if (wx < minX || wx > maxX) continue
+      const minY = (a[1] < b[1] ? a[1] : b[1]) - tol
+      const maxY = (a[1] > b[1] ? a[1] : b[1]) + tol
+      if (wy < minY || wy > maxY) continue
+      if (nearSegment(wx, wy, a, b, tol)) {
+        bestDepth = item.d
+        best = item.part
+      }
     }
   }
   return best
@@ -16304,11 +16892,14 @@ const workerState = {
   frame: null,
   hover: -1,
   scheduled: false,
+  lastKey: '',
+  lastCompiled: null,
   lastMs: 0,
   // 动画：angles 是「这一刻每件转过的弧度」，主线程算好送进来；
   // 这是刻意的分工——动力学在主线程（要能被工具读到），画在这里（要每帧跑）。
   // offsets 是平移件（齿条）沿轴走了多少毫米，和转角分开两套。
   animating: false,
+  posed: false,
   angles: null,
   offsets: null,
   timer: null,
@@ -16327,9 +16918,17 @@ function workerPaint() {
   workerState.scheduled = false
   const state = workerState
   if (!state.baseCtx || !state.compiled) return
+  const dpr = Math.min(state.dpr || 1, 2)
+  const w = Math.max(1, Math.round(state.width))
+  const h = Math.max(1, Math.round(state.height))
+  const bgCss = state.background && state.background.css ? state.background.css : '#f7f8fa'
+  const key = state.camera.yaw + '|' + state.camera.pitch + '|' + state.zoom + '|' + w + 'x' + h + '@' + dpr + '|' + (state.quality === 'motion' ? 'm' : 's') + '|' + bgCss
+  if (!state.posed && state.lastKey === key && state.lastCompiled === state.compiled) {
+    return
+  }
   const started = Date.now()
   // 每一帧先把几何转到这一帧的姿态，再投影。poseBoard 只动可转件的顶点（这块板 0.3ms）。
-  if (state.angles) poseBoard(state.compiled, state.angles, state.offsets)
+  if (state.angles || state.offsets) poseBoard(state.compiled, state.angles, state.offsets)
   const frame = buildFrame(
     state.compiled,
     state.camera,
@@ -16345,6 +16944,8 @@ function workerPaint() {
   applyCanvasSize(state.hoverCtx && state.hoverCtx.canvas, deviceWidth, deviceHeight)
   paintFrame(state.baseCtx, frame)
   paintHover(state.hoverCtx, frame, state.hover)
+  state.lastKey = state.posed ? '' : key
+  state.lastCompiled = state.compiled
   state.lastMs = Date.now() - started
 }
 
@@ -16378,6 +16979,8 @@ self.onmessage = (event) => {
       if (msg.height) state.height = msg.height
       if (msg.dpr) state.dpr = msg.dpr
       if (msg.board) state.compiled = compileBoard(msg.board)
+      state.lastKey = ''
+      state.posed = false
       workerSchedule()
       self.postMessage({ type: 'ready' })
       break
@@ -16385,6 +16988,9 @@ self.onmessage = (event) => {
     case 'board': {
       workerStopAnimation()
       state.angles = null
+      state.offsets = null
+      state.posed = false
+      state.lastKey = ''
       state.compiled = msg.board ? compileBoard(msg.board) : null
       state.hover = -1
       workerSchedule()
@@ -16405,24 +17011,19 @@ self.onmessage = (event) => {
     case 'pose': {
       state.angles = msg.angles || null
       state.offsets = msg.offsets || null
-      // 照客户端说的档位画。谁发什么就画什么，不在这里猜状态：
-      // 播放时客户端每帧发 motion，暂停后补一帧 settle，
-      // 之后客户端不再发 pose，普通重绘走 view（档位由拖动状态决定）。
+      state.posed = true
       if (msg.quality) state.quality = msg.quality
-      // 动画帧不做合并：合并了就是掉帧。暂停补帧那一发也走这里（只一帧，几十毫秒可接受）。
       workerPaint()
+      self.postMessage({ type: 'frame-done' })
       break
     }
     // 停动画：把几何转回静止姿态，别停在半路上。
     case 'stop': {
-      // 光把 angles 置空是不够的：poseBoard 是在顶点上**就地**改的，
-      // 置空只表示「以后不再转」，已经转过去的那 40° 还留在顶点里——
-      // 于是停下来的板子停在半路，之后拖视角、改窗口大小，投影的都是这个歪掉的姿态。
-      // 空对象等于「每件转 0°、走 0mm」，poseBoard 会从 rest 上把顶点放回去。
-      // 平移件（齿条）同样要复位，所以 offsets 也要一起传空。
       if ((state.angles || state.offsets) && state.compiled) poseBoard(state.compiled, {}, {})
       state.angles = null
       state.offsets = null
+      state.posed = false
+      state.lastKey = ''
       state.quality = 'settle'
       workerSchedule()
       break

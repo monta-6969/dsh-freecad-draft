@@ -93,6 +93,59 @@ function sizeOf(value) {
 }
 
 /**
+ * 工单局部锚点哈希：只看工单依赖的局部基准件 `frame` 与接口对侧件 `ports[].mate` 的几何位姿。
+ *
+ * 只要这些锚点没变，总板上其它无关模块的 rev 推进就不会误杀并行工单。
+ */
+export function orderAnchorHash(board, order) {
+  if (!isObj(order)) return ''
+  const ids = new Set()
+  const frameId = idOf(order.frame)
+  if (frameId) ids.add(frameId)
+  for (const port of listOf(order.ports)) {
+    if (!isObj(port)) continue
+    const mateRaw = textOf(port.mate, 80)
+    if (!mateRaw) continue
+    const slash = mateRaw.indexOf('/')
+    const matePart = idOf(slash >= 0 ? mateRaw.slice(0, slash) : mateRaw)
+    if (matePart) ids.add(matePart)
+  }
+  if (!ids.size) return ''
+  const partsById = new Map()
+  for (const part of listOf(board && board.parts)) {
+    if (isObj(part) && part.id) partsById.set(part.id, part)
+  }
+  const snapshot = [...ids].sort().map((id) => {
+    const part = partsById.get(id)
+    if (!part) return { id, missing: true }
+    return {
+      id,
+      shape: part.shape || '',
+      dims: Array.isArray(part.dims) ? part.dims : [],
+      at: Array.isArray(part.at) ? part.at : [],
+      rot: Array.isArray(part.rot) ? part.rot : [],
+    }
+  })
+  const text = JSON.stringify(snapshot)
+  let h1 = 0x811c9dc5
+  let h2 = 0x811c9dc5 ^ 0x9e3779b9
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i)
+    h1 ^= c
+    h1 = Math.imul(h1, 0x01000193)
+    h2 ^= c + (i & 255)
+    h2 = Math.imul(h2, 0x01000193)
+  }
+  return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0')
+}
+
+function isStaleRev(order, baseRev, currentRev, anchorHash) {
+  if (currentRev === null || baseRev === null || baseRev === currentRev) return false
+  if (order && order.anchorHash && anchorHash && order.anchorHash === anchorHash) return false
+  return true
+}
+
+/**
  * 开一张工单。**不画零件，只把话说到位上。**
  *
  * @param {object} raw
@@ -174,6 +227,7 @@ export function draftOrder(raw) {
       status: 'drafted',
       // 这一单是基于**哪一版**开出来的。子代理交回来时对不上就是过期的。
       baseRev: Number.isInteger(input.baseRev) ? input.baseRev : null,
+      anchorHash: textOf(input.anchorHash, 64),
       parts,
       // 局部基准：这件零件相对谁定位。空 = 它自己就是基准（很少见，要问）。
       frame,
@@ -244,7 +298,7 @@ export function proposeCandidate(order, raw, context) {
   if (baseRev === null) {
     return reject('no-base-rev', '候选里要写 baseRev（你是基于哪一版画的），否则没法判断过期')
   }
-  if (currentRev !== null && baseRev !== currentRev) {
+  if (isStaleRev(order, baseRev, currentRev, opts.anchorHash)) {
     return reject('stale-base', `候选基于 rev ${baseRev}，总板已经是 rev ${currentRev}`)
   }
 
@@ -280,6 +334,7 @@ export function proposeCandidate(order, raw, context) {
       // 关系一条都写不进去——候选合并了、接口丢了，等于这单白做。
       return {
         id: portId,
+        part: idOf(item.part) || '',
         mate: idOf(item.mate) || '',
         at: Array.isArray(item.at) ? item.at.slice(0, 3).map((v) => numOf(v)) : [],
         // 实测的配合尺寸（不是工单里要求的，是它真的做出来的）。
@@ -376,7 +431,7 @@ export function acceptCandidate(spec, orderId, candidate, context) {
       }
     }
   }
-  if (currentRev !== null && Number.isInteger(candidate.baseRev) && candidate.baseRev !== currentRev) {
+  if (isStaleRev(order, Number.isInteger(candidate.baseRev) ? candidate.baseRev : null, currentRev, opts.anchorHash)) {
     return {
       ok: false,
       error: {
@@ -408,11 +463,13 @@ export function acceptCandidate(spec, orderId, candidate, context) {
   }
   // 接口记成关系：这是「这件和总板上那件怎么对上」的唯一凭据。
   const relations = listOf(spec && spec.design && spec.design.relations).map((item) => ({ ...item }))
+  const candPartIds = new Set(listOf(candidate.parts).map((item) => idOf(item && item.id)).filter(Boolean))
   for (const port of listOf(candidate.ports)) {
     const mate = port && port.mate ? idOf(port.mate) : ''
     // 只在接口指名了总板上的对侧件时才记关系；不指名就是个孤立接口，记了也没用。
     if (!mate) continue
-    for (const partId of listOf(candidate.parts).map((item) => idOf(item && item.id)).filter(Boolean)) {
+    const targetIds = port && port.part && candPartIds.has(port.part) ? [port.part] : [...candPartIds]
+    for (const partId of targetIds) {
       const id = `locate:${partId}~${mate}`
       if (relations.some((item) => item && item.id === id)) continue
       relations.push({
@@ -420,7 +477,7 @@ export function acceptCandidate(spec, orderId, candidate, context) {
         a: partId,
         b: mate,
         kind: 'locate',
-        axis: '',
+        axis: (port && port.axis) || '',
         dof: [],
         duty: [],
         note: textOf(port.actual || port.id, 120),
@@ -456,11 +513,13 @@ export function acceptCandidate(spec, orderId, candidate, context) {
  *
  * 和 `nextStep` 一样只报**一条**，而且要能回答「还能不能等」。
  */
-export function orderProgressOf(order, boardRev) {
+export function orderProgressOf(order, boardRev, context) {
   if (!isObj(order)) return null
+  const opts = isObj(context) ? context : {}
   const status = orderStatusOf(order.status)
   const baseRev = Number.isInteger(order.baseRev) ? order.baseRev : null
-  const stale = baseRev !== null && Number.isInteger(boardRev) && baseRev !== boardRev
+  const currentRev = Number.isInteger(boardRev) ? boardRev : null
+  const stale = isStaleRev(order, baseRev, currentRev, opts.anchorHash)
   return {
     id: order.id,
     status,
@@ -483,13 +542,13 @@ export function orderProgressOf(order, boardRev) {
 }
 
 /** 给人看的一段。进摘要，也进工单工具的回执。 */
-export function ordersText(orders, boardRev) {
+export function ordersText(orders, boardRev, board) {
   const list = listOf(orders).filter(isObj)
   if (!list.length) return ''
   const lines = []
   const stale = []
   for (const order of list) {
-    const state = orderProgressOf(order, boardRev)
+    const state = orderProgressOf(order, boardRev, board ? { anchorHash: orderAnchorHash(board, order) } : undefined)
     if (!state) continue
     if (state.stale) {
       stale.push(`${state.id}（基于 rev ${state.baseRev}）`)

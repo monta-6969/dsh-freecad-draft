@@ -54,11 +54,11 @@ import {
   summarize,
 } from './core.js'
 import { exportBoard, EXPORT_KEYS, EXPORT_FORMATS } from './export.js'
-import { DELIVERY_KEYS, DELIVERY_LEVELS, TASK_KEYS, TASK_KINDS, RELATION_KEY_LIST, invariantsFor } from './design.js'
+import { DELIVERY_KEYS, DELIVERY_LEVELS, TASK_KEYS, TASK_KINDS, RELATION_KEY_LIST, invariantsFor, invariantViolations } from './design.js'
 import { measureText, probeLoad, probeLocate, probeMotion } from './measure.js'
 import { probeRealization } from './envelope.js'
 import { nextStep, nextStepText, completionOf } from './workflow.js'
-import { mergeOrder, ordersText, orderProgressOf, proposeCandidate, acceptCandidate } from './orders.js'
+import { mergeOrder, orderAnchorHash, ordersText, orderProgressOf, proposeCandidate, acceptCandidate } from './orders.js'
 import { recordOperation, readOperations, summarizeOperations, metricsText } from './metrics.js'
 import { mergePrompts, promptsFromEvents, promptsText, PROMPT_MAX_CHARS } from './prompts.js'
 
@@ -412,6 +412,28 @@ function diffBoards(before, after) {
   return out
 }
 
+function countPartDiff(previous, current) {
+  if (!previous || !Array.isArray(previous.parts)) {
+    return { added: Array.isArray(current && current.parts) ? current.parts.length : 0, updated: 0, removed: 0 }
+  }
+  const beforeMap = new Map(previous.parts.map((part) => [part.id, JSON.stringify(part)]))
+  const afterList = Array.isArray(current && current.parts) ? current.parts : []
+  const afterIds = new Set()
+  let added = 0
+  let updated = 0
+  let removed = 0
+  for (const part of afterList) {
+    afterIds.add(part.id)
+    const prevJson = beforeMap.get(part.id)
+    if (prevJson === undefined) added += 1
+    else if (prevJson !== JSON.stringify(part)) updated += 1
+  }
+  for (const id of beforeMap.keys()) {
+    if (!afterIds.has(id)) removed += 1
+  }
+  return { added, updated, removed }
+}
+
 
 function errorValue(error) {
   return { ok: false, error }
@@ -540,24 +562,12 @@ export function solidWorksText(sw) {
 }
 
 const DRAFT_DESCRIPTION = [
-  '在草稿板上画或改你想象的装配：形状、大致尺寸、颜色、确信度（→不透明度 10–80%）。',
-  '**描述即形状**：写 shape:"gear"/"helical"/"herringbone"/"bevel"/"pulley"/"rack"/"cam"/"ratchet"/"geneva"/"worm"/"screw"/"spring"/"bearing"/"sleeve"/"link" 就真的长成直齿轮、斜齿轮、人字齿轮、锥齿轮、带轮、齿条；只在 label 或 desc 里写「斜齿轮」「轴承」「轴套」等词，通用形状也会自动换成对应外形（会回一条提示）。',
-  '**位置是算出来的，不是猜的**：place:{on:"底板/top"} 就把这件的面贴到那个面的中心，坐标/朝向由几何算；at 沿该面内挪，gap 留缝。轴承装进轴承座用 insert，垫在某个面上用 place。',
-  '**装到孔上**：place:{on:"底板/f0"} 直接把这件对到那个孔的轴心——螺钉、销、衬套不用再手抄孔的坐标（写 f0 / 0 / hole0 都认；回转件自己的中心孔也认）。孔在哪、朝哪、孔口多深都由几何现算，宿主挪了转了、板加厚了，件都跟着走。',
-  '**参数化**：params:{m:2.5, z1:20} + dims:["m*z1",16] / teeth:"z1"——改一个参数整块板跟着变，不用重算一串数字。齿轮也可以只写 module+teeth 让直径自己算。',
-  '**固定点位**：机架上的安装点写 features:[{kind:"tap", spec:"M6", at:[x,y]}]——底孔按公称−螺距自动算，沉孔写 counter:14；每个螺孔都会变成可对接的端口。',
-  '**紧固件写 spec 就够了**：{shape:"nut", spec:"M6"} 得到对边 10/厚 5/内孔 6，{shape:"washer", spec:"M6"} 得到 ⌀12/⌀6.4，{shape:"bolt", spec:"M6"} 得到头 ⌀10/头高 6——尺寸全按 ISO 4762/4032/7089 推，不用手填 dims（填了以你为准）。同一处紧固件的规格必须一致，M6 螺钉配 M8 螺母会报 error。',
-  '**关系自动成几何**：links 里 a/b 直接写零件 id（不带 /端口）就是传动副——kind:"belt" 会在两个带轮之间自动绕出带子，kind:"chain" 绕出链条，kind:"mesh" 画分度圆并算传动比；齿轮分度圆正好相切时不写也会自动认成啮合。',
-  '**转速是算出来的**：给主动件写 spin:1440（rpm），下游每一件的转速和转向都按齿数/直径比推出来，摘要里有一行「转速：」；交叉带自动反向，蜗杆按手数减速、hand:"left" 换向。同一个件被两条路算出不同转速时，检查会报「传动对不上」——那多半是齿数配错了。',
-  '画法是三级阶梯：L0 先摆形状；L1 给零件加特征（孔 features bore、螺孔 tap、凸台 boss、槽 slot）和连接点；L2 加接头 links、传动副与镶套/落位。板上会自动标出当前等级。',
-  '每次改完摘要里都有一行「检查：」——穿模、角度、轴不平行、没贴住、传动对不上，逐条原因调 draft_check。',
-  '件数不设上限：一块板想画 5 件就 5 件，想细到 200 件、每件再叠孔和凸台也可以——注意力集中在哪一处，就只写那一处。',
-  '每次改完都会把整块板写成一个私有格式文件（工作区 drafts/*.draftboard，路径见摘要的「文件：」行）；交付时把这个路径 present 出去，用户点开就是可转可缩的草稿。',
-  '每次调用都是**增量编辑**：不带 id 的零件是新增；带已有 id 的零件默认按 patch 只改你提到的字段（features/ports 追加、同 id 覆盖），没提到的保持原样。所以第二版只写要加细的那几件。',
-  '不确定某个机构该怎么写，先调 draft_mech（常用机构目录：画法、参数、传动比）。',
-  '要整块重画（换方案）必须 reset:true，否则新零件会追加到旧板后面。',
-  '改完的摘要里会列出「传动」「未接」：前者说明这版传得动不动，后者是下一版该补的连接点。画板在右下角实时更新；同样的图另存为 PNG 与 Markdown，没有这个工具的代理也能读到。',
-  '多智能体协作时，子代理画的每一笔都落到**这棵子代理树的根会话**那块板上（不是子代理自己名下），摘要里「作者：」标出是谁画的——所以主代理 draft_peek 就能回读整队人的进度，用户右栏看到的也是同一块板。',
+  '在草稿板上增量画或改机械装配：带 id 默认 patch，不带 id 新增；换方案必须 reset:true。',
+  '**位置由约束算**：facing 贴面用 place、套轴用 mount、孔轴压配用 insert，落位件自动跟随宿主挪动。',
+  '**描述即形状**：写 shape 机构名或在 label/desc 写机构词即生成真几何；不确定参数先查 draft_mech。',
+  '**参数与规范**：params 参数化尺寸，features tap/spec:"M6" 自动开底孔，紧固件写 spec 自动按 ISO 推尺寸，spin 沿传动链自动推转速。',
+  '改完自动写 `.draftboard` 并在画面变化时附图（右栏实时更新）；若已存在 approved 构型，越界改动会被拦截并提示改法。',
+  '子代理在同一会话树下直接归到根板（authors 标作者）；独立外包非标件请走 draft_order。',
 ].join('')
 
 const EXPORT_DESCRIPTION = [
@@ -880,6 +890,14 @@ const DESIGN_SCHEMA = {
   },
 }
 
+/** `draft` / `draft_patch` 共用的精简 design schema，避免每轮重复展开 8KB 子定义。 */
+const DESIGN_INLINE_SCHEMA = {
+  type: 'object',
+  additionalProperties: true,
+  description:
+    '设计状态增量写入（累积合并，完整字段定义见 draft_design）：requirements / modules / relations / obligations / evidence / decisions / focus。建议优先用 draft_design 登记意图与认可。',
+}
+
 const PORT_SCHEMA = {
   type: 'object',
   properties: {
@@ -1198,6 +1216,19 @@ export function apply(ctx, rawConfig) {
    * 失败不抛：度量坏了不该让画图失败（见 metrics.js 的注释）。
    * 而且这里**不 await**——一次 fs.appendFile 不该让画图慢几毫秒。
    */
+  const computeStepAndReport = (board, previous) => {
+    const report = board && Array.isArray(board.parts) && board.parts.length
+      ? inspectBoard(board)
+      : { issues: [], counts: { clash: 0, tilt: 0, axis: 0, fit: 0, drive: 0, mesh: 0, bore: 0, buried: 0, fasten: 0, fitlike: 0 } }
+    let step = null
+    try {
+      step = nextStep(board, { previous, report })
+    } catch {
+      step = null
+    }
+    return { report, step }
+  }
+
   const noteMetrics = (dir, board, extra) => {
     try {
       const opts2 = extra && typeof extra === 'object' ? extra : {}
@@ -1208,7 +1239,8 @@ export function apply(ctx, rawConfig) {
       let insufficient = 0
       const checks = []
       try {
-        const step = nextStep(board, { previous: opts2.previous })
+        const report = opts2.report || (board && Array.isArray(board.parts) && board.parts.length ? inspectBoard(board) : { issues: [], counts: {} })
+        const step = opts2.step || nextStep(board, { previous: opts2.previous, report })
         ratio = step.completion && typeof step.completion.ratio === 'number' ? step.completion.ratio : null
         level = (step.completion && step.completion.level) || ''
         itemCode = (step.item && step.item.code) || ''
@@ -1217,7 +1249,6 @@ export function apply(ctx, rawConfig) {
           ? step.completion.openList.filter((item) => item && item.status === 'insufficient').length
           : 0)
         // 检查器快照：错误放行靠跨版本比对（一个检查器先过后坏）。
-        const report = inspectBoard(board)
         for (const issue of Array.isArray(report.issues) ? report.issues : []) {
           if (!issue || !issue.code) continue
           if (checks.some((item) => item.id === issue.code)) continue
@@ -1298,7 +1329,7 @@ export function apply(ctx, rawConfig) {
         note: { type: 'string', description: '一行备注：假设、待定项。' },
         view: { type: 'string', enum: ['iso', 'front', 'side', 'top'], description: '初始视角，默认 iso。' },
         reset: { type: 'boolean', description: 'true = 清空重画（换方案时用），默认在上一版上增量编辑。换方案会连设计状态一起清掉。' },
-        design: DESIGN_SCHEMA,
+        design: DESIGN_INLINE_SCHEMA,
         params: {
           type: 'object',
           description:
@@ -1485,6 +1516,26 @@ export function apply(ctx, rawConfig) {
         const normalized = normalize(edited.spec, { maxParts: options.maxParts })
         if (!normalized.ok) return errorValue(normalized.error)
 
+        if (previous && args && args.reset !== true) {
+          const approved = (previous.design && Array.isArray(previous.design.decisions) ? previous.design.decisions : []).filter(
+            (item) => item && item.status === 'approved',
+          )
+          if (approved.length) {
+            const violations = invariantViolations(previous, normalized.board, approved, {})
+            if (violations.length) {
+              return errorValue({
+                code: 'DRAFT_INVARIANT',
+                field: 'parts',
+                message: [
+                  '这一改会动到已认可的构型，没有写盘：',
+                  ...violations.map((item) => ` · ${item.message}（改法：${item.hint}）`),
+                  '要么保留原构型 / 改用 draft_patch，要么在用户同意后用 draft_design({ revoke }) 撤销该认可。',
+                ].join('\n'),
+              })
+            }
+          }
+        }
+
         const paths = await ensureDirs(dir)
         const board = normalized.board
         board.rev = (previous && Number.isInteger(previous.rev) ? previous.rev : 0) + 1
@@ -1503,9 +1554,10 @@ export function apply(ctx, rawConfig) {
 
         await commitBoard(dir, board, exec, previous)
         const pngPath = await writeRender(dir, board.rev, png)
+        const { report, step } = computeStepAndReport(board, previous)
         // 摘要要把 `previous` 带进去：不变量检查要靠它回答
         // 「用户认可过的构型这一轮有没有被改坏」。不带就永远报不出来。
-        const digest = digestText(board, paths, { previous })
+        const digest = digestText(board, paths, { previous, report, step })
         await writeDigest(dir, digest)
 
         const attachments = ctx.get('attachments')
@@ -1546,8 +1598,7 @@ export function apply(ctx, rawConfig) {
         if (board.workspaceFile) value.file = board.workspaceFile
         // 调度摘要单独给一份结构化字段：模型不必去 digest 那一大段文字里捞。
         // 这是「谁决定下一步」的落点——由程序算，不由模型照阶段编号猜。
-        try {
-          const step = nextStep(board, { previous })
+        if (step && step.ok) {
           value.phase = step.phase
           value.completion = step.completion.ratio
           value.done = step.done
@@ -1565,20 +1616,17 @@ export function apply(ctx, rawConfig) {
               unit: step.probe.unit,
             }
           }
-        } catch {
-          /* 调度出错不影响这一版写盘：摘要里会说明 */
         }
+        const counts = countPartDiff(previous, board)
         // 度量：**这一版真的改了板**才记。
-        // 注意这一笔和上面那段各算各的——上面那个 step 在 try 里，
-        // 出错就没值；记账要独立，否则调度一崩度量就整段缺失，
-        // 而「调度崩了」恰恰是最该被记下来的信号。
         noteMetrics(dir, board, {
           tool: 'draft',
           previous,
-          // 这一版真正变了几件：按 id 比，不看模型怎么说。
-          added: board.parts.filter((part) => !previous || !previous.parts.some((old) => old.id === part.id)).length,
-          updated: board.parts.filter((part) => (previous ? previous.parts.some((old) => old.id === part.id) : 0)).length,
-          removed: previous ? previous.parts.filter((old) => !board.parts.some((part) => part.id === old.id)).length : 0,
+          report,
+          step,
+          added: counts.added,
+          updated: counts.updated,
+          removed: counts.removed,
           durationMs: Date.now() - startedAt,
         })
         return value
@@ -1645,7 +1693,7 @@ export function apply(ctx, rawConfig) {
         const text = value.empty ? '草稿板还是空的。' : String(value.digest || '')
         const lines = [text]
         // 说清「这张图是哪来的」：不看这些字，模型会以为自己看到的是整块板。
-        if (value.image && value.attachmentId) {
+        if (value.image && value.image.attachmentId) {
           const bits = [`视角：${value.view}`]
           bits.push(value.hidden && value.hidden.length ? `已藏：${value.hidden.join('、')}` : '全部层可见')
           lines.push(`（这张图：${bits.join(' · ')}）`)
@@ -1810,15 +1858,17 @@ export function apply(ctx, rawConfig) {
         const startedAt = Date.now()
         return await withBoardLock(dir, async () => {
           const previous = await readBoard(dir)
-          if (!previous) {
+          const hasParts = previous && Array.isArray(previous.parts) && previous.parts.length > 0
+          if (!hasParts && args && (args.approve || args.revoke)) {
             return errorValue({
               code: 'DRAFT_EMPTY',
-              message: '这块板还是空的。第一次调 draft 时把 design 一起带上，或者先 draft 画出执行件再来登记意图。',
+              message: '这块板还没有零件，无法认可或撤销布局；先用 draft 画出零件再来 approve。',
             })
           }
           const request = { design: args && args.design }
           if (args && args.title !== undefined) request.title = args.title
-          const edited = applyEdits(previous, request)
+          if (!previous) request.parts = []
+          const edited = applyEdits(previous, request, { allowEmpty: true })
           if (!edited.ok) return errorValue(edited.error)
 
           // ---- 认可：把「当前位置」记成不变量 ------------------------------
@@ -1876,27 +1926,27 @@ export function apply(ctx, rawConfig) {
 
           if (args && args.reset === true) edited.spec.design = { reset: true }
 
-          const normalized = normalize(edited.spec, { maxParts: options.maxParts })
+          const normalized = normalize(edited.spec, { maxParts: options.maxParts, allowEmpty: true })
           if (!normalized.ok) return errorValue(normalized.error)
 
           const paths = await ensureDirs(dir)
           const board = normalized.board
-          board.rev = (previous.rev || 0) + 1
+          board.rev = (previous && Number.isInteger(previous.rev) ? previous.rev : 0) + 1
           board.updatedAt = new Date().toISOString()
           board.sessionId = target.owner.sessionId || undefined
           noteContributor(board, target.owner, previous)
           board.warnings = edited.warnings.concat(normalized.warnings)
-          board.pngHash = previous.pngHash
+          board.pngHash = previous && typeof previous.pngHash === 'string' ? previous.pngHash : ''
 
           // 交付文件必须跟着刷新——这里以前只写会话板，于是用户手里那个
           // `.draftboard` 停在了登记意图**之前**：draft_peek 里意图都在，
           // 文件里一条都没有，而文件的时间戳是新的、看着一切正常。
           // 详见 commitBoard 上面那段。
           await commitBoard(dir, board, exec, previous)
-          const digest = digestText(board, paths, { previous })
+          const { report, step } = computeStepAndReport(board, previous)
+          const digest = digestText(board, paths, { previous, report, step })
           await writeDigest(dir, digest)
 
-          const step = nextStep(board, { previous })
           // 度量：**它不改几何，但它改分母。**
           //
           // 交付等级直接决定「该验什么」，也决定 `completion.ratio` 的分母。
@@ -1905,6 +1955,8 @@ export function apply(ctx, rawConfig) {
           noteMetrics(dir, board, {
             tool: 'draft_design',
             previous,
+            report,
+            step,
             operationId: (args && args.approve && args.approve.id) || '',
             added: 0,
             updated: 0,
@@ -1914,11 +1966,11 @@ export function apply(ctx, rawConfig) {
           return {
             ok: true,
             rev: board.rev,
-            phase: step.phase,
-            completion: step.completion.ratio,
+            phase: step ? step.phase : 'frame',
+            completion: step && step.completion ? step.completion.ratio : null,
             // **只回调度那几行**，不回整份摘要：draft_design 不动几何，
             // 把零件表再印一遍既没用又占上下文。调 draft_peek 才有图有全表。
-            text: nextStepText(step),
+            text: step ? nextStepText(step) : '阶段：定构型 · 已登记设计状态',
           }
         })
       } catch (error) {
@@ -2012,7 +2064,7 @@ export function apply(ctx, rawConfig) {
         const startedAt = Date.now()
         return await withBoardLock(dir, async () => {
           const previous = await readBoard(dir)
-          if (!previous) {
+          if (!previous || !Array.isArray(previous.parts) || !previous.parts.length) {
             return errorValue({ code: 'DRAFT_EMPTY', message: '这块板还是空的：先 draft 画出基准和执行件，再来给非标零件下单。' })
           }
           const orderId = String((args && args.id) || '').trim()
@@ -2029,13 +2081,16 @@ export function apply(ctx, rawConfig) {
                 message: `局部基准「${framed}」不在板上。子代理要靠它对位——基准件不存在，它画出来的坐标就没有参照。`,
               })
             }
+            const baseRev = Number.isInteger(args && args.baseRev) ? args.baseRev : previous.rev
+            const anchorHash = orderAnchorHash(previous, args)
             const request = {
               ...args,
-              baseRev: Number.isInteger(args && args.baseRev) ? args.baseRev : previous.rev,
-              // 默认工具集：只给画图和读板。不给导出/动画，它就没法把时间花在别的事上。
+              baseRev,
+              anchorHash,
+              // 默认工具集：只给看板、导网格与交单；不给 draft，防止子代理直接写根板把 rev 推高导致自拒。
               tools: Array.isArray(args && args.tools) && args.tools.length
                 ? args.tools
-                : ['draft', 'draft_peek', 'draft_probe'],
+                : ['draft_peek', 'draft_import', 'draft_order'],
             }
             const merged = mergeOrder(existing, request)
             if (!merged.ok) return errorValue(merged.error)
@@ -2052,12 +2107,15 @@ export function apply(ctx, rawConfig) {
             board.warnings = normalized.warnings
             const paths = await ensureDirs(dir)
             await commitBoard(dir, board, exec, previous)
-            const digest = digestText(board, paths, { previous })
+            const { report, step } = computeStepAndReport(board, previous)
+            const digest = digestText(board, paths, { previous, report, step })
             await writeDigest(dir, digest)
-            const state = ordersText(merged.orders, previous.rev)
+            const state = ordersText(merged.orders, previous.rev, board)
             noteMetrics(dir, board, {
               tool: 'draft_order:draft',
               previous,
+              report,
+              step,
               operationId: merged.order.id,
               added: 0,
               updated: 0,
@@ -2079,7 +2137,7 @@ export function apply(ctx, rawConfig) {
                 checks: merged.order.checks,
                 tools: merged.order.tools,
                 baseRev: merged.order.baseRev,
-                note: '把这一段给子代理，不要给整块板——给了它就会按自己的理解重画整体。',
+                note: '把这一段原样交给子代理（不要给整块板）；子代理完成后只能用 draft_order action:"submit" 交候选，不得直接调 draft 改总板。',
               },
               text: `工单「${merged.order.id}」已下单（baseRev ${merged.order.baseRev}）\n`
                 + `  点名：${merged.order.parts.join('、')} · 基准：${merged.order.frame || '（没写，它自己定绝对位置——通常不对）'}`
@@ -2096,7 +2154,10 @@ export function apply(ctx, rawConfig) {
               message: `没有「${orderId}」这张工单。先让主代理 draft_order action:"draft" 下单，你才有 parts/frame/bounds/ports 可依。`,
             })
           }
-          const proposed = proposeCandidate(order, args, { boardRev: previous.rev })
+          const proposed = proposeCandidate(order, args, {
+            boardRev: previous.rev,
+            anchorHash: orderAnchorHash(previous, order),
+          })
           if (!proposed.ok) {
             return errorValue({
               code: `DRAFT_ORDER_${proposed.reason.toUpperCase().replace(/-/g, '_')}`,
@@ -2199,7 +2260,8 @@ export function apply(ctx, rawConfig) {
           if (!order) {
             return errorValue({ code: 'DRAFT_INVALID', field: 'id', message: `没有「${orderId}」这张工单。` })
           }
-          const detail = orderProgressOf(order, previous.rev)
+          const anchorHash = orderAnchorHash(previous, order)
+          const detail = orderProgressOf(order, previous.rev, { anchorHash })
 
           // ---- 拒收 ----------------------------------------------------------
           if (args && typeof args.reject === 'string' && args.reject.trim()) {
@@ -2237,10 +2299,13 @@ export function apply(ctx, rawConfig) {
             { parts: previous.parts, design: previous.design },
             orderId,
             order.candidate,
-            { boardRev: previous.rev },
+            { boardRev: previous.rev, anchorHash },
           )
           if (!merged.ok) return errorValue(merged.error)
-          const edited = applyEdits(previous, { parts: merged.spec.parts, design: merged.spec.design })
+          const patchDesign = {}
+          if (merged.spec.design && merged.spec.design.relations) patchDesign.relations = merged.spec.design.relations
+          if (merged.spec.design && merged.spec.design.orders) patchDesign.orders = merged.spec.design.orders
+          const edited = applyEdits(previous, { parts: merged.spec.parts, design: patchDesign })
           if (!edited.ok) return errorValue(edited.error)
           const normalized = normalize(edited.spec, { maxParts: options.maxParts })
           if (!normalized.ok) return errorValue(normalized.error)
@@ -2266,15 +2331,17 @@ export function apply(ctx, rawConfig) {
           // 拆成两处之后必然有一处先漏——见 commitBoard 上面那段）。
           await commitBoard(dir, board, exec, previous)
           const pngPath = await writeRender(dir, board.rev, png)
-          const digest = digestText(board, paths, { previous })
+          const { report, step } = computeStepAndReport(board, previous)
+          const digest = digestText(board, paths, { previous, report, step })
           await writeDigest(dir, digest)
-          const step = nextStep(board, { previous })
           const summary = summarize(board)
           // 度量：外包回来的东西合进总板，也是一次真正的改动。
           // `operationId` 用工单 id —— 同一张工单反复合并就是返工。
           noteMetrics(dir, board, {
             tool: 'draft_accept',
             previous,
+            report,
+            step,
             operationId: orderId,
             added: merged.added.length,
             updated: merged.updated.length,
@@ -2289,15 +2356,15 @@ export function apply(ctx, rawConfig) {
             count: summary.count,
             added: merged.added,
             updated: merged.updated,
-            phase: step.phase,
-            phaseLabel: step.phaseLabel,
+            phase: step ? step.phase : 'frame',
+            phaseLabel: step ? step.phaseLabel : '定构型',
             warnings: board.warnings,
             digest,
             // 合并完就该看见这块板自己怎么说下一步——外包回来的东西是**真几何**了，
             // 那些量测、装配序列、穿模检查现在可以跑在它上面。
             text: `工单「${orderId}」已合并进 rev ${board.rev}\n`
               + `  新增：${merged.added.join('、') || '（无）'} · 更新：${merged.updated.join('、') || '（无）'}\n`
-              + nextStepText(step),
+              + (step ? nextStepText(step) : ''),
             files: { json: paths.current, md: paths.digest, png: pngPath },
           }
           if (board.workspaceFile) value.file = board.workspaceFile
@@ -2466,7 +2533,7 @@ export function apply(ctx, rawConfig) {
       '和 draft 的区别是它会**先比对已认可的不变量**：改动越界就在写盘之前挡下来，',
       '并告诉你哪条认可被碰到了；合法则提交并返回改动前后的差异。',
       '',
-      '带 keep（必须保留的决定 id）与 changes（要改的零件）。',
+      '带 keep（必须保留的决定 id）与 parts（要改的零件）。',
       '如果这一改会让某个证据失效，返回里会列出来——受影响的那几条要重验，其余不用。',
     ].join('\n'),
     parameters: {
@@ -2486,7 +2553,7 @@ export function apply(ctx, rawConfig) {
         },
         links: { type: 'array', description: '要改的关系（同 draft 的 links）。', items: { type: 'object', additionalProperties: true } },
         params: { type: 'object', additionalProperties: { type: ['number', 'string'] }, description: '要改的参数（merge）。' },
-        design: DESIGN_SCHEMA,
+        design: DESIGN_INLINE_SCHEMA,
         note: { type: 'string', description: '这一改是为了什么。' },
         dryRun: { type: 'boolean', description: 'true = 只预演不写盘，返回会改什么、会不会破坏不变量。' },
       },
@@ -2506,8 +2573,13 @@ export function apply(ctx, rawConfig) {
         },
       },
       render(args, value) {
-        if (value && value.ok === false) return textValue(value)
-        return [{ type: 'text', text: String((value && value.text) || '') }]
+        if (!value || value.ok === false) {
+          if (value && value.text) return [{ type: 'text', text: String(value.text) }]
+          return textValue(value)
+        }
+        const blocks = [{ type: 'text', text: String(value.text || '') }]
+        if (value.image && value.image.attachmentId) blocks.push({ type: 'image', attachment: value.image })
+        return blocks
       },
     },
     isConcurrencySafe: () => false,
@@ -2536,22 +2608,23 @@ export function apply(ctx, rawConfig) {
             ? candidate.design.decisions
             : []
           ).filter((item) => item && item.status === 'approved' && (!keep || keep.includes(item.id)))
-          const { invariantViolations } = await import('./design.js')
           const violations = invariantViolations(previous, candidate, decisions, {})
 
           // 合法但没做完的草稿**可以提交**（显示未决状态），
           // 但**碰了认可过的构型不许提交**——那是用户说了「保留」的东西。
           if (violations.length) {
+            const violationText = [
+              '这一改会动到已认可的构型，**没有写盘**：',
+              ...violations.map((item) => ` · ${item.message}\n   改法：${item.hint}`),
+              '',
+              '要么改回去，要么在 draft_design 里 revoke 那条认可（只在用户明确说「这里可以改」时做）。',
+            ].join('\n')
             return {
               ok: false,
               committed: false,
               violations,
-              text: [
-                '这一改会动到已认可的构型，**没有写盘**：',
-                ...violations.map((item) => ` · ${item.message}\n   改法：${item.hint}`),
-                '',
-                '要么改回去，要么在 draft_design 里 revoke 那条认可（只在用户明确说「这里可以改」时做）。',
-              ].join('\n'),
+              error: { code: 'DRAFT_INVARIANT', field: 'parts', message: violationText },
+              text: violationText,
             }
           }
 
@@ -2583,42 +2656,67 @@ export function apply(ctx, rawConfig) {
           board.sessionId = target.owner.sessionId || undefined
           noteContributor(board, target.owner, previous)
           board.warnings = edited.warnings.concat(normalized.warnings)
-          board.pngHash = previous.pngHash
+          let pngPath
+          let image
+          if (board.parts.length) {
+            const png = renderPng(board, { width: options.imageWidth, height: Math.round(options.imageWidth * 0.75) })
+            const hash = hashOf(png)
+            const changed = !previous || previous.pngHash !== hash
+            board.pngHash = hash
+            pngPath = await writeRender(dir, board.rev, png)
+            const attachments = ctx.get('attachments')
+            const wantImage = options.inlineImages === 'always' || (options.inlineImages === 'changed' && changed)
+            if (wantImage && attachments) {
+              try {
+                image = await attachments.saveImage({ data: png, mediaType: 'image/png', name: `draft-rev-${board.rev}.png` })
+              } catch {
+                image = undefined
+              }
+            }
+          } else {
+            board.pngHash = previous.pngHash
+          }
 
           // 局部改也是改板：交付文件不跟着刷新，用户手里的文件和会话里就是两回事。
           await commitBoard(dir, board, exec, previous)
-          const digest = digestText(board, paths, { previous })
+          const { report, step } = computeStepAndReport(board, previous)
+          const digest = digestText(board, paths, { previous, report, step })
           await writeDigest(dir, digest)
-          const step = nextStep(board, { previous })
+          const counts = countPartDiff(previous, board)
           // 度量：局部改也是改了板，同样要记。
           // `operationId` 用 patch 自己带的那句话——「保留这个只改这里」的
           // 同一处被反复改，就是返工。
           noteMetrics(dir, board, {
             tool: 'draft_patch',
             previous,
-            operationId: (args && typeof args.why === 'string' ? args.why.slice(0, 64) : ''),
-            added: diff.filter((item) => item.kind === 'add').length,
-            updated: diff.filter((item) => item.kind === 'update').length,
-            removed: diff.filter((item) => item.kind === 'remove').length,
+            report,
+            step,
+            operationId: (args && typeof args.note === 'string' ? args.note.slice(0, 64) : ''),
+            added: counts.added,
+            updated: counts.updated,
+            removed: counts.removed,
             durationMs: Date.now() - startedAt,
           })
 
-          return {
+          const result = {
             ok: true,
             rev: board.rev,
             committed: true,
             diff,
             staleEvidence,
             text: [
-              `局部修改已提交 rev ${board.rev}（${diff.length} 件受影响，认可过的构型都还在）`,
+              `局部修改已提交 rev ${board.rev}（${diff.length} 处变动，认可过的构型都还在）`,
               ...diff.slice(0, 12).map((item) => ` · ${item.text}`),
               staleEvidence.length ? `⚠ ${staleEvidence.length} 条证据失效了，要重验：${staleEvidence.map((item) => item.id).join('、')}` : '',
               '',
-              nextStepText(step),
+              step ? nextStepText(step) : '',
             ]
               .filter(Boolean)
               .join('\n'),
           }
+          if (image) result.image = image
+          if (pngPath) result.files = { json: paths.current, md: paths.digest, png: pngPath }
+          return result
         })
       } catch (error) {
         return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })

@@ -13396,3 +13396,357 @@ test('提示词那一跳不许返回 null：照 DSH 的组装走一遍不许抛'
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+// ---- 编排、工具契约与提示词精简回归测试 ------------------------------------
+{
+  const makeToolHost = (home, ws) => {
+    const tools = new Map()
+    let attSeq = 0
+    const ctx = {
+      get(name) {
+        if (name === 'workingDirectory') return { get: () => ws, ensure: async () => ws }
+        if (name === 'attachments') {
+          return {
+            async saveImage({ name: imgName }) {
+              attSeq += 1
+              return { attachmentId: `att-${attSeq}`, name: imgName }
+            },
+          }
+        }
+        return undefined
+      },
+      effect() { return () => {} },
+      webServer: { register: () => () => {} },
+      tools: { register(def) { tools.set(def.name, def); return () => {} } },
+      attachments: {
+        async saveImage({ name: imgName }) {
+          attSeq += 1
+          return { attachmentId: `att-${attSeq}`, name: imgName }
+        },
+      },
+    }
+    return { ctx, tools }
+  }
+
+  test('draft_design 支持空板登记意图，且随后 draft 增量加件保留意图并附图', async () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'draft-opt-empty-'))
+    const ws = mkdtempSync(path.join(tmpdir(), 'draft-opt-empty-ws-'))
+    const before = process.env.DSH_HOME
+    process.env.DSH_HOME = home
+    try {
+      const { apply } = await import('./tools.js')
+      const { ctx, tools } = makeToolHost(home, ws)
+      apply(ctx, { inlineImages: 'changed' })
+      const exec = { agent: { id: 'sess-empty-init' } }
+      const run = (name, args) => tools.get(name).execute(args, exec)
+
+      // 空板不能 approve
+      const badApprove = await run('draft_design', { approve: { id: 'v1', label: '空板' } })
+      assert.equal(badApprove.ok, false)
+      assert.equal(badApprove.error.code, 'DRAFT_EMPTY')
+
+      // 空板初始化意图必须成功（和提示词一致）
+      const init = await run('draft_design', {
+        title: '空板初始化',
+        design: {
+          requirements: {
+            task: 'motion',
+            delivery: 'concept',
+            inputs: [{ part: 'screw', turns: 2 }],
+            observables: [{ part: 'saddle', frame: 'base', quantity: 'displacement', expect: 10, tol: 0.5 }],
+          },
+        },
+      })
+      assert.equal(init.ok, true, JSON.stringify(init.error))
+      assert.equal(init.rev, 1)
+
+      // 随后首次调 draft 添加零件，延续 rev=2、保留意图且附图
+      const built = await run('draft', {
+        parts: [
+          { id: 'base', shape: 'plate', dims: [120, 80, 12], at: [0, 0, 6], role: 'fix' },
+          { id: 'saddle', shape: 'plate', dims: [50, 40, 10], at: [0, 0, 17], role: 'act' },
+        ],
+        links: [],
+      })
+      assert.equal(built.ok, true, JSON.stringify(built.error))
+      assert.equal(built.rev, 2)
+      assert.ok(built.image && built.image.attachmentId, '首次出图应当附上图片')
+      const peek = await run('draft_peek', {})
+      assert.doesNotMatch(peek.digest, /还没登记设计意图/, '之前登记的意图被 draft 抹掉了')
+    } finally {
+      if (before === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = before
+      rmSync(home, { recursive: true, force: true })
+      rmSync(ws, { recursive: true, force: true })
+    }
+  })
+
+  test('draft 与 draft_patch 强制拦截 approved 越界并完整输出违规提示，合规提交刷新渲染图', async () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'draft-opt-gate-'))
+    const ws = mkdtempSync(path.join(tmpdir(), 'draft-opt-gate-ws-'))
+    const before = process.env.DSH_HOME
+    process.env.DSH_HOME = home
+    try {
+      const { apply } = await import('./tools.js')
+      const { ctx, tools } = makeToolHost(home, ws)
+      apply(ctx, { inlineImages: 'changed' })
+      const exec = { agent: { id: 'sess-gate' } }
+      const run = (name, args) => tools.get(name).execute(args, exec)
+
+      await run('draft', {
+        title: '护栏测试',
+        parts: [
+          { id: 'base', shape: 'plate', dims: [120, 80, 12], at: [0, 0, 6], role: 'fix' },
+          { id: 'saddle', shape: 'plate', dims: [50, 40, 10], at: [0, 0, 17], role: 'act' },
+        ],
+        links: [],
+      })
+      const locked = await run('draft_design', {
+        approve: { id: 'layout-v1', label: '底座与滑台居中', scope: 'layout' },
+      })
+      assert.equal(locked.ok, true, JSON.stringify(locked.error))
+
+      // 直接用 draft 挪动被锁零件：必须被 DRAFT_INVARIANT 拦下
+      const illegalDraft = await run('draft', {
+        parts: [{ id: 'saddle', at: [45, 0, 17] }],
+      })
+      assert.equal(illegalDraft.ok, false)
+      assert.equal(illegalDraft.error.code, 'DRAFT_INVARIANT')
+      assert.match(illegalDraft.error.message, /认可/)
+
+      // 用 draft_patch 挪动被锁零件：ok=false 且 render 不得退化成「未知错误」
+      const patchTool = tools.get('draft_patch')
+      const illegalPatch = await patchTool.execute({ parts: [{ id: 'saddle', at: [45, 0, 17] }] }, exec)
+      assert.equal(illegalPatch.ok, false)
+      assert.equal(illegalPatch.error.code, 'DRAFT_INVARIANT')
+      const renderedFail = patchTool.output.render({}, illegalPatch)
+      const failText = renderedFail.map((b) => b.text).join('\n')
+      assert.doesNotMatch(failText, /未知错误/, 'violations 提示被吞成了未知错误')
+      assert.match(failText, /saddle/, '违规输出没指出具体被破坏的零件')
+
+      // 合规的 draft_patch（原地加大尺寸 + note）应当写盘、出新图并记录 note 为 operationId
+      const okPatch = await patchTool.execute({
+        note: 'resize-saddle',
+        parts: [{ id: 'saddle', dims: [60, 44, 10] }],
+      }, exec)
+      assert.equal(okPatch.ok, true, JSON.stringify(okPatch.error))
+      assert.equal(okPatch.committed, true)
+      assert.ok(okPatch.files && okPatch.files.png, 'draft_patch 提交未生成 PNG 文件')
+      assert.ok(okPatch.image && okPatch.image.attachmentId, 'draft_patch 改动几何未附图')
+      const renderedOk = patchTool.output.render({}, okPatch)
+      assert.ok(renderedOk.some((b) => b.type === 'image'), 'draft_patch.output.render 漏了附图块')
+      const { readOperations } = await import('./metrics.js')
+      await new Promise((r) => setTimeout(r, 30))
+      const ops = await readOperations(boardDirFor(path.join(home, 'draft'), exec.agent.id))
+      assert.ok(ops.some((row) => row.tool === 'draft_patch' && row.operationId === 'resize-saddle'), 'draft_patch 未把 args.note 记入 operationId')
+    } finally {
+      if (before === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = before
+      rmSync(home, { recursive: true, force: true })
+      rmSync(ws, { recursive: true, force: true })
+    }
+  })
+
+  test('workflow: bearing-fix 检查器不崩溃且无依据 na 不计入完成度', async () => {
+    const { evaluateObligations } = await import('./workflow.js')
+    // 1. 无轴承的装配级板：bearing-fix 应返回 na，而非 TypeError -> insufficient
+    const noBearing = build({
+      parts: [{ id: 'base', shape: 'plate', dims: [100, 80, 10], role: 'fix' }],
+      links: [],
+      design: { requirements: { task: 'locate', delivery: 'assembly' } },
+    }).board
+    const res1 = evaluateObligations(noBearing.design, { board: noBearing })
+    assert.equal(res1.results.get('auto:bearing-fix').status, 'na')
+
+    // 2. 有轴承无轴向定位：failed
+    const bareBearing = build({
+      parts: [{ id: 'b1', shape: 'bearing', dims: [22, 8, 7], at: [0, 0, 10], role: 'drive' }],
+      links: [],
+      design: { requirements: { task: 'motion', delivery: 'assembly' } },
+    }).board
+    const res2 = evaluateObligations(bareBearing.design, { board: bareBearing })
+    assert.equal(res2.results.get('auto:bearing-fix').status, 'failed')
+
+    // 3. 加挡圈轴向定位：passed
+    const retainedBearing = build({
+      parts: [
+        { id: 'b1', shape: 'bearing', dims: [22, 8, 7], at: [0, 0, 10], role: 'drive' },
+        { id: 'w1', shape: 'washer', dims: [18, 8, 2], at: [0, 0, 14.5], role: 'fix' },
+      ],
+      links: [],
+      design: { requirements: { task: 'motion', delivery: 'assembly' } },
+    }).board
+    const res3 = evaluateObligations(retainedBearing.design, { board: retainedBearing })
+    assert.equal(res3.results.get('auto:bearing-fix').status, 'passed')
+
+    // 4. 无 naReason 的手写 na（sloppy）不得算入 done / ratio
+    const sloppyDesign = {
+      requirements: { task: 'motion', delivery: 'concept' },
+      obligations: [{ id: 'custom-1', checker: 'motion', kind: 'function', statement: '特判项', status: 'na' }],
+    }
+    const comp = completionOf(sloppyDesign)
+    assert.equal(comp.sloppy.length, 1)
+    assert.equal(comp.done < comp.total, true, '无依据 na 不得把完成度抬高')
+    assert.equal(comp.ratio < 1, true, '存在无依据 na 时完成率不许等于 1')
+  })
+
+  test('draft_peek 出图文本正确附带视角与隐藏层说明', async () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'draft-opt-peek-'))
+    const ws = mkdtempSync(path.join(tmpdir(), 'draft-opt-peek-ws-'))
+    const before = process.env.DSH_HOME
+    process.env.DSH_HOME = home
+    try {
+      const { apply } = await import('./tools.js')
+      const { ctx, tools } = makeToolHost(home, ws)
+      apply(ctx, { inlineImages: 'changed' })
+      const exec = { agent: { id: 'sess-peek-caption' } }
+      await tools.get('draft').execute({
+        parts: [
+          { id: 'cover', shape: 'box', dims: [80, 60, 40], role: 'shell' },
+          { id: 'g1', shape: 'gear', dims: [30, 10], role: 'drive' },
+        ],
+        links: [],
+      }, exec)
+      const peekTool = tools.get('draft_peek')
+      const res = await peekTool.execute({ show_image: true, view: 'front', hide: ['shell'] }, exec)
+      assert.equal(res.ok, true)
+      const blocks = peekTool.output.render({}, res)
+      assert.ok(blocks.some((b) => b.type === 'image'))
+      const textBlock = blocks.find((b) => b.type === 'text').text
+      assert.match(textBlock, /这张图：视角：正视（front） · 已藏：壳/)
+    } finally {
+      if (before === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = before
+      rmSync(home, { recursive: true, force: true })
+      rmSync(ws, { recursive: true, force: true })
+    }
+  })
+
+  test('外包工单：默认工具不含 draft，orderAnchorHash 允许无关改动并行合并并保留 port.axis', async () => {
+    const { orderAnchorHash } = await import('./orders.js')
+    const home = mkdtempSync(path.join(tmpdir(), 'draft-opt-order-'))
+    const ws = mkdtempSync(path.join(tmpdir(), 'draft-opt-order-ws-'))
+    const before = process.env.DSH_HOME
+    process.env.DSH_HOME = home
+    try {
+      const { apply } = await import('./tools.js')
+      const { ctx, tools } = makeToolHost(home, ws)
+      apply(ctx, { inlineImages: 'never' })
+      const exec = { agent: { id: 'sess-parallel-order' } }
+      const run = (name, args) => tools.get(name).execute(args, exec)
+
+      const d1 = await run('draft', {
+        parts: [
+          { id: 'base', shape: 'plate', dims: [140, 100, 12], at: [0, 0, 6], role: 'fix' },
+          { id: 'aux', shape: 'box', dims: [20, 20, 20], at: [-50, -30, 22], role: 'fix' },
+        ],
+        links: [],
+      })
+      const baseRev = d1.rev
+
+      const ordered = await run('draft_order', {
+        action: 'draft',
+        id: 'arm',
+        parts: ['arm1'],
+        frame: 'base',
+        bounds: [100, 80, 40],
+        ports: [{ id: 'mount', mate: 'base', spec: 'M6' }],
+        checks: ['总长不超过 100'],
+      })
+      assert.equal(ordered.ok, true, JSON.stringify(ordered.error))
+      assert.equal(ordered.order.tools.includes('draft'), false, '工单默认工具不得包含会写总板的 draft')
+      assert.ok(ordered.order.anchorHash, '下单未记录局部锚点哈希')
+      assert.equal(orderAnchorHash({ parts: [] }, null), '')
+
+      // 修改无关零件 aux，总板 rev+1，但 base 没动
+      const d2 = await run('draft', {
+        parts: [{ id: 'aux', dims: [24, 24, 24] }],
+      })
+      assert.equal(d2.rev, baseRev + 1)
+
+      // 持旧 baseRev 提交与合并应允许通过，并保留 axis:'z'
+      const submitted = await run('draft_order', {
+        action: 'submit',
+        id: 'arm',
+        baseRev,
+        bounds: [60, 30, 15],
+        parts: [{ id: 'arm1', shape: 'box', dims: [60, 30, 15], at: [0, 0, 20], role: 'act' }],
+        ports: [{ id: 'mount', part: 'arm1', mate: 'base', axis: 'z', actual: 'M6' }],
+      })
+      assert.equal(submitted.ok, true, JSON.stringify(submitted.error))
+
+      const accepted = await run('draft_accept', { id: 'arm' })
+      assert.equal(accepted.ok, true, JSON.stringify(accepted.error))
+
+      const peek = await run('draft_peek', {})
+      assert.match(peek.digest, /arm1/)
+      const stored = JSON.parse(readFileSync(path.join(boardDirFor(path.join(home, 'draft'), exec.agent.id), 'current.json'), 'utf8'))
+      const rel = (stored.design.relations || []).find((r) => r.a === 'arm1' && r.b === 'base' && r.kind === 'locate')
+      assert.ok(rel, '未写入 arm1~base locate 关系')
+      assert.equal(rel.axis, 'z', '合并时丢掉了 port.axis')
+
+      // 第二单：真正挪动了基准件 base 时，旧 baseRev 提交必须被拒收
+      const ordered2 = await run('draft_order', {
+        action: 'draft',
+        id: 'arm2',
+        parts: ['arm2part'],
+        frame: 'base',
+        bounds: [100, 80, 40],
+        ports: [{ id: 'mount2', mate: 'base', spec: 'M6' }],
+        checks: ['总长不超过 100'],
+      })
+      const baseRev2 = ordered2.order.baseRev
+      await run('draft', { parts: [{ id: 'base', at: [50, 0, 6] }] })
+      const staleSub = await run('draft_order', {
+        action: 'submit',
+        id: 'arm2',
+        baseRev: baseRev2,
+        bounds: [50, 20, 10],
+        parts: [{ id: 'arm2part', shape: 'box', dims: [50, 20, 10] }],
+        ports: [{ id: 'mount2', mate: 'base', actual: 'M6' }],
+      })
+      assert.equal(staleSub.ok, false)
+      assert.equal(staleSub.error.code, 'DRAFT_ORDER_STALE_BASE')
+    } finally {
+      if (before === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = before
+      rmSync(home, { recursive: true, force: true })
+      rmSync(ws, { recursive: true, force: true })
+    }
+  })
+
+  test('Schema 与提示词预算：不重复展开 DESIGN_SCHEMA，prefix 控制在 3500 字以内', async () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'draft-opt-budget-'))
+    const ws = mkdtempSync(path.join(tmpdir(), 'draft-opt-budget-ws-'))
+    const before = process.env.DSH_HOME
+    process.env.DSH_HOME = home
+    try {
+      const { apply } = await import('./tools.js')
+      const { ctx, tools } = makeToolHost(home, ws)
+      apply(ctx, { inlineImages: 'never' })
+      assert.equal(tools.get('draft').parameters.properties.design.properties, undefined, 'draft 仍在重复展开完整 DESIGN_SCHEMA')
+      assert.equal(tools.get('draft_patch').parameters.properties.design.properties, undefined, 'draft_patch 仍在重复展开完整 DESIGN_SCHEMA')
+      assert.ok(tools.get('draft_design').parameters.properties.design.properties.requirements, 'draft_design 丢失了完整 DESIGN_SCHEMA')
+
+      const yaml = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'cordis.patch.yml'), 'utf8')
+      const lines = yaml.split(/\r?\n/)
+      const start = lines.findIndex((line) => line.includes('prefix: |-'))
+      const base = /^(\s*)/.exec(lines[start])[1].length
+      const body = []
+      for (let i = start + 1; i < lines.length; i += 1) {
+        const l = lines[i]
+        if (!l.trim()) { body.push(''); continue }
+        if (/^(\s*)/.exec(l)[1].length <= base) break
+        body.push(l)
+      }
+      const prefix = body.join('\n').trim()
+      assert.ok(prefix.length <= 3500, `cordis.patch.yml prefix 过长（${prefix.length} > 3500）`)
+    } finally {
+      if (before === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = before
+      rmSync(home, { recursive: true, force: true })
+      rmSync(ws, { recursive: true, force: true })
+    }
+  })
+}
+

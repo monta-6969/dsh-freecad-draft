@@ -43,7 +43,7 @@ import { DELIVERY_LEVELS, designIsEmpty, invariantViolations } from './design.js
 import { firstBreak, measureText, probeLoad, probeLocate, probeMotion } from './measure.js'
 import { probeRealization } from './envelope.js'
 import { inspectBoard, labelOf, ROLES, roleCounts } from './core.js'
-import { orderProgressOf } from './orders.js'
+import { orderAnchorHash, orderProgressOf } from './orders.js'
 
 /**
  * 优先级档位。数字越小越先做，也是 `rank` 的第一关键字。
@@ -188,7 +188,7 @@ export const CHECKERS = {
   },
   'bearing-fix': {
     label: '轴承有轴向定位（不是「套在轴上」就算装好了）',
-    applies: (context) => listOf(context.board.parts).some((part) => part.shape === 'bearing'),
+    applies: (_design, context) => listOf(context && context.board && context.board.parts).some((part) => part.shape === 'bearing'),
     cost: 'light',
     run: (context) => {
       const bearings = listOf(context.board.parts).filter((part) => part.shape === 'bearing')
@@ -438,10 +438,10 @@ export function completionOf(design, results) {
     levelLabel: DELIVERY_LEVELS[level].label,
     required,
     total,
-    done: done.length + sloppy.length,
-    open: open.length,
+    done: done.length,
+    open: open.length + sloppy.length,
     // 分母为 0 时**不报 100%**：那是「还没登记义务」，不是「做完了」。
-    ratio: total > 0 ? (done.length + sloppy.length) / total : null,
+    ratio: total > 0 ? done.length / total : null,
     openList: open,
     sloppy,
     evaluable: total > 0,
@@ -585,7 +585,7 @@ export function nextStep(board, options) {
   //
   // 为什么不一上来就报穿模：一块 164 件的板子上有上百条，而「电机转、滑台不走」
   // 那一条才是这台机器不能用。用户在旧会话里追问的顺序也是传动 > 固定 > 穿模。
-  const report = parts.length ? inspectBoard(board) : { issues: [], counts: {} }
+  const report = opts.report || (parts.length ? inspectBoard(board) : { issues: [], counts: {} })
   const errors = listOf(report.issues).filter((issue) => issue.level === 'error')
   const structural = errors.filter((issue) => issue.code === 'axis' || issue.code === 'drive' || issue.code === 'mesh')
   if (structural.length) {
@@ -631,7 +631,7 @@ export function nextStep(board, options) {
   if (parts.length) {
     const orderList = listOf(design.orders).filter((item) => item && item.id)
     const open = orderList
-      .map((order) => ({ order, state: orderProgressOf(order, board.rev) }))
+      .map((order) => ({ order, state: orderProgressOf(order, board.rev, { anchorHash: orderAnchorHash(board, order) }) }))
       .filter((item) => item.state && item.state.status !== 'merged' && item.state.status !== 'rejected')
     if (open.length) {
       // 过期的最优先：它再画下去也合不进去，越拖越浪费。
@@ -776,6 +776,7 @@ export function nextStep(board, options) {
     // 因为模型需要知道自己刚做的那件事算不算数。
     done: evidenceDone(design, probe, completion),
     counts: report.counts || {},
+    report,
     parts: parts.length,
     roles: roleCounts(parts),
   }
